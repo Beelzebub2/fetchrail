@@ -53,7 +53,7 @@ Download history, queues, settings, and partial segments live in the Tauri per-u
 
 Transfers interrupted by process exit recover as paused. Pausing closes network streams and frees a download slot.
 
-Resume reprobes the URL. Saved partial files are reused only when their recorded range layout, total length, and strong ETag or Last-Modified validator still match. Changed or unverifiable representations restart safely.
+Resume reprobes the URL. Saved partial files are reused only when their recorded range layout, total length, and strong ETag still match. Changed or unverifiable representations restart safely.
 
 A single-instance guard prevents two engines from racing over the same state or partial files.
 
