@@ -29,6 +29,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
+mod browser_ranges;
 mod mirrors;
 mod remote_download;
 mod remote_transport;
@@ -5832,7 +5833,7 @@ impl DownloadManager {
                 final_url: Some(url.clone()),
             }
         } else if let Some(verified) = verified {
-            verified
+            browser_ranges::qualify(&self.client, &url, &task, &cancel, verified).await?
         } else {
             transfer_span!(
                 task.trace.as_deref(),

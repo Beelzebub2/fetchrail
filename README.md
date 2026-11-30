@@ -52,7 +52,7 @@ Every download shows its speed, time remaining and the progress of each connecti
 
 - **Pause** closes the connections and frees the download slot.
 - **Closed mid-transfer?** The download comes back paused the next time Fetchrail starts.
-- **Resume** reuses saved parts only when the file's length, range layout and ETag or Last-Modified still match. Anything else restarts cleanly.
+- **Resume** reuses saved parts only when the file's length, range layout and strong ETag still match. Anything else restarts cleanly.
 
 ## FTP, FTPS and SFTP downloads
 

@@ -16,6 +16,10 @@ Enable **Settings → General → Suggest links copied to clipboard** if you wan
 
 Only local clipboard text is examined. Raw clipboard contents and link history are neither persisted nor sent to any server or analytics. Long clipboard contents are skipped. On Linux, the monitor requires an available `wl-paste` (Wayland) or `xclip` (X11) executable and ordinary desktop clipboard access.
 
+### Browser-captured download connections
+
+For a browser-captured HTTP(S) file, Fetchrail preserves the verified full response while checking whether the same file can be requested in byte ranges. A short conditional range check must return the same strong ETag, final URL and total length before parallel downloads and resume are enabled. If the check is refused, unavailable, or inconsistent, the original single connection is preserved. Servers that do not provide a strong identity validator cannot safely resume partial HTTP files; interrupted transfers may restart from the beginning.
+
 ### Replace an expired download link
 
 Pause a download, choose **More → Update download link**, and paste its replacement URL. By default, Fetchrail preserves the previous partial data separately and starts the new link from zero: a matching file size or ETag from another URL does **not** prove the bytes are the same.
