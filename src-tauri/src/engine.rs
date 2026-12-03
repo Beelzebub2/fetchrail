@@ -7665,6 +7665,16 @@ impl DownloadManager {
                     leftover,
                     proven,
                 });
+            } else if !leftover.is_empty()
+                // At the file's end the body must end too, or it was not this file.
+                || !matches!(
+                    tokio::time::timeout(BODY_STALL, response.chunk()).await,
+                    Ok(Ok(None))
+                )
+            {
+                return Err(EngineError::Message(
+                    "Server sent more bytes than requested.".into(),
+                ));
             }
         }
         Ok(tail::SegmentEnd::Complete)

@@ -87,7 +87,7 @@ const handler = (request, response) => {
   const headers = {'Content-Type': 'application/octet-stream'};
   if (partial) headers['Content-Range'] = `bytes ${start + Number(mode === 'invalid')}-${end}/${total}`;
   if (mode === 'mirror-tail-invalid' && end < total/4-1) headers['Content-Range'] = `bytes ${start+1}-${end}/${total}`;
-  if (!['unknown', 'short'].includes(mode)) headers['Content-Length'] = end - start + 1;
+  if (!['unknown', 'short', 'overlong'].includes(mode)) headers['Content-Length'] = end - start + 1;
   if (base === 'drop' && fail) headers.Connection = 'close';
   if (mode === 'compressed') headers['Content-Encoding'] = 'gzip';
   else headers.ETag = mode === 'changed' ? '\"v2\"' : ['trickle', 'validated-slow'].includes(mode) || mode.startsWith('mirror-tail') ? '\"v1\"' : '\"fixture\"';
@@ -129,6 +129,8 @@ const handler = (request, response) => {
       const blocked = !response.write(body.subarray(0, size));
       remaining -= size;
       if (remaining === 0) {
+        // A chunked body can run past the Content-Range it announced.
+        if (mode === 'overlong') response.write(body.subarray(0, 1024));
         // Give clients time to consume the final prefix before HTTP closes the
         // truncated response; an immediate Windows reset can discard that packet.
         if (base === 'drop' && fail) setTimeout(() => response.end(), 100);
@@ -1131,6 +1133,40 @@ async fn a_fresh_start_streams_its_probe_response_as_the_first_range() {
         );
         fs::remove_dir_all(dir).await.unwrap();
     }
+}
+
+// A chunked first response that runs past its Content-Range must not complete
+// the file with only the advertised prefix, even with one range and no hash.
+#[tokio::test]
+async fn an_overlong_first_response_fails_instead_of_completing() {
+    let total = 1024 * 1024;
+    let server = TestServer::new(total, "overlong");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let (probe, primary) = DownloadManager::first_response(&client, &server.url, None, None, true)
+        .await
+        .unwrap();
+    let task = task();
+    *task.prefetched.lock().unwrap() = primary;
+    let dir = std::env::temp_dir().join(format!("fetchrail-overlong-{}", Uuid::new_v4()));
+    let ranges = split_ranges(total, 1);
+    prepare_parts(&dir, &probe, &ranges).await.unwrap();
+    let segments = segment_counters(&dir, &ranges).await.unwrap();
+    let result = DownloadManager::download_ranges(
+        &client,
+        &RateLimiter::new(0),
+        &task,
+        &CancellationToken::new(),
+        &server.url,
+        &dir,
+        &segments,
+        &probe,
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "an overlong body must not complete: {result:?}"
+    );
+    fs::remove_dir_all(dir).await.unwrap();
 }
 
 // kernel.org's shape: a known length and an old Last-Modified, with no ETag and
