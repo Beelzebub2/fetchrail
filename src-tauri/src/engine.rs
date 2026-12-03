@@ -5902,7 +5902,11 @@ impl DownloadManager {
             browser_ranges::plan(verified, primary.as_ref().expect("verified primary"))
         } else {
             // A fresh start streams its probe response; saved parts need only metadata.
+            // So do mirrors: a held first stream keeps the origin permit that a
+            // same-origin mirror check needs, which starves it at one request per site.
+            let mirrored = !task.mirror_urls.lock().unwrap().is_empty();
             let fresh = !transport_only
+                && !mirrored
                 && !fs::try_exists(
                     self.part_dir(task.record.read().await.id)
                         .join("transfer.json"),

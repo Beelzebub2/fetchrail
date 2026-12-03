@@ -25,7 +25,7 @@ Fetchrail combines a Rust transfer engine, a Tauri desktop shell, a React interf
 
 ## Transfer engine
 
-An HTTP transfer starts with one GET, and the bytes start flowing immediately ("start, then grow"). A fresh download asks for `bytes=0-`. That response supplies the length, validator and filename, then keeps streaming as the first connection. For files with a known length and a representation validator, Fetchrail divides the representation into non-overlapping ranges and fetches them concurrently through a shared HTTP client. Connection counts adapt to file size and server support within the configured limit.
+An HTTP transfer starts with one GET, and the bytes start flowing immediately ("start, then grow"). A fresh download asks for `bytes=0-`. That response supplies the length, validator and filename, then keeps streaming as the first connection. A download with mirrors asks for `bytes=0-0` first instead, so that checking each mirror can take its own permit for the site. For files with a known length and a representation validator, Fetchrail divides the representation into non-overlapping ranges and fetches them concurrently through a shared HTTP client. Connection counts adapt to file size and server support within the configured limit.
 
 - A `206` for the whole file proves range support. Range workers fetch the other ranges, and the first connection stops at the end of its range unless the next one is still unclaimed.
 - A browser capture's verified `200` response is the first connection, but range support is not yet proven. The first valid range response proves it.
