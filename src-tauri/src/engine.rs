@@ -5894,8 +5894,9 @@ impl DownloadManager {
                 },
                 final_url: Some(url.clone()),
             }
-        } else if let Some(verified) =
-            verified.filter(|_| task.prefetched.lock().unwrap().is_some())
+        } else if let Some(verified) = verified
+            .clone()
+            .filter(|_| task.prefetched.lock().unwrap().is_some())
         {
             let primary = task.prefetched.lock().unwrap();
             browser_ranges::plan(verified, primary.as_ref().expect("verified primary"))
@@ -5916,6 +5917,11 @@ impl DownloadManager {
                     _ = cancel.cancelled() => Err(EngineError::Cancelled),
                 }
             )?;
+            if verified.is_some_and(|verified| !browser_ranges::same_file(&verified, &probe)) {
+                return Err(EngineError::Message(
+                    "The server now returns a different file than the browser handed over. Finish it in the browser.".into(),
+                ));
+            }
             first_stream = primary;
             probe
         };
