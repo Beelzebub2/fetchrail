@@ -627,9 +627,11 @@ function safeBrowserDownload(item) {
 // Automatic capture exclusions never pause or cancel a browser-owned file.
 // Manually selected downloads and page batches intentionally bypass them.
 // Returns the matching rule's reason code, or "" when no rule applies.
-function captureExclusion(item, rules) {
+// observedUrl is the request a capture would replay: Firefox items keep only
+// the URL a redirect chain began at.
+function captureExclusion(item, rules, observedUrl) {
   if (!rules || typeof rules !== "object") return "";
-  const sites = [item.finalUrl || item.url, item.url, item.referrer].flatMap(value => {
+  const sites = [item.finalUrl || item.url, item.url, item.referrer, observedUrl].flatMap(value => {
     try { const url = new URL(value); return /^https?:$/.test(url.protocol) ? [url.hostname.toLowerCase()] : []; }
     catch { return []; }
   });
@@ -710,9 +712,9 @@ async function routeBrowserDownload(item) {
       if (trace.method !== "GET") throw nativeError("UNSUPPORTED_METHOD", "Form downloads must finish in the browser.");
     }
     captureBatch = batch;
+    const { automaticDownloads, captureRules } = batch ? {} : await api.storage.local.get(["automaticDownloads", "captureRules"]);
     if (!batch) {
-      const { automaticDownloads, captureRules } = await api.storage.local.get(["automaticDownloads", "captureRules"]);
-      const exclusion = automaticDownloads === false ? "AUTOMATIC_OFF" : captureExclusion(item, captureRules);
+      const exclusion = automaticDownloads === false ? "AUTOMATIC_OFF" : captureExclusion(item, captureRules, trace?.url);
       if (exclusion) { void notePickup(item, exclusion); return; }
     }
     if (!browserDownloadReady(item)) { void notePickup(item, "NO_DATA"); return; }
@@ -743,6 +745,9 @@ async function routeBrowserDownload(item) {
     // Retain the already matched final GET if that event removes its observation.
     const currentUrl = browserHttpUrl(current);
     const requestTrace = matchingRequest(current) ?? (currentUrl && (trace?.url === currentUrl || trace?.originalUrl === currentUrl) ? trace : null);
+    // A request first matched after the pause still answers to the user's exclusions.
+    const lateExclusion = !batch && requestTrace?.url !== trace?.url && captureExclusion(current, captureRules, requestTrace?.url);
+    if (lateExclusion) throw nativeError(lateExclusion, "This site is excluded from automatic capture.");
     if (useBrowserSession && (!requestTrace?.headersObserved || requestTrace.method !== "GET")) throw nativeError("SESSION_UNAVAILABLE", "The browser request changed before session capture. Finish this file in the browser.");
     const context = useBrowserSession ? requestTrace?.context : null;
     const capturedItem = { url: requestTrace?.method === "GET" ? requestTrace.url : browserHttpUrl(current),
