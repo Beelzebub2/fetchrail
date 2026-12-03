@@ -5926,7 +5926,9 @@ impl DownloadManager {
                     "The server now returns a different file than the browser handed over. Finish it in the browser.".into(),
                 ));
             }
-            first_stream = primary;
+            // Transport-only diagnostics never write, so they keep no stream, not even
+            // a 200 that ignored the metadata range.
+            first_stream = primary.filter(|_| !transport_only);
             probe
         };
 
