@@ -1002,6 +1002,74 @@ async fn browser_handoff_grows_from_the_original_stream_and_never_loses_it() {
     }
 }
 
+async fn waiting_capture(client: &Client, server: &TestServer) -> Arc<DownloadTask> {
+    let task = task();
+    task.record.write().await.status = DownloadStatus::Paused;
+    let response = send_admitted(
+        client,
+        client
+            .get(server.url.clone())
+            .header(ACCEPT_ENCODING, "identity"),
+        &CancellationToken::new(),
+        None,
+        #[cfg(feature = "test-tools")]
+        None,
+    )
+    .await
+    .unwrap();
+    *task.prefetched.lock().unwrap() = Some(grow::Primary::new(response, false));
+    task
+}
+
+// A capture waiting for its prompt keeps its verified response, and with it an
+// origin and a global permit. Waiting prompts hold at most a quarter of either
+// budget and never an origin's last permit; the oldest are released first.
+#[tokio::test]
+async fn waiting_prompts_hold_a_bounded_share_of_transfer_permits() {
+    let server = TestServer::new(64 * 1024, "normal");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let held = |task: &Arc<DownloadTask>| task.prefetched.lock().unwrap().is_some();
+    let pins = prompt_pins::PromptPins::default();
+
+    // An origin limit of 8 lets waiting prompts hold 2 of its permits.
+    let mut first = Vec::new();
+    for _ in 0..3 {
+        let task = waiting_capture(&client, &server).await;
+        pins.pin(&task, "https://one.test".into(), 8).await;
+        first.push(task);
+    }
+    assert_eq!(
+        first.iter().map(held).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+
+    // A started download owns its response and no longer counts as waiting.
+    first[2].record.write().await.status = DownloadStatus::Downloading;
+    let next = waiting_capture(&client, &server).await;
+    pins.pin(&next, "https://one.test".into(), 8).await;
+    assert!(held(&first[1]) && held(&first[2]) && held(&next));
+
+    // With one request per origin, a prompt never holds that permit.
+    let lone = waiting_capture(&client, &server).await;
+    pins.pin(&lone, "https://two.test".into(), 1).await;
+    assert!(!held(&lone));
+
+    // At most 16 across all origins: the newest are kept.
+    let mut many = Vec::new();
+    for index in 0..17 {
+        let task = waiting_capture(&client, &server).await;
+        pins.pin(&task, format!("https://site-{index}.test"), 32)
+            .await;
+        many.push(task);
+    }
+    assert!(!held(&many[0]) && many[1..].iter().all(held));
+    assert!(
+        !held(&first[1]) && !held(&next),
+        "older prompts are released first"
+    );
+    assert!(held(&first[2]), "a running download is never touched");
+}
+
 // A manual start sends one GET. A 206 to `bytes=0-` both probes the file and
 // becomes worker 0's stream; a server that ignores ranges serves the whole file
 // on that same response.

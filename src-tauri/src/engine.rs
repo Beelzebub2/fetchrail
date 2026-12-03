@@ -32,6 +32,7 @@ use uuid::Uuid;
 mod browser_ranges;
 mod grow;
 mod mirrors;
+mod prompt_pins;
 mod remote_download;
 mod remote_transport;
 #[cfg(feature = "test-tools")]
@@ -172,9 +173,10 @@ fn validated_http_proxy(config: &NetworkProxy) -> Result<Option<reqwest::Proxy>,
         .transpose()
 }
 
+const GLOBAL_REQUESTS: usize = 64;
 fn global_budget() -> &'static tokio::sync::Semaphore {
     static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    BUDGET.get_or_init(|| tokio::sync::Semaphore::new(64))
+    BUDGET.get_or_init(|| tokio::sync::Semaphore::new(GLOBAL_REQUESTS))
 }
 
 type Origins = Mutex<HashMap<String, Arc<crate::network::OriginGate>>>;
@@ -1592,6 +1594,7 @@ pub struct DownloadManager {
     limiter: RateLimiter,
     dispatch_lock: tokio::sync::Mutex<()>,
     dispatch_suspended: AtomicBool,
+    prompt_pins: prompt_pins::PromptPins,
 }
 
 #[derive(Default)]
@@ -2017,6 +2020,7 @@ impl DownloadManager {
             dispatch_lock: tokio::sync::Mutex::new(()),
             bandwidth_broker: Mutex::new((Instant::now(), 0, (false, false), (0, 0))),
             dispatch_suspended: AtomicBool::new(false),
+            prompt_pins: Default::default(),
             settings: RwLock::new(settings),
             queues: RwLock::new(queues),
             data_dir,
@@ -4173,9 +4177,13 @@ impl DownloadManager {
     ) -> Result<(), String> {
         let task = self.task(id).await?;
         if let Some(verification) = verification {
+            let origin = verification.response.0.url().origin().ascii_serialization();
             *task.browser_verification.lock().unwrap() = Some(verification.probe);
             *task.prefetched.lock().unwrap() =
                 Some(grow::Primary::new(verification.response, false));
+            self.prompt_pins
+                .pin(&task, origin, ORIGIN_REQUEST_LIMIT.load(Ordering::Acquire))
+                .await;
         }
         task.record
             .write()
