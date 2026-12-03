@@ -9,7 +9,7 @@ use std::{
 // for complete responses and an intentional early close for the dropped body.
 const HTTP_FIXTURE: &str = r#"
 import { createServer } from 'node:http';
-const total = Number(process.argv[1]), mode = process.argv[2], base = mode.replace(/^lastmod-/, '');
+const total = Number(process.argv[1]), mode = process.argv[2], base = mode.replace(/^lastmod-/, '').replace(/-ignore$/, '');
 const body = Buffer.alloc(mode === 'uneven-rates' ? 64 * 1024 : 16 * 1024, mode === 'corrupt' ? 0x4b : 0x5a);
 let failed = false, active = 0, peak = 0, firstRangeRequests = 0, redirects = 0, routeRefreshed = false, flaky = 0;
 const served = [];
@@ -80,7 +80,7 @@ const handler = (request, response) => {
   if (mode === 'mirror-tail-forbidden' && end < total/4-1) {
     response.writeHead(403, {'Content-Length': 0}).end(); return;
   }
-  const ignoredRange = mode === 'ignore' || (mode === 'mirror-tail-ignore' && end < total/4-1);
+  const ignoredRange = mode === 'ignore' || mode === 'drop-ignore' || (mode === 'mirror-tail-ignore' && end < total/4-1);
   if (ignoredRange) { start = 0; end = total - 1; }
   const partial = range && !ignoredRange;
   const headers = {'Content-Type': 'application/octet-stream'};
@@ -2312,6 +2312,42 @@ async fn a_silent_connection_is_replaced_before_the_read_timeout() {
     fs::remove_dir_all(dir).await.unwrap();
 }
 
+// A single stream whose file has an identity continues an interrupted body
+// with a validated range instead of starting over. A server that then ignores
+// the range restarts the file on that same response.
+#[tokio::test]
+async fn an_interrupted_single_stream_continues_with_a_validated_range() {
+    let total = 1024 * 1024;
+    for (mode, validator) in [
+        ("drop", "\"fixture\""),
+        ("lastmod-drop", "Mon, 01 Jan 2024 00:00:00 GMT"),
+        ("drop-ignore", "\"fixture\""),
+    ] {
+        let server = TestServer::new(total, mode);
+        let (dir, segments, mut probe) = parts(total, 1).await;
+        probe.accepts_ranges = false;
+        probe.validator = Some(validator.into());
+        DownloadManager::download_ranges(
+            &download_client_builder().no_proxy().build().unwrap(),
+            &RateLimiter::new(0),
+            &task(),
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &segments,
+            &probe,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        verify_parts(&dir, &segments).await;
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{mode}: {requests:?}");
+        assert_eq!(requests[0], (0, total - 1), "{mode}");
+        assert!(requests[1].0 > 0, "{mode}: continue from the saved offset");
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
 #[test]
 fn retry_backoff_grows_with_jitter_and_stays_capped() {
     let first = retry_backoff(0);
@@ -2592,9 +2628,10 @@ async fn single_stream_retries_restart_and_unknown_lengths_complete() {
     let total = 512 * 1024;
     let client = Client::builder().no_proxy().build().unwrap();
     let limiter = RateLimiter::new(0);
+    // A validated, interrupted single stream continues instead; see
+    // an_interrupted_single_stream_continues_with_a_validated_range.
     for (mode, ranges, validated) in [
         ("retry", false, true),
-        ("drop", false, true),
         ("unknown", false, true),
         ("drop", true, false),
     ] {

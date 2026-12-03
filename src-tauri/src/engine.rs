@@ -6740,8 +6740,9 @@ impl DownloadManager {
                                 _ = tokio::time::sleep(delay) => {},
                                 _ = batch_cancel.cancelled() => return Err(EngineError::Cancelled),
                             });
-                            // Appending requires both range support and an unchanged representation.
-                            if !probe.accepts_ranges || probe.validator.is_none() {
+                            // Appending requires a file identity: a single stream with one
+                            // continues with a validated range (see download_segment).
+                            if probe.validator.is_none() || probe.total_bytes.is_none() {
                                 match fs::remove_file(part_dir.join(format!("{index}.part"))).await
                                 {
                                     Ok(()) => {}
@@ -7137,15 +7138,22 @@ impl DownloadManager {
             .clone();
         segment.waiting.store(false, Ordering::Relaxed);
         let absolute_start = range.start.saturating_add(existing);
-        let requested_range = probe.accepts_ranges && (range.end != u64::MAX || existing > 0);
+        // A single stream with a file identity continues with a validated range
+        // instead of starting over; a 200 answer restarts it on that response.
+        let continue_range = !probe.accepts_ranges
+            && existing > 0
+            && probe.validator.is_some()
+            && probe.total_bytes.is_some();
+        let requested_range =
+            continue_range || (probe.accepts_ranges && (range.end != u64::MAX || existing > 0));
         let request_for = |target: &Url| -> EngineResult<reqwest::RequestBuilder> {
             let mut request = client
                 .get(target.clone())
                 .headers(context_headers(task.request_context.as_ref())?)
                 .header(ACCEPT_ENCODING, "identity");
-            if probe.accepts_ranges && range.end != u64::MAX {
+            if requested_range && range.end != u64::MAX {
                 request = request.header(RANGE, format!("bytes={absolute_start}-{}", range.end));
-            } else if probe.accepts_ranges && existing > 0 {
+            } else if requested_range {
                 request = request.header(RANGE, format!("bytes={absolute_start}-"));
             }
             if requested_range {
@@ -7224,6 +7232,15 @@ impl DownloadManager {
                 trace.refusals.fetch_add(1, Ordering::Relaxed);
             }
         }
+        let restart = continue_range && carried.is_none() && response.status() == StatusCode::OK;
+        let (requested_range, absolute_start) = if restart {
+            existing = 0;
+            part_hash = Some(Sha256::new());
+            segment.downloaded.store(0, Ordering::Relaxed);
+            (false, range.start)
+        } else {
+            (requested_range, absolute_start)
+        };
         if carried.is_none() {
             Self::check_range_response(
                 &response,
