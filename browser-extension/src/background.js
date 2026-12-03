@@ -17,6 +17,7 @@ const captureReady = Promise.all([
   api.storage.local.get("recentOutcomes").then(saved => { recentOutcomes = saved.recentOutcomes ?? []; }),
   api.storage.local.get("useBrowserSession").then((saved) => { useBrowserSession = saved.useBrowserSession === true; }),
   api.storage.session?.get("recentRequests"),
+  api.storage.local.get("pickupStats").then(saved => { if (saved.pickupStats?.kept) pickupStats = saved.pickupStats; }),
 ]).then(async ([, , , saved]) => {
   if (!useBrowserSession) { await api.storage.session?.remove("recentRequests").catch(() => {}); return; }
   for (const [key, trace] of saved?.recentRequests ?? []) {
@@ -497,6 +498,21 @@ async function recordOutcome(handoff, state, code) {
   // No URLs, headers, filenames, or private-window records enter ordinary storage.
   await api.storage.local.set({ recentOutcomes: recentOutcomes.filter(o => !o.private) }).catch(() => {});
 }
+// Counts only (no URLs or names), so the pickup rate is measurable and every
+// download left in the browser has a reason.
+let pickupStats = { since: Date.now(), attempted: 0, accepted: 0, kept: {}, recent: [] };
+async function notePickup(item, code) {
+  if (item?.incognito) return; // Private-window activity never enters ordinary storage.
+  await captureReady;
+  if (code === "ATTEMPTED") pickupStats.attempted++;
+  else if (code === "ACCEPTED") pickupStats.accepted++;
+  else {
+    if (!/^[A-Z_]{1,40}$/.test(code)) code = "OTHER";
+    pickupStats.kept[code] = (pickupStats.kept[code] ?? 0) + 1;
+    pickupStats.recent = [{ code, time: Date.now() }, ...pickupStats.recent].slice(0, 10);
+  }
+  await api.storage.local.set({ pickupStats }).catch(() => {});
+}
 
 async function setBadge(text, title) {
   if (text !== "!" && !recoveryNotice && recentOutcomes.some(o => ["browser", "rejected", "recovery"].includes(o.state))) recoveryNotice = "Fetchrail: review recent capture outcomes in the companion.";
@@ -607,8 +623,9 @@ function safeBrowserDownload(item) {
 
 // Automatic capture exclusions never pause or cancel a browser-owned file.
 // Manually selected downloads and page batches intentionally bypass them.
-function excludedFromAutomaticCapture(item, rules) {
-  if (!rules || typeof rules !== "object") return false;
+// Returns the matching rule's reason code, or "" when no rule applies.
+function captureExclusion(item, rules) {
+  if (!rules || typeof rules !== "object") return "";
   const sites = [item.finalUrl || item.url, item.url, item.referrer].flatMap(value => {
     try { const url = new URL(value); return /^https?:$/.test(url.protocol) ? [url.hostname.toLowerCase()] : []; }
     catch { return []; }
@@ -617,19 +634,20 @@ function excludedFromAutomaticCapture(item, rules) {
   for (const rawHost of hosts.slice(0, 200)) {
     if (typeof rawHost !== "string" || !/^[a-z0-9.-]{1,253}$/i.test(rawHost)) continue;
     const host = rawHost.toLowerCase();
-    if (sites.some(site => site === host || site.endsWith("." + host))) return true;
+    if (sites.some(site => site === host || site.endsWith("." + host))) return "EXCLUDED_SITE";
   }
   const file = (typeof item.filename === "string" && item.filename.split(/[\\/]/).pop()) ||
     (() => { try { return new URL(item.finalUrl || item.url).pathname.split("/").pop(); } catch { return ""; } })();
   const extension = /\.([a-z0-9]{1,16})$/i.exec(file ?? "")?.[1]?.toLowerCase();
   if (extension && Array.isArray(rules.excludedExtensions) && rules.excludedExtensions
-    .slice(0, 200).some(value => typeof value === "string" && value.toLowerCase().replace(/^\./, "") === extension)) return true;
+    .slice(0, 200).some(value => typeof value === "string" && value.toLowerCase().replace(/^\./, "") === extension)) return "EXCLUDED_TYPE";
   if (Number.isSafeInteger(rules.minimumBytes) && rules.minimumBytes > 0) {
     // Unknown-size files stay in the browser rather than being handed off
     // before the user's minimum-size rule can be evaluated.
-    if (!Number.isSafeInteger(item.totalBytes) || item.totalBytes < rules.minimumBytes) return true;
+    if (!Number.isSafeInteger(item.totalBytes) || item.totalBytes < 0) return "UNKNOWN_SIZE";
+    if (item.totalBytes < rules.minimumBytes) return "BELOW_MINIMUM";
   }
-  return false;
+  return "";
 }
 function browserDownloadReady(item) {
   // Byte progress has no onChanged event. Chromium's filename decision holds
@@ -676,7 +694,7 @@ async function routeBrowserDownload(item) {
     const pending = (await api.storage.local.get("pendingHandoffs")).pendingHandoffs ?? {};
     if ([...Object.values(pending), ...privateHandoffs.values()].some(h => h.browserId === item.id && h.browserStartTime === item.startTime)) {
       recoveryNotice = "Fetchrail: this download already has a pending handoff. Open the companion to recover it.";
-      await setBadge("!", recoveryNotice); return;
+      await setBadge("!", recoveryNotice); void notePickup(item, "ALREADY_PENDING"); return;
     }
     if (directStart) await directStart;
     await ensureCaptureSession(captureSession);
@@ -691,9 +709,10 @@ async function routeBrowserDownload(item) {
     captureBatch = batch;
     if (!batch) {
       const { automaticDownloads, captureRules } = await api.storage.local.get(["automaticDownloads", "captureRules"]);
-      if (automaticDownloads === false || excludedFromAutomaticCapture(item, captureRules)) return;
+      const exclusion = automaticDownloads === false ? "AUTOMATIC_OFF" : captureExclusion(item, captureRules);
+      if (exclusion) { void notePickup(item, exclusion); return; }
     }
-    if (!browserDownloadReady(item)) return;
+    if (!browserDownloadReady(item)) { void notePickup(item, "NO_DATA"); return; }
     await ensureCaptureSession(captureSession);
     const torrent = /\.torrent$/i.test(new URL(item.finalUrl || item.url).pathname) || /(?:x-)?bittorrent/i.test(item.mime ?? "") || /\.torrent$/i.test(item.filename ?? "");
     if (useBrowserSession && !trace) throw nativeError("SESSION_UNAVAILABLE", "No unambiguous browser request was observed. Keep this file in the browser, or retry after granting session access.");
@@ -701,6 +720,7 @@ async function routeBrowserDownload(item) {
       requiresBrowserSession: useBrowserSession, incognito: !!item.incognito, cookieStoreId: item.cookieStoreId, source: batch ? "browserBatch" : "clickMonitor",
       autoStart: !!batch && !batch.options?.startPaused, batchId: batch?.id, itemId: batch?.items[batch.index]?.id,
       attempt: batch?.attempt, phase: "intent", stageStarted: false };
+    void notePickup(item, "ATTEMPTED");
     if (batch) {
       options = { ...batch.options, ...batch.items[batch.index].options };
       handoff.autoStart = !options.startPaused;
@@ -754,6 +774,7 @@ async function routeBrowserDownload(item) {
     try { await nativeRequest("commitHandoff", { handoffId: handoff.id, autoStart: handoff.autoStart, source: handoff.source }); }
     catch (error) { if ((await nativeRequest("getHandoff", { handoffId: handoff.id })).state !== "committed") throw error; }
     committed = true; uncertain = false;
+    void notePickup(item, "ACCEPTED");
     await finishHandoff(handoff);
     if (requestTrace) for (const [key, candidate] of recentRequests) if (candidate === requestTrace) recentRequests.delete(key);
     saveRequests();
@@ -765,6 +786,7 @@ async function routeBrowserDownload(item) {
     if (handoff && !committed && !uncertain) await saveHandoff(handoff, true).catch(() => {});
     const code = error.code ?? "CAPTURE_FAILED";
     await recordOutcome(handoff ?? { browserId: item.id, incognito: !!item.incognito }, uncertain ? "recovery" : committed ? "accepted" : "browser", code);
+    if (!uncertain && !committed) void notePickup(item, code);
     if (uncertain || committed) recoveryNotice = "Fetchrail: " + (committed ? "File accepted; cleanup needs recovery." : "Ownership needs recovery. Keep this download paused and open the companion.");
     await setBadge("!", recoveryNotice || "Fetchrail: continuing in the browser. " + error.message);
     if (!handoff && captureBatch) await changeBatch(async () => { captureBatch.status = "browser"; captureBatch.browserDownloadId = item.id; captureBatch.error = error.message; await stopFollowingButtons(captureBatch.tabIds); await saveBatch(captureBatch); });
@@ -877,6 +899,32 @@ async function reconcileHandoffs() {
 const eligibility = new Map();
 const processedDownloads = new Set();
 const filenameDecisions = new Map();
+// Pickup state outlives an MV3 worker restart (download IDs only): a wait for
+// first bytes resumes, and a download already decided is never taken again.
+const restoredWaits = (api.storage.session?.get("pickupState") ?? Promise.resolve({})).then(({ pickupState } = {}) => {
+  for (const id of pickupState?.processed ?? []) processedDownloads.add(id);
+  const ids = Object.keys(pickupState?.waits ?? {}).map(Number).filter(id => !processedDownloads.has(id));
+  for (const id of ids) if (!eligibility.has(id)) eligibility.set(id, { started: pickupState.waits[id] });
+  return ids;
+}).catch(() => []);
+let savingPickup = false;
+function savePickupState() {
+  if (savingPickup) return;
+  savingPickup = true;
+  void restoredWaits.then(() => {
+    savingPickup = false;
+    return api.storage.session?.set({ pickupState: { processed: [...processedDownloads].slice(-500),
+      waits: Object.fromEntries([...eligibility].map(([id, state]) => [id, state.started])) } });
+  }).catch(() => {});
+}
+void restoredWaits.then(async ids => {
+  await captureReady;
+  for (const id of ids) {
+    const [latest] = eligibility.has(id) ? await api.downloads.search({ id }).catch(() => []) : [null];
+    if (latest) considerDownload(latest); else eligibility.delete(id);
+  }
+  if (ids.length) savePickupState();
+});
 function releaseFilename(id) {
   const suggest = filenameDecisions.get(id);
   filenameDecisions.delete(id);
@@ -884,15 +932,17 @@ function releaseFilename(id) {
 }
 function considerDownload(item) {
   if (!item || processedDownloads.has(item.id) || routingDownloads.has(item.id)) return;
-  if ((item.url || item.finalUrl) && !browserHttpUrl(item)) {
-    clearTimeout(eligibility.get(item.id)?.timer);
-    eligibility.delete(item.id);
-    releaseFilename(item.id);
-    return;
-  }
+  savePickupState(); // Runs after this call's synchronous changes.
+  const keep = code => {
+    clearTimeout(eligibility.get(item.id)?.timer); eligibility.delete(item.id);
+    processedDownloads.add(item.id); releaseFilename(item.id);
+    void notePickup(item, code);
+  };
+  if ((item.url || item.finalUrl) && !browserHttpUrl(item)) return keep("NOT_HTTP");
+  if (item.paused) return keep("PAUSED_IN_BROWSER");
+  if (item.state === "complete" || item.state === "interrupted") return keep("ENDED_IN_BROWSER");
   const state = eligibility.get(item.id) ?? { started: Date.now() };
   eligibility.set(item.id, state);
-  if (item.state === "complete" || (item.state === "interrupted" && !item.paused) || item.paused) { clearTimeout(state.timer); eligibility.delete(item.id); return; }
   if (safeBrowserDownload(item) && browserDownloadReady(item)) {
     clearTimeout(state.timer); eligibility.delete(item.id);
     processedDownloads.add(item.id);
@@ -903,7 +953,10 @@ function considerDownload(item) {
       try { await reconcileBrowserTerminal(item.id); } catch { /* A later browser event/poll can reconcile again. */ }
       activeActions--;
     });
-  } else if (!state.timer && Date.now() - state.started < 5 * 60 * 1000) {
+  } else if (Date.now() - state.started >= 5 * 60 * 1000) {
+    keep(item.danger && item.danger !== "safe" ? "UNSAFE_IN_BROWSER"
+      : item.byExtensionId && item.byExtensionId !== api.runtime.id ? "OTHER_EXTENSION" : "NO_DATA");
+  } else if (!state.timer) {
     state.timer = setTimeout(async () => {
       state.timer = null;
       const [latest] = await api.downloads.search({ id: item.id }).catch(() => []);
@@ -1040,7 +1093,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "collectLinks") return collectLinks(message.tabId);
     if (message.type === "recoveryState") {
       const entries = (await api.storage.local.get("pendingHandoffs")).pendingHandoffs ?? {};
-      return { handoffs: [...Object.values(entries), ...(message.incognito ? privateHandoffs.values() : [])], outcomes: recentOutcomes.filter(o => !o.private || message.incognito) };
+      return { handoffs: [...Object.values(entries), ...(message.incognito ? privateHandoffs.values() : [])], outcomes: recentOutcomes.filter(o => !o.private || message.incognito), pickup: pickupStats };
     }
     if (message.type === "recoverHandoffs") { privateReconnects = 0; updatePrivatePort(); await recoverHandoffs(); return {}; }
     if (message.type === "dismissOutcome") {

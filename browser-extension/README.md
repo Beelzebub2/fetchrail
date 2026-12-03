@@ -80,6 +80,8 @@ To control which downloads are intercepted, open **Options → Automatic capture
 
 These rules affect *automatic* interception only. Downloads you explicitly select in the companion's page picker or a browser batch still proceed as requested. Excluded downloads are not paused or cancelled by Fetchrail.
 
+**Browser capture** in the companion shows how many browser downloads Fetchrail tried to take over, how many it took, and why the others stayed in the browser: for example, capture turned off, a matching rule, a link created by the page, or a file that finished first. **Export diagnostics** includes these counts. They contain no URLs or filenames, and private-window downloads are not counted. Downloads still waiting for their first bytes, and downloads already left in the browser, are remembered across background-worker restarts for the rest of the browser session.
+
 For an eligible browser download, the companion:
 
 1. Checks permissions and browser readiness, then saves an ownership intent before pausing each HTTP(S) transfer independently.
