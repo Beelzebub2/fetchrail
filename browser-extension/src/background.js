@@ -942,7 +942,12 @@ function releaseFilename(id) {
 }
 function considerDownload(item) {
   // The event that wakes a worker can precede the restore of what it already decided.
-  if (item && !pickupRestored) { void restoredWaits.then(() => considerDownload(item)); return; }
+  // Counted as active, so an extension reload cannot drop the deferred decision.
+  if (item && !pickupRestored) {
+    activeActions++;
+    void restoredWaits.then(() => considerDownload(item)).finally(() => activeActions--);
+    return;
+  }
   if (item && processedDownloads.has(item.id) && !routingDownloads.has(item.id)) releaseFilename(item.id);
   if (!item || processedDownloads.has(item.id) || routingDownloads.has(item.id)) return;
   savePickupState(); // Runs after this call's synchronous changes.

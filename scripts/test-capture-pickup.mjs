@@ -96,6 +96,7 @@ for (const family of ["chromium", "firefox"]) {
     let released = 0;
     woken.events.get("filename")({ ...woken.item }, () => released++);
     for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    assert.equal(woken.evaluate("activeActions"), 1, "A decision waiting for the restore blocks an extension reload");
     restore();
     for (let i = 0; i < 5; i++) await new Promise(setImmediate);
     await woken.settle();
