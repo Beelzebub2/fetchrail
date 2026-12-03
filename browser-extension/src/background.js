@@ -42,7 +42,7 @@ function matchingRequest(item) {
   const url = item.finalUrl || item.url;
   const matches = [...recentRequests.values()].filter(trace => Date.now() - trace.time < (trace.attachment ? 30 : 5) * 60 * 1000
     && trace.incognito === !!item.incognito && trace.cookieStoreId === item.cookieStoreId
-    && trace.url === url
+    && (trace.url === url || trace.originalUrl === url)
     && (item.tabId == null || item.tabId < 0 || trace.tabId === item.tabId)
     && (!item.startTime || !trace.responseTime || Math.abs(Date.parse(item.startTime) - trace.responseTime) < 5 * 60 * 1000));
   // A response attachment is stronger evidence than unrelated XHR traffic.
@@ -107,8 +107,10 @@ function rememberRequest(details) {
   const now = Date.now(), key = requestKey(details), previous = recentRequests.get(key);
   const sameUrl = previous?.url === details.url;
   if (details.redirectUrl) {
-    // A redirect cannot authorize replay with the prior hop's credentials.
-    if (previous) recentRequests.delete(key);
+    // A redirect cannot authorize replay with the prior hop's credentials. Keep
+    // only where the chain began: Firefox download items report that URL.
+    recentRequests.set(key, { incognito: !!details.incognito, cookieStoreId: details.cookieStoreId, tabId: details.tabId,
+      requestId: details.requestId, time: now, redirectFrom: previous?.originalUrl ?? details.url });
     saveRequests();
     return;
   }
@@ -123,7 +125,8 @@ function rememberRequest(details) {
   recentRequests.delete(key);
   const trace = { ...(sameUrl ? previous : {}), incognito: !!details.incognito, cookieStoreId: details.cookieStoreId, tabId: details.tabId,
     frameId: details.frameId, documentId: details.documentId, type: details.type, requestId: details.requestId,
-    url: details.url, method: details.method, context, time: now,
+    url: details.url, originalUrl: sameUrl ? previous.originalUrl : previous?.redirectFrom ?? previous?.originalUrl ?? previous?.url,
+    method: details.method, context, time: now,
     headersObserved: useBrowserSession && (!!details.requestHeaders || (previous?.url === details.url && previous.headersObserved === true)) };
   if (details.responseHeaders) {
     const headers = Object.fromEntries(details.responseHeaders.map(h => [h.name.toLowerCase(), h.value ?? ""]));
@@ -738,7 +741,8 @@ async function routeBrowserDownload(item) {
     await ensureCaptureSession(captureSession);
     // Firefox can emit onErrorOccurred when pause stops the browser channel.
     // Retain the already matched final GET if that event removes its observation.
-    const requestTrace = matchingRequest(current) ?? (trace?.url === browserHttpUrl(current) ? trace : null);
+    const currentUrl = browserHttpUrl(current);
+    const requestTrace = matchingRequest(current) ?? (currentUrl && (trace?.url === currentUrl || trace?.originalUrl === currentUrl) ? trace : null);
     if (useBrowserSession && (!requestTrace?.headersObserved || requestTrace.method !== "GET")) throw nativeError("SESSION_UNAVAILABLE", "The browser request changed before session capture. Finish this file in the browser.");
     const context = useBrowserSession ? requestTrace?.context : null;
     const capturedItem = { url: requestTrace?.method === "GET" ? requestTrace.url : browserHttpUrl(current),

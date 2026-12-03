@@ -44,22 +44,25 @@ for (const family of ["chromium", "firefox"]) {
   }
   // The before-redirect hop and the final GET may share one webRequest ID.
   // Replay only the final request's own credentials, even when it changes site.
-  for (const mode of ["finalHeaders", "finalUnobserved"]) {
+  // Firefox download items have no finalUrl: they keep the URL the chain began at.
+  for (const mode of ["finalHeaders", "originalItemUrl", "finalUnobserved"]) {
     const f = await browserFixture(family);
     f.saved.useBrowserSession = true; await f.boot();
     const original = f.item.url, destination = "https://cdn.other.test/final.zip";
     const start = { requestId: "redirecting", url: original, tabId: 1, incognito: false, method: "GET" };
     f.events.get("headers")({ ...start, requestHeaders: [{ name: "Cookie", value: "source-session" }, { name: "Authorization", value: "source-authorization" }] });
     f.events.get("redirect")({ ...start, redirectUrl: destination, statusCode: 302 });
-    if (mode === "finalHeaders") {
-      f.item.finalUrl = destination;
+    if (mode !== "finalUnobserved") {
+      if (mode === "finalHeaders") f.item.finalUrl = destination;
+      // Firefox ends the paused channel, which removes the observation.
+      else f.faults.afterPause = () => f.events.get("requestError")({ requestId: "redirecting", incognito: false });
       const final = { ...start, url: destination };
       f.events.get("before")(final);
       f.events.get("headers")({ ...final, requestHeaders: [{ name: "Cookie", value: "cdn-session" }] });
     }
     await new Promise(setImmediate);
     f.create();
-    if (mode === "finalHeaders") {
+    if (mode !== "finalUnobserved") {
       await f.settle();
       assert.deepEqual(f.actions, ["pause", "cancel", "erase"]);
       const request = f.calls.find(call => call.method === "addDownloads").params.items[0];
