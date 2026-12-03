@@ -84,6 +84,25 @@ for (const family of ["chromium", "firefox"]) {
   await returned.settle();
   assert.deepEqual(returned.actions, ["pause", "resume"], "Restart must not capture a file already left in the browser");
 
+  // The event that wakes a worker can arrive before its pickup state is restored.
+  if (family === "chromium") {
+    const woken = await browserFixture(family, { offline: true });
+    woken.create(); await woken.settle();
+    woken.faults.offline = false;
+    const session = woken.api.storage.session, get = session.get;
+    let restore;
+    session.get = key => key === "pickupState" ? new Promise(done => { restore = () => done(get.call(session, key)); }) : get.call(session, key);
+    await woken.boot();
+    let released = 0;
+    woken.events.get("filename")({ ...woken.item }, () => released++);
+    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    restore();
+    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    await woken.settle();
+    assert.equal(released, 1, "The held filename is released once the state shows the file was processed");
+    assert.deepEqual(woken.actions, ["pause", "resume"], "A woken worker must restore pickup state before deciding");
+  }
+
   // A wait that never sees data ends with a reason instead of polling forever.
   const stalled = await browserFixture(family);
   stalled.item.bytesReceived = 0;

@@ -910,12 +910,13 @@ const processedDownloads = new Set();
 const filenameDecisions = new Map();
 // Pickup state outlives an MV3 worker restart (download IDs only): a wait for
 // first bytes resumes, and a download already decided is never taken again.
+let pickupRestored = false;
 const restoredWaits = (api.storage.session?.get("pickupState") ?? Promise.resolve({})).then(({ pickupState } = {}) => {
   for (const id of pickupState?.processed ?? []) processedDownloads.add(id);
   const ids = Object.keys(pickupState?.waits ?? {}).map(Number).filter(id => !processedDownloads.has(id));
   for (const id of ids) if (!eligibility.has(id)) eligibility.set(id, { started: pickupState.waits[id] });
   return ids;
-}).catch(() => []);
+}).catch(() => []).then(ids => { pickupRestored = true; return ids; });
 let savingPickup = false;
 function savePickupState() {
   if (savingPickup) return;
@@ -940,6 +941,9 @@ function releaseFilename(id) {
   suggest?.(); // Preserve the browser/other extensions' filename and conflict policy.
 }
 function considerDownload(item) {
+  // The event that wakes a worker can precede the restore of what it already decided.
+  if (item && !pickupRestored) { void restoredWaits.then(() => considerDownload(item)); return; }
+  if (item && processedDownloads.has(item.id) && !routingDownloads.has(item.id)) releaseFilename(item.id);
   if (!item || processedDownloads.has(item.id) || routingDownloads.has(item.id)) return;
   savePickupState(); // Runs after this call's synchronous changes.
   const keep = code => {
@@ -976,7 +980,7 @@ function considerDownload(item) {
 if (!api.downloads?.onCreated) void setBadge("!", "Fetchrail: reload the extension to enable browser download capture.");
 api.downloads?.onCreated?.addListener(considerDownload);
 if (!isFirefox) api.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
-  if (!safeBrowserDownload(item) || item.paused || (processedDownloads.has(item.id) && !routingDownloads.has(item.id)) || filenameDecisions.has(item.id)) { suggest(); return; }
+  if (!safeBrowserDownload(item) || item.paused || (pickupRestored && processedDownloads.has(item.id) && !routingDownloads.has(item.id)) || filenameDecisions.has(item.id)) { suggest(); return; }
   filenameDecisions.set(item.id, suggest);
   considerDownload(item);
   return true; // Each independent handoff releases its own completion decision.
