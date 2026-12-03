@@ -105,7 +105,7 @@ fn transport_only_diagnostics() -> bool {
 
 /// Attempts per range before it goes back on the queue.
 const RANGE_ATTEMPTS: usize = 5;
-/// How often an exhausted range goes back on the queue while other ranges complete.
+/// How often an exhausted range goes back on the queue while other ranges are healthy.
 const MAX_REQUEUES: u8 = 2;
 const QUEUED_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -6481,13 +6481,23 @@ impl DownloadManager {
                 .is_none_or(|primary| primary.proven),
             &batch_cancel,
         );
-        // Ranges that exhausted their attempts while others complete, and how
+        // Ranges that exhausted their attempts while others are healthy, and how
         // often each went back on the queue.
         let requeued = Mutex::new(std::collections::VecDeque::<usize>::new());
         let requeues = (0..segments.len())
             .map(|_| std::sync::atomic::AtomicU8::new(0))
             .collect::<Vec<_>>();
         let completed = AtomicUsize::new(0);
+        // Failed attempts across all ranges: when every range fails, the source does.
+        let failures = AtomicUsize::new(0);
+        let other_bytes = |index: usize| {
+            segments
+                .iter()
+                .enumerate()
+                .filter(|&(other, _)| other != index)
+                .map(|(_, segment)| segment.downloaded.load(Ordering::Relaxed))
+                .sum::<u64>()
+        };
         let futures = (0..workers).map(|worker_index| {
             let worker_client = clients[worker_index % clients.len()].clone();
             let mut pool_index = worker_index % clients.len();
@@ -6498,7 +6508,8 @@ impl DownloadManager {
             let next_pool_index = &next_pool_index;
             let worker_slots = worker_slots.clone();
             let growth = &growth;
-            let (requeued, requeues, completed) = (&requeued, &requeues, &completed);
+            let (requeued, requeues, completed, failures, other_bytes) =
+                (&requeued, &requeues, &completed, &failures, &other_bytes);
             async move {
                 let _worker_slot = tokio::select! {
                     permit = worker_slots.clone().acquire_owned() => permit.map_err(|_| EngineError::Cancelled)?,
@@ -6535,6 +6546,8 @@ impl DownloadManager {
                         },
                     };
                     let segment = &segments[index];
+                    let others_before = (other_bytes(index), failures.load(Ordering::Relaxed));
+                    let mut own_failures = 0;
                     // This worker continues the run's first response (see `grow`).
                     let primary_turn = task
                         .prefetched
@@ -6733,6 +6746,8 @@ impl DownloadManager {
                             let Err(error) = result else {
                                 return Ok(());
                             };
+                            own_failures += 1;
+                            failures.fetch_add(1, Ordering::Relaxed);
                             #[cfg(test)]
                             eprintln!("Range {index}, attempt {attempt}: {:?}", error.health_cause(task.health.failed_phase()));
                             let transient = tail::transient(&error)
@@ -6784,11 +6799,14 @@ impl DownloadManager {
                         Err(_) if !primary_turn
                             && !batch_cancel.is_cancelled()
                             && (growth.refused() || growth.refuse()) => return Ok(()),
-                        // Other ranges are completing, so the source is healthy:
-                        // another worker resumes this range from its saved offset.
+                        // Other ranges are completing, or advancing while failing less
+                        // often than this one, so the source is healthy: another worker
+                        // resumes this range from its saved offset.
                         Err(error) if !batch_cancel.is_cancelled()
                             && !growth.refused()
-                            && completed.load(Ordering::Acquire) > 0
+                            && (completed.load(Ordering::Acquire) > 0
+                                || (other_bytes(index) > others_before.0
+                                    && failures.load(Ordering::Relaxed).saturating_sub(others_before.1 + own_failures) < own_failures))
                             && (tail::transient(&error)
                                 || (mirror_pool.len() > 1 && tail::mirror_failover(&error)))
                             && requeues[index].fetch_add(1, Ordering::AcqRel) < MAX_REQUEUES =>

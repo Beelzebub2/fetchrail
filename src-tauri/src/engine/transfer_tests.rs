@@ -55,7 +55,7 @@ const handler = (request, response) => {
   console.log(JSON.stringify([start, end]));
   const visit = {start, end, at: performance.now(), url: request.url}; served.push(visit);
   // The second quarter keeps failing (flaky: six times; dead: always) while the rest is healthy.
-  if ((mode === 'dead-range' || (mode === 'flaky-range' && flaky < 6)) && start >= total/4 && start < total/2) {
+  if ((mode === 'dead-range' || (mode.startsWith('flaky-range') && flaky < 6)) && start >= total/4 && start < total/2) {
     flaky++;
     setTimeout(() => { if (!response.destroyed) response.writeHead(503, {'Retry-After': '0', 'Content-Length': 0}).end(); }, 100);
     return;
@@ -114,6 +114,7 @@ const handler = (request, response) => {
     // Elapsed-time budgets catch up after coarse Windows timers. A fixed 2 ms
     // delay per block can keep healthy peers occupied until ordinary recovery.
     : mode.startsWith('mirror-tail') ? 8*1024*1024
+    : mode === 'flaky-range-slow' ? 128*1024
     : ['queued-skew', 'queued-gated'].includes(mode) && start === 0 ? 2e6 : 0;
   function pump() {
     if (mode === 'host-pause' && !paused && remaining < count - 1024 * 1024) { paused = true; setTimeout(pump, 12000); return; }
@@ -1401,7 +1402,8 @@ async fn rejected_cached_route_replays_the_original_route_with_the_same_range_id
 
 #[tokio::test]
 async fn shared_http2_failures_keep_validated_prefixes_and_the_range_attempt_budget() {
-    // No range ever completes in the "always" mode, so nothing is requeued.
+    // In the "always" mode every range fails together and none completes, so
+    // nothing is requeued.
     for (mode, failures) in [
         ("h2-reset-once", 1),
         ("h2-reset-always", RANGE_ATTEMPTS as u64),
@@ -2349,15 +2351,16 @@ async fn weak_transport_recovers_while_healthy_ranges_continue() {
     fs::remove_dir_all(dir).await.unwrap();
 }
 
-// One range keeps failing while the others complete. Instead of failing the
-// whole file when its attempts run out, the range goes back on the queue and
-// resumes; a range that never recovers still fails after a bounded number of
-// requests.
+// One range keeps failing while the others complete, or are still advancing
+// (slow). Instead of failing the whole file when its attempts run out, the
+// range goes back on the queue and resumes; a range that never recovers still
+// fails after a bounded number of requests.
 #[tokio::test]
 async fn an_exhausted_range_is_requeued_while_healthy_ranges_complete() {
     let total = 4 * 1024 * 1024;
     for (mode, requests) in [
         ("flaky-range", 7),
+        ("flaky-range-slow", 7),
         ("dead-range", RANGE_ATTEMPTS * (1 + MAX_REQUEUES as usize)),
     ] {
         let server = TestServer::new(total, mode);
@@ -2377,7 +2380,7 @@ async fn an_exhausted_range_is_requeued_while_healthy_ranges_complete() {
         )
         .await
         .expect("A failing range must recover or fail within its bounded budget");
-        if mode == "flaky-range" {
+        if mode.starts_with("flaky-range") {
             result.unwrap();
             verify_parts(&dir, &segments).await;
         } else {
