@@ -19,14 +19,16 @@ try {
     const saved={connections:0,queue:"Default"};let listener;
     window.calls=[];window.committed=false;window.failSave=false;
     window.grantWebsiteAccess=true;window.permissionRequests=[];
+    // Like Firefox's user-input handling, the gesture lasts for the synchronous
+    // dispatch of the change event. Real input runs microtasks between listeners,
+    // so a microtask cannot mark its end.
     let permissionGesture=false;
-    document.addEventListener("change", event=>{
-      if(event.target.id!=="browser-session")return;
-      permissionGesture=true;queueMicrotask(()=>{permissionGesture=false;});
-    },true);
+    document.addEventListener("change", event=>{ if(event.target.id==="browser-session")permissionGesture=true; },true);
+    window.addEventListener("change", ()=>{ permissionGesture=false; });
     const tabs=[{id:1,title:"Fixture source",url:"https://fixture.test",incognito:false}];
     window.chrome={
-      storage:{local:{async get(){return {...saved};},async set(values){if(window.failSave)throw Error("Save failed");Object.assign(saved,values);listener?.(Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{newValue}])),"local");}},onChanged:{addListener(fn){listener=fn;}}},
+      // Extension storage completes in a later task, never within the gesture.
+      storage:{local:{async get(){await new Promise(resolve=>setTimeout(resolve));return {...saved};},async set(values){if(window.failSave)throw Error("Save failed");Object.assign(saved,values);listener?.(Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{newValue}])),"local");}},onChanged:{addListener(fn){listener=fn;}}},
       permissions:{async request(options){
         window.permissionRequests.push({options,permissionGesture});
         if(!permissionGesture)throw Error("Permission must be requested during the initiating gesture");
