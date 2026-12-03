@@ -94,7 +94,8 @@ impl OriginGate {
             admission: Mutex::new(()),
         }
     }
-    #[cfg(test)]
+    // The Android engine shares this file and calls it; the desktop engine uses acquire_current.
+    #[allow(dead_code)]
     pub async fn acquire(
         self: &Arc<Self>,
         limit: usize,
