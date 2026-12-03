@@ -103,7 +103,7 @@ The same HTTP(S) handoff works across sites; it does not require a site-specific
 
 Session support is off until explicitly enabled. POST bodies, blob/data files, protected streams and credentials hidden by the browser cannot be replayed. One-time links can fail verification or expire before a scheduled start; those transfers remain in the browser or require reopening their download page. The batch follows clear download controls; it cannot infer arbitrary site-specific buttons or bypass login/CAPTCHA steps.
 
-Verification compares available size, MIME and strong entity tags and retains the qualified response. Empty and unknown-length responses are supported with stable identity. Encoded responses or responses without sufficient identity remain in the browser with an explanation. Restarting or pausing a single-use response can still require a fresh link. Page scanning includes supported current media sources and permitted frames, preserves navigation fragments, and discloses truncation at 1,000 items; it does not support protected streaming formats.
+Verification compares available size, MIME and the file's identity (a strong entity tag, or a `Last-Modified` date at least a minute old) and keeps the qualified response streaming as the first connection. Empty and unknown-length responses are supported with stable identity. Encoded responses or responses without sufficient identity remain in the browser with an explanation. Restarting or pausing a single-use response can still require a fresh link. Page scanning includes supported current media sources and permitted frames, preserves navigation fragments, and discloses truncation at 1,000 items; it does not support protected streaming formats.
 
 ## Reliability qualification
 

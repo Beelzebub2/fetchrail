@@ -88,7 +88,6 @@ const handler = (request, response) => {
   if (mode === 'handoff-range-changed' && range) headers.ETag = '"changed"';
   if (mode === 'handoff-no-validator') delete headers.ETag;
   if (mode === 'handoff-no-ranges') headers['Accept-Ranges'] = 'none';
-  if (mode === 'probe-filename-changed') { headers.ETag = '"changed"'; headers['Content-Disposition'] = 'attachment; filename="wrong.bin"'; }
   if (mode.startsWith('lastmod')) {
     // kernel.org's shape: known length, an old Last-Modified, no ETag and no Content-Disposition.
     delete headers.ETag;
@@ -96,7 +95,6 @@ const handler = (request, response) => {
     // Fail loudly if a date-based If-Range is ever sent.
     if (request.headers['if-range']) { response.writeHead(412).end(); return; }
   }
-  if (mode === 'probe-filename-slow') { setTimeout(() => { if (!response.destroyed) response.writeHead(partial ? 206 : 200, headers).end(body.subarray(0, end-start+1)); }, 2500); return; }
   response.writeHead(partial ? 206 : 200, headers);
   response.flushHeaders();
   if (mode === 'weak' && fail) { response.write(body.subarray(0, 1024)); return; }
@@ -909,20 +907,21 @@ async fn identical_mirror_metadata_cannot_publish_mixed_bytes_without_matching_s
     fs::remove_dir_all(dir).await.unwrap();
 }
 
-// A browser-owned full response is pinned before the downloader decides
-// whether it can safely split the file. A rejected or ambiguous probe must not
-// throw away that already-authorized response.
+// A browser-owned full response keeps streaming as worker 0 while range
+// workers ask for the rest. A valid 206 splits the file; any refusal, however
+// slow, leaves the original response to finish it, so a single-use URL is never
+// requested twice for the same bytes.
 #[tokio::test]
-async fn browser_handoff_qualifies_ranges_without_losing_the_original_stream() {
-    let total = 1024 * 1024;
-    for (mode, expected) in [
+async fn browser_handoff_grows_from_the_original_stream_and_never_loses_it() {
+    let total = 4 * 1024 * 1024;
+    for (mode, splits) in [
         ("normal", true),
-        ("ignore", false),
-        ("invalid", false),
-        ("handoff-range-denied", false),
-        ("handoff-range-changed", false),
-        ("handoff-range-slow", false),
-        ("handoff-range-throttled", false),
+        ("ignore", true),
+        ("invalid", true),
+        ("handoff-range-denied", true),
+        ("handoff-range-changed", true),
+        ("handoff-range-slow", true),
+        ("handoff-range-throttled", true),
         ("handoff-no-validator", false),
         ("handoff-no-ranges", false),
     ] {
@@ -949,45 +948,98 @@ async fn browser_handoff_qualifies_ranges_without_losing_the_original_stream() {
             validator: representation_validator(full.0.headers()),
             final_url: Some(full.0.url().clone()),
         };
-        *task.browser_verification.lock().unwrap() = Some(verified.clone());
-        *task.prefetched.lock().unwrap() = Some(full);
+        let primary = grow::Primary::new(full, false);
+        let planned = browser_ranges::plan(verified, &primary);
+        assert_eq!(planned.accepts_ranges, splits, "{mode}");
+        *task.prefetched.lock().unwrap() = Some(primary);
 
-        let qualified = browser_ranges::qualify(&client, &server.url, &task, &cancel, verified)
-            .await
-            .unwrap();
-        assert_eq!(qualified.accepts_ranges, expected, "{mode}");
-        let persisted = task.browser_verification.lock().unwrap().clone().unwrap();
-        assert_eq!(persisted.accepts_ranges, expected, "{mode}");
-        let prefetched = task.prefetched.lock().unwrap().take();
-        if expected {
-            assert!(
-                prefetched.is_none(),
-                "Release the full response before splitting"
+        let dir = std::env::temp_dir().join(format!("fetchrail-handoff-{}", Uuid::new_v4()));
+        let ranges = split_ranges(total, if splits { 4 } else { 1 });
+        prepare_parts(&dir, &planned, &ranges).await.unwrap();
+        let segments = segment_counters(&dir, &ranges).await.unwrap();
+        let started = Instant::now();
+        DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task,
+            &cancel,
+            &server.url,
+            &dir,
+            &segments,
+            &planned,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        verify_parts(&dir, &segments).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{mode}: a refusal must not wait for slow or throttled range workers"
+        );
+        assert!(task.prefetched.lock().unwrap().is_none(), "{mode}");
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|served| **served == (0, total - 1))
+                .count(),
+            1,
+            "{mode}: the original response is the only full-body request"
+        );
+        if mode == "normal" {
+            assert_eq!(
+                requests.len(),
+                4,
+                "worker 0 stops at its boundary: {requests:?}"
             );
-            let dir = std::env::temp_dir().join(format!("fetchrail-handoff-{}", Uuid::new_v4()));
-            let ranges = split_ranges(total, 4);
-            prepare_parts(&dir, &qualified, &ranges).await.unwrap();
-            let segments = segment_counters(&dir, &ranges).await.unwrap();
-            DownloadManager::download_ranges(
-                &client,
-                &RateLimiter::new(0),
-                &task,
-                &cancel,
-                &server.url,
-                &dir,
-                &segments,
-                &qualified,
-            )
-            .await
-            .unwrap();
-            verify_parts(&dir, &segments).await;
-            fs::remove_dir_all(dir).await.unwrap();
-        } else {
-            let (response, _origin, _global) = prefetched.expect(mode);
-            let bytes = response.bytes().await.unwrap();
-            assert_eq!(bytes.len() as u64, total, "{mode}");
-            assert!(bytes.iter().all(|&byte| byte == 0x5a), "{mode}");
         }
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
+// A manual start sends one GET. A 206 to `bytes=0-` both probes the file and
+// becomes worker 0's stream; a server that ignores ranges serves the whole file
+// on that same response.
+#[tokio::test]
+async fn a_fresh_start_streams_its_probe_response_as_the_first_range() {
+    let total = 4 * 1024 * 1024;
+    for (mode, splits) in [("normal", true), ("ignore", false)] {
+        let server = TestServer::new(total, mode);
+        let client = download_client_builder().no_proxy().build().unwrap();
+        let (probe, primary) =
+            DownloadManager::first_response(&client, &server.url, None, None, true)
+                .await
+                .unwrap();
+        assert_eq!(probe.accepts_ranges, splits, "{mode}");
+        assert_eq!(probe.total_bytes, Some(total), "{mode}");
+        let primary = primary.expect("the probe response is kept open");
+        assert_eq!(primary.proven, splits, "{mode}");
+        let task = task();
+        *task.prefetched.lock().unwrap() = Some(primary);
+        let dir = std::env::temp_dir().join(format!("fetchrail-first-{}", Uuid::new_v4()));
+        let ranges = split_ranges(total, if splits { 4 } else { 1 });
+        prepare_parts(&dir, &probe, &ranges).await.unwrap();
+        let segments = segment_counters(&dir, &ranges).await.unwrap();
+        DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task,
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &segments,
+            &probe,
+        )
+        .await
+        .unwrap();
+        verify_parts(&dir, &segments).await;
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests[0], (0, total - 1), "{mode}");
+        assert_eq!(
+            requests.len(),
+            if splits { 4 } else { 1 },
+            "{mode}: {requests:?}"
+        );
+        fs::remove_dir_all(dir).await.unwrap();
     }
 }
 
@@ -1086,26 +1138,6 @@ async fn changed_get_metadata_does_not_inherit_the_heads_length_or_name() {
     assert_eq!(probe.validator, Some("\"fixture\"".into()));
     assert!(probe.accepts_ranges);
     assert_eq!(probe.suggested_file_name, None);
-}
-
-#[tokio::test]
-async fn optional_filename_probe_is_bounded_and_cannot_mix_representations() {
-    for mode in ["probe-filename-slow", "probe-filename-changed"] {
-        let total = 1024 * 1024;
-        let server = TestServer::new(total, mode);
-        let client = download_client_builder().no_proxy().build().unwrap();
-        let probe = tokio::time::timeout(
-            Duration::from_secs(2),
-            DownloadManager::probe_with_client(&client, &server.url, None, None),
-        )
-        .await
-        .expect("An optional filename must not hold up the transfer")
-        .unwrap();
-        assert_eq!(probe.total_bytes, Some(total));
-        assert_eq!(probe.validator, Some("\"fixture\"".into()));
-        assert!(probe.accepts_ranges);
-        assert_eq!(probe.suggested_file_name, None);
-    }
 }
 
 #[tokio::test]

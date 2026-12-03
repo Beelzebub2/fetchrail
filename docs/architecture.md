@@ -25,13 +25,17 @@ Fetchrail combines a Rust transfer engine, a Tauri desktop shell, a React interf
 
 ## Transfer engine
 
-Fetchrail probes a URL before transfer. For files with a known length and working byte ranges, it divides the representation into non-overlapping segments and fetches them concurrently through a shared HTTP client. Connection counts adapt to file size and server support within the configured limit.
+An HTTP transfer starts with one GET, and the bytes start flowing immediately ("start, then grow"). A fresh download asks for `bytes=0-`. That response supplies the length, validator and filename, then keeps streaming as the first connection. For files with a known length and a representation validator, Fetchrail divides the representation into non-overlapping ranges and fetches them concurrently through a shared HTTP client. Connection counts adapt to file size and server support within the configured limit.
+
+- A `206` for the whole file proves range support. Range workers fetch the other ranges, and the first connection stops at the end of its range unless the next one is still unclaimed.
+- A browser capture's verified `200` response is the first connection, but range support is not yet proven. The first valid range response proves it.
+- A refusal before proof makes the range workers stand down without writing, and the first connection finishes the file alone. A refusal is a `200`, a `4xx`, an invalid `Content-Range`, a changed validator, or no answer within three seconds of the first connection reaching its boundary. Single-use links are never requested twice for the same bytes.
 
 The HTTP client enables adaptive HTTP/2 receive windows. Each transfer buffers small network chunks into 1 MiB disk writes, and flushes buffered bytes on completion, pause, and failure. Transient request and body errors retry only the affected segment from its saved offset while healthy connections continue. Non-range streams restart from zero; permanent errors still stop the whole transfer.
 
 Validated large multipart transfers write non-overlapping ranges into one private sparse staging file with synced per-range SHA-256 checkpoints. On the same filesystem, Fetchrail hard-links a complete staging file into a destination-local temporary name; legacy multipart transfers and cross-volume destinations use a checked streaming copy. Windows attachment policy runs before publication, and every byte is verified against a pre-scan digest or durable range commitments. Qualifying Windows checks can overlap scanning under a change notification; any change or unavailable proof retains protected verification. A versioned recovery journal commits the verified content and file identity. Interrupted publications reverify those commitments before no-overwrite publication. Final renames and state writes are serialized to prevent collisions between simultaneous downloads. See [Windows finalization](windows-finalization.md).
 
-If a server ignores ranges, Fetchrail discards the segmented attempt and retries as a single stream. Progress events are emitted at a bounded rate so a fast connection does not trigger a React render for every network chunk. Failed transfers stop their progress reporter.
+If a server ignores ranges after they were proven, Fetchrail discards the segmented attempt and retries as a single stream. Progress events are emitted at a bounded rate so a fast connection does not trigger a React render for every network chunk. Failed transfers stop their progress reporter.
 
 Global and per-file token buckets shape streamed writes in bounded slices and react to live limit changes. Each file's connections share its bucket, and all files share the global bucket. Network buffering can cause brief initial bursts; limits govern sustained transfer throughput. Throttle waits are cancellable.
 

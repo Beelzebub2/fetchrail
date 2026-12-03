@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 mod browser_ranges;
+mod grow;
 mod mirrors;
 mod remote_download;
 mod remote_transport;
@@ -92,7 +93,6 @@ const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 const QUEUED_RANGE_BYTES: u64 = 64 * 1024 * 1024;
-const FILENAME_PROBE_BUDGET: Duration = Duration::from_secs(1);
 
 fn initial_checkpoint_interval(index: usize, workers: usize, range_bytes: u64) -> Duration {
     if range_bytes < 64 * 1024 * 1024 {
@@ -1460,7 +1460,7 @@ struct DownloadTask {
     running: AtomicBool,
     request_context: Option<BrowserRequestContext>,
     browser_verification: Mutex<Option<ProbeResult>>,
-    prefetched: Mutex<Option<VerifiedResponse>>,
+    prefetched: Mutex<Option<grow::Primary>>,
     limiter: RateLimiter,
     performance: Mutex<Option<Arc<crate::performance::LivePolicy>>>,
     received_sha256: Mutex<Option<String>>,
@@ -4159,7 +4159,8 @@ impl DownloadManager {
         let task = self.task(id).await?;
         if let Some(verification) = verification {
             *task.browser_verification.lock().unwrap() = Some(verification.probe);
-            *task.prefetched.lock().unwrap() = Some(verification.response);
+            *task.prefetched.lock().unwrap() =
+                Some(grow::Primary::new(verification.response, false));
         }
         task.record
             .write()
@@ -5831,6 +5832,8 @@ impl DownloadManager {
             trace.phase(trace::Phase::Probe);
         }
         let verified = task.browser_verification.lock().unwrap().clone();
+        // Held locally until the transfer starts, so an early exit releases its permits.
+        let mut first_stream = None;
         let probe = if remote_transport::is_remote_url(&url) {
             let expected_sha256 = task.record.read().await.expected_sha256.clone();
             let info = tokio::select! {
@@ -5854,17 +5857,29 @@ impl DownloadManager {
                 },
                 final_url: Some(url.clone()),
             }
-        } else if let Some(verified) = verified {
-            browser_ranges::qualify(&self.client, &url, &task, &cancel, verified).await?
+        } else if let Some(verified) =
+            verified.filter(|_| task.prefetched.lock().unwrap().is_some())
+        {
+            let primary = task.prefetched.lock().unwrap();
+            browser_ranges::plan(verified, primary.as_ref().expect("verified primary"))
         } else {
-            transfer_span!(
+            // A fresh start streams its probe response; saved parts need only metadata.
+            let fresh = !fs::try_exists(
+                self.part_dir(task.record.read().await.id)
+                    .join("transfer.json"),
+            )
+            .await
+            .unwrap_or(false);
+            let (probe, primary) = transfer_span!(
                 task.trace.as_deref(),
                 Probe,
                 tokio::select! {
-                    result = self.probe(&url, task.request_context.as_ref(), Some(&task.health)) => result,
+                    result = Self::first_response(&self.client, &url, task.request_context.as_ref(), Some(&task.health), fresh) => result,
                     _ = cancel.cancelled() => Err(EngineError::Cancelled),
                 }
-            )?
+            )?;
+            first_stream = primary;
+            probe
         };
 
         if let Some(size) = task
@@ -6158,6 +6173,9 @@ impl DownloadManager {
             total,
         );
 
+        if first_stream.is_some() {
+            *task.prefetched.lock().unwrap() = first_stream.take();
+        }
         let transfer_result = async {
             let first_result = if remote_transport::is_remote_url(&url) {
                 remote_download::download_ranges(
@@ -6204,6 +6222,13 @@ impl DownloadManager {
                     accepts_ranges: false,
                     ..probe.clone()
                 };
+                // An untouched first response still starts at byte 0 and serves the fallback.
+                drop(
+                    task.prefetched
+                        .lock()
+                        .unwrap()
+                        .take_if(|primary| primary.offset != 0),
+                );
                 prepare_parts(&part_dir, &fallback, &ranges).await?;
                 let single = segment_counters(&part_dir, &ranges).await?;
                 *segments.lock().expect("segments mutex poisoned") = single.clone();
@@ -6237,6 +6262,8 @@ impl DownloadManager {
             Ok::<(), EngineError>(())
         }
         .await;
+        // A first stream left mid-file cannot serve a later run; release its permits.
+        drop(task.prefetched.lock().unwrap().take());
 
         progress_stop.cancel();
         let _ = progress_handle.await;
@@ -6408,6 +6435,14 @@ impl DownloadManager {
         // Each original worker owns one slot until its canonical queue is
         // exhausted. Tail helpers can reserve only slots already released.
         let worker_slots = Arc::new(tokio::sync::Semaphore::new(workers));
+        let growth = grow::Growth::new(
+            task.prefetched
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|primary| primary.proven),
+            &batch_cancel,
+        );
         let futures = (0..workers).map(|worker_index| {
             let worker_client = clients[worker_index % clients.len()].clone();
             let mut pool_index = worker_index % clients.len();
@@ -6417,6 +6452,7 @@ impl DownloadManager {
             let next_range = &next_range;
             let next_pool_index = &next_pool_index;
             let worker_slots = worker_slots.clone();
+            let growth = &growth;
             async move {
                 let _worker_slot = tokio::select! {
                     permit = worker_slots.clone().acquire_owned() => permit.map_err(|_| EngineError::Cancelled)?,
@@ -6429,18 +6465,34 @@ impl DownloadManager {
                     .expect("task performance poisoned")
                     .clone();
                 let mut range_permit = None;
+                let mut forced = None;
                 loop {
                     task.check_stopped(batch_cancel)?;
-                    let index = next_range.fetch_add(1, Ordering::Relaxed);
+                    let index = match forced.take() {
+                        Some(index) => index,
+                        // After a refusal the first stream finishes every range in order.
+                        None if growth.refused() => return Ok(()),
+                        None => next_range.fetch_add(1, Ordering::Relaxed),
+                    };
                     let Some(segment) = segments.get(index) else {
                         return Ok(());
                     };
+                    // This worker continues the run's first response (see `grow`).
+                    let primary_turn = task
+                        .prefetched
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|primary| primary.offset == segment.range.start);
+                    let unproven_primary = primary_turn && !growth.proven();
                     let handoff = tail::Handoff::new(
                         worker_slots.clone(), next_range, segments.len(),
                         shared && probe.accepts_ranges && probe.validator.is_some() && probe.final_url.is_some(),
                     );
                     // Retry only this range so healthy connections keep their throughput.
                     let result = async {
+                        // Range workers stand down unsent when ranges are refused.
+                        let batch_cancel = growth.cancel_for(primary_turn, batch_cancel);
                         #[cfg(feature = "test-tools")]
                         let mut previous_retry_cause = None;
                         let mut recovery = PeerRecovery::Peers;
@@ -6466,7 +6518,8 @@ impl DownloadManager {
                                 }
                             }
                             task.check_stopped(batch_cancel)?;
-                            if let Some(policy) = &policy {
+                            // The open first stream never queues behind range workers.
+                            if let Some(policy) = policy.as_ref().filter(|_| !primary_turn) {
                                 if range_permit.is_none() || policy.should_drain() {
                                     drop(range_permit.take());
                                     segment.waiting.store(true, Ordering::Relaxed);
@@ -6505,7 +6558,10 @@ impl DownloadManager {
                                 workers,
                                 shared,
                                 live_peer_rate,
-                                if source_probe.accepts_ranges && source_probe.validator.is_some() {
+                                // Until ranges are proven, the first stream is never replaced.
+                                if unproven_primary {
+                                    PeerRecovery::Disabled
+                                } else if source_probe.accepts_ranges && source_probe.validator.is_some() {
                                     if attempt < 2 {
                                         recovery
                                     } else {
@@ -6516,7 +6572,8 @@ impl DownloadManager {
                                 },
                                 &rehashed_bytes,
                                 None,
-                                Some(&handoff),
+                                (!unproven_primary).then_some(&handoff),
+                                (!primary_turn).then_some(growth),
                             )
                             .await;
                             // Yielded acknowledges that the original writer and
@@ -6572,7 +6629,7 @@ impl DownloadManager {
                                         let result = Self::download_segment(&client, pool, limiter, task, batch_cancel,
                                             source_url, part_dir, index, segment, source_probe, peer_rate, segments, workers,
                                             shared, live_peer_rate, PeerRecovery::ObserveOnly(yielded_bps.unwrap_or(before_bps)),
-                                            &fallback_rehashed, None, None).await.map(|_| ());
+                                            &fallback_rehashed, None, None, None).await.map(|_| ());
                                         if result.is_err() {
                                             if let Some(source) = selected {
                                                 source.failures.fetch_add(1, Ordering::Relaxed);
@@ -6664,9 +6721,34 @@ impl DownloadManager {
                         unreachable!()
                     }
                     .await;
+                    let result = match result {
+                        // Ranges failed before a 206 proved them; nothing was
+                        // written, and the first stream finishes the file alone.
+                        Err(_) if !primary_turn
+                            && !batch_cancel.is_cancelled()
+                            && (growth.refused() || growth.refuse()) => return Ok(()),
+                        result => result,
+                    };
                     if result.is_err() {
                         batch_cancel.cancel();
                         return result;
+                    }
+                    let boundary = segment.range.end.saturating_add(1);
+                    if primary_turn
+                        && task
+                            .prefetched
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|primary| primary.offset == boundary)
+                    {
+                        forced = growth
+                            .continue_after(index, next_range, segments.len(), batch_cancel)
+                            .await;
+                        if forced.is_none() {
+                            // A range worker owns the next range; release this stream.
+                            drop(task.prefetched.lock().unwrap().take_if(|primary| primary.offset == boundary));
+                        }
                     }
                 }
             }
@@ -6729,6 +6811,12 @@ impl DownloadManager {
             }
         };
         let results = tokio::select! { results = join_all(futures) => results, _ = receiving_rates => unreachable!() };
+        if growth.refused() {
+            // The source refused ranges; the first stream did all the work.
+            let mut record = task.record.write().await;
+            record.connections = 1;
+            record.resume_supported = Some(false);
+        }
         let errors = results
             .into_iter()
             .filter_map(Result::err)
@@ -6803,6 +6891,85 @@ impl DownloadManager {
         result
     }
 
+    /// Status, identity and exact Content-Range checks for a response a range
+    /// worker opened. Worker 0's first response passed them when it arrived.
+    async fn check_range_response(
+        response: &reqwest::Response,
+        probe: &ProbeResult,
+        requested_range: bool,
+        absolute_start: u64,
+        range: ByteRange,
+        policy: Option<&Arc<crate::performance::LivePolicy>>,
+    ) -> EngineResult<()> {
+        if !response.status().is_success() || response.status() == StatusCode::NO_CONTENT {
+            if response.status() == StatusCode::TOO_MANY_REQUESTS
+                || response.status() == StatusCode::SERVICE_UNAVAILABLE
+            {
+                if let Some(policy) = policy {
+                    policy.throttled();
+                }
+                let delay =
+                    retry_after(response.headers(), Utc::now()).unwrap_or(Duration::from_secs(2));
+                origin_budget(response.url()).cool_down(delay).await;
+                return Err(EngineError::RetryAfter {
+                    status: response.status(),
+                    delay,
+                });
+            }
+            return Err(EngineError::Http(response.status()));
+        }
+        reject_html_page(response.headers())?;
+        if probe
+            .final_url
+            .as_ref()
+            .is_some_and(|expected| expected != response.url())
+        {
+            return Err(EngineError::Message(
+                "Download redirect changed. Restart using the new source.".into(),
+            ));
+        }
+        if let Some(expected) = &probe.validator {
+            if !expected.matches(response.headers()) {
+                return Err(EngineError::Observed(
+                    crate::health::Cause::SourceChanged,
+                    "File changed while downloading. Refresh the link and restart safely.",
+                ));
+            }
+        }
+        if requested_range && response.status() != StatusCode::PARTIAL_CONTENT {
+            return Err(EngineError::RangeUnsupported);
+        }
+        if response.status() == StatusCode::PARTIAL_CONTENT {
+            if !requested_range {
+                return Err(EngineError::Message(
+                    "Server sent an unsolicited partial representation.".into(),
+                ));
+            }
+            let (actual_start, actual_end, actual_total) = parse_content_range(response.headers())
+                .ok_or_else(|| {
+                    EngineError::Observed(
+                        crate::health::Cause::RangeInvalid,
+                        "Server returned an invalid Content-Range.",
+                    )
+                })?;
+            let expected_end = if range.end == u64::MAX {
+                actual_end
+            } else {
+                range.end
+            };
+            if actual_start != absolute_start
+                || actual_end != expected_end
+                || actual_total != probe.total_bytes
+            {
+                return Err(EngineError::Observed(
+                    crate::health::Cause::RangeInvalid,
+                    "Server returned bytes outside the requested range.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn download_segment(
         client: &Client,
@@ -6824,6 +6991,7 @@ impl DownloadManager {
         rehashed_bytes: &AtomicU64,
         ephemeral: Option<&tail::Ephemeral>,
         handoff: Option<&tail::Handoff<'_>>,
+        growth: Option<&grow::Growth>,
     ) -> EngineResult<tail::SegmentEnd> {
         let recover_peer = !matches!(recovery, PeerRecovery::Disabled);
         let may_retry = !matches!(
@@ -6945,26 +7113,37 @@ impl DownloadManager {
         if let Some(trace) = &task.trace {
             trace.requests.fetch_add(1, Ordering::Relaxed);
         }
-        let prefetched = if existing == 0 && !requested_range {
-            task.prefetched.lock().unwrap().take()
-        } else {
-            None
+        // Worker 0 keeps the run's first response; it was checked when it arrived.
+        let primary = ephemeral
+            .is_none()
+            .then(|| {
+                task.prefetched
+                    .lock()
+                    .unwrap()
+                    .take_if(|primary| primary.offset == absolute_start)
+            })
+            .flatten();
+        let (response, mut leftover, carried) = match primary {
+            Some(primary) => (primary.response, primary.leftover, Some(primary.proven)),
+            None => (
+                send_admitted_with_pool(
+                    client,
+                    request_for(request_url)?,
+                    cancel,
+                    pool_index,
+                    Some(&task.health),
+                    #[cfg(feature = "test-tools")]
+                    task.trace.as_deref(),
+                )
+                .await?,
+                Vec::new(),
+                None,
+            ),
         };
-        let mut response = if let Some(response) = prefetched {
-            response
-        } else {
-            send_admitted_with_pool(
-                client,
-                request_for(request_url)?,
-                cancel,
-                pool_index,
-                Some(&task.health),
-                #[cfg(feature = "test-tools")]
-                task.trace.as_deref(),
-            )
-            .await?
-        };
-        if request_url != url && matches!(response.0.status().as_u16(), 400 | 401 | 403 | 404 | 410)
+        let mut response = response;
+        if carried.is_none()
+            && request_url != url
+            && matches!(response.0.status().as_u16(), 400 | 401 | 403 | 404 | 410)
         {
             // The ephemeral route may have expired. Replay the original route
             // once, with ordinary redirect stripping and exact representation
@@ -6986,7 +7165,7 @@ impl DownloadManager {
             .await?;
         }
         segment.waiting.store(true, Ordering::Relaxed);
-        let (response, _origin_permit, _global_permit) = response;
+        let (mut response, origin_permit, global_permit) = response;
         #[cfg(feature = "test-tools")]
         if let Some(trace) = &task.trace {
             trace.protocol(response.version());
@@ -6997,78 +7176,26 @@ impl DownloadManager {
                 trace.refusals.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let origin = origin_budget(response.url());
-
-        if !response.status().is_success() || response.status() == StatusCode::NO_CONTENT {
-            if response.status() == StatusCode::TOO_MANY_REQUESTS
-                || response.status() == StatusCode::SERVICE_UNAVAILABLE
-            {
-                if let Some(policy) = &policy {
-                    policy.throttled();
-                }
-                let delay =
-                    retry_after(response.headers(), Utc::now()).unwrap_or(Duration::from_secs(2));
-                origin.cool_down(delay).await;
-                return Err(EngineError::RetryAfter {
-                    status: response.status(),
-                    delay,
-                });
-            }
-            return Err(EngineError::Http(response.status()));
-        }
-        reject_html_page(response.headers())?;
-        if probe
-            .final_url
-            .as_ref()
-            .is_some_and(|expected| expected != response.url())
-        {
-            return Err(EngineError::Message(
-                "Download redirect changed. Restart using the new source.".into(),
-            ));
-        }
-        if let Some(expected) = &probe.validator {
-            if !expected.matches(response.headers()) {
-                return Err(EngineError::Observed(
-                    crate::health::Cause::SourceChanged,
-                    "File changed while downloading. Refresh the link and restart safely.",
-                ));
-            }
-        }
-        if requested_range && response.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(EngineError::RangeUnsupported);
-        }
-        if response.status() == StatusCode::PARTIAL_CONTENT {
-            if !requested_range {
-                return Err(EngineError::Message(
-                    "Server sent an unsolicited partial representation.".into(),
-                ));
-            }
-            let (actual_start, actual_end, actual_total) = parse_content_range(response.headers())
-                .ok_or_else(|| {
-                    EngineError::Observed(
-                        crate::health::Cause::RangeInvalid,
-                        "Server returned an invalid Content-Range.",
-                    )
-                })?;
-            let expected_end = if range.end == u64::MAX {
-                actual_end
-            } else {
-                range.end
-            };
-            if actual_start != absolute_start
-                || actual_end != expected_end
-                || actual_total != probe.total_bytes
-            {
-                return Err(EngineError::Observed(
-                    crate::health::Cause::RangeInvalid,
-                    "Server returned bytes outside the requested range.",
-                ));
+        if carried.is_none() {
+            Self::check_range_response(
+                &response,
+                probe,
+                requested_range,
+                absolute_start,
+                range,
+                policy.as_ref(),
+            )
+            .await?;
+            // Any valid 206 proves ranges; once worker 0 took the rest, stand down unwritten.
+            if requested_range && growth.is_some_and(|growth| !growth.prove()) {
+                return Ok(tail::SegmentEnd::StoodDown);
             }
         }
 
         #[cfg(feature = "test-tools")]
         if let Some(trace) = task.trace.as_deref().filter(|_| {
-            crate::platform::test_root().is_ok_and(|root| root.is_some())
+            carried.is_none()
+                && crate::platform::test_root().is_ok_and(|root| root.is_some())
                 && std::env::var("FETCHRAIL_TEST_RECEIVE_MODE").is_ok_and(|v| v == "memory")
         }) {
             if existing != 0
@@ -7106,7 +7233,6 @@ impl DownloadManager {
                 .map_or(TRANSFER_BUFFER_SIZE, |p| p.buffer_bytes),
             output,
         );
-        let mut stream = response.bytes_stream();
         segment.active.store(true, Ordering::Relaxed);
         let started = Instant::now();
         let mut progress_at = started;
@@ -7141,11 +7267,16 @@ impl DownloadManager {
             loop {
                 task.check_stopped(cancel)?;
                 let waiting_at = Instant::now();
-                let item = transfer_span!(task.trace.as_deref(),Body,tokio::select! {
-                    item = stream.next() => Some(item),
-                    _ = cancel.cancelled() => return Err(EngineError::Cancelled),
-                    _ = tokio::time::sleep(Duration::from_secs(5).saturating_sub(response_wait)), if recover_peer => None,
-                });
+                let item = if leftover.is_empty() {
+                    transfer_span!(task.trace.as_deref(),Body,tokio::select! {
+                        item = response.chunk() => Some(item.transpose()),
+                        _ = cancel.cancelled() => return Err(EngineError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_secs(5).saturating_sub(response_wait)), if recover_peer => None,
+                    })
+                } else {
+                    // Bytes worker 0 read past its previous boundary.
+                    Some(Some(Ok(std::mem::take(&mut leftover).into())))
+                };
                 let waited = waiting_at.elapsed();
                 response_wait += waited;
                 progress_body_wait += waited;
@@ -7214,21 +7345,28 @@ impl DownloadManager {
                 }
                 let Some(item) = item else { continue; };
                 let Some(chunk) = item else { break; };
-                let chunk = chunk.map_err(|error| {
+                let mut chunk = chunk.map_err(|error| {
                     task.health.failure(crate::health::Phase::Body);
                     EngineError::from(error)
                 })?;
+                let excess = expected_len.map_or(0, |expected| {
+                    written.saturating_add(chunk.len() as u64).saturating_sub(expected)
+                });
+                if excess > 0 {
+                    if carried.is_none() {
+                        return Err(EngineError::Message(
+                            "Server sent more bytes than requested.".into(),
+                        ));
+                    }
+                    // Worker 0's stream continues past this range; keep the rest for the next.
+                    leftover = chunk.split_off(chunk.len() - excess as usize).to_vec();
+                }
                 #[cfg(feature = "test-tools")]
                 let _processing = task.trace.as_deref().map(|trace| trace.guard(trace::Phase::BodyProcessing));
                 #[cfg(feature = "test-tools")]
                 if let Some(trace) = &task.trace {trace.received(chunk.len() as u64);}
                 task.health.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 written = written.saturating_add(chunk.len() as u64);
-                if expected_len.is_some_and(|expected| written > expected) {
-                    return Err(EngineError::Message(
-                        "Server sent more bytes than requested.".into(),
-                    ));
-                }
                 let mut offset = 0;
                 while offset < chunk.len() {
                     let size = limiter
@@ -7324,6 +7462,9 @@ impl DownloadManager {
                     progress_bytes = written;
                     progress_body_wait = Duration::ZERO;
                     progress_at = Instant::now();
+                }
+                if carried.is_some() && expected_len == Some(written) {
+                    break;
                 }
             }
             Ok::<(), EngineError>(())
@@ -7432,6 +7573,17 @@ impl DownloadManager {
         }
         if !shared && peers.len() == 1 {
             *task.received_sha256.lock().expect("received hash poisoned") = received_digest;
+        }
+        if let Some(proven) = carried.filter(|_| range.end != u64::MAX) {
+            // Park the still-open first stream at the boundary for whoever continues.
+            if probe.total_bytes.is_some_and(|total| range.end + 1 < total) {
+                *task.prefetched.lock().unwrap() = Some(grow::Primary {
+                    response: (response, origin_permit, global_permit),
+                    offset: range.end + 1,
+                    leftover,
+                    proven,
+                });
+            }
         }
         Ok(tail::SegmentEnd::Complete)
     }
@@ -7637,122 +7789,72 @@ impl DownloadManager {
         context: Option<&BrowserRequestContext>,
         health: Option<&crate::health::Health>,
     ) -> EngineResult<ProbeResult> {
-        let mut total_bytes = None;
-        let mut accepts_ranges = false;
-        let mut suggested_file_name = None;
-        let mut validator = None;
-        let mut final_url = None;
+        Ok(Self::first_response(client, url, context, health, false)
+            .await?
+            .0)
+    }
 
-        let head = Self::metadata_request(
-            client,
-            client
-                .head(url.clone())
-                .headers(context_headers(context)?)
-                .header(ACCEPT_ENCODING, "identity"),
-            url,
-            health,
-        )
-        .await;
-        if matches!(&head, Err(EngineError::RetryAfter { .. })) {
-            return Err(head.unwrap_err());
-        }
-        if let Ok(response) = head {
-            if response.status().is_success() {
-                reject_html_page(response.headers())?;
-                total_bytes = content_length_from_headers(response.headers());
-                accepts_ranges = header_has_bytes(response.headers());
-                suggested_file_name = file_name_from_headers(response.headers());
-                validator = representation_validator(response.headers());
-                final_url = Some(response.url().clone());
-            }
-        }
-
-        if total_bytes.is_none() || total_bytes == Some(0) || !accepts_ranges || validator.is_none()
-        {
-            let mut request = client
+    /// One GET supplies status, length, validator and filename. A fresh start
+    /// asks for `bytes=0-` and keeps that response open as worker 0's stream;
+    /// otherwise a one-byte range is enough. A server that ignores Range
+    /// answers 200 with the whole file, which is kept for the same reason.
+    async fn first_response(
+        client: &Client,
+        url: &Url,
+        context: Option<&BrowserRequestContext>,
+        health: Option<&crate::health::Health>,
+        open: bool,
+    ) -> EngineResult<(ProbeResult, Option<grow::Primary>)> {
+        let request = |range: Option<&str>| -> EngineResult<reqwest::RequestBuilder> {
+            let request = client
                 .get(url.clone())
                 .headers(context_headers(context)?)
                 .header(ACCEPT_ENCODING, "identity");
-            // A zero-length HEAD can describe a generated export; a range is invalid for a truly empty file.
-            if total_bytes != Some(0) {
-                request = request.header(RANGE, "bytes=0-0");
-            }
-            let response = Self::metadata_request(client, request, url, health).await?;
-            let head_total = total_bytes;
-            let head_validator = validator.clone();
-            let head_url = final_url.clone();
-            if response.status() == StatusCode::PARTIAL_CONTENT {
-                let (start, end, total) =
-                    parse_content_range(response.headers()).ok_or_else(|| {
-                        EngineError::Message("Server returned an invalid Content-Range.".into())
-                    })?;
-                if start != 0 || end != 0 {
-                    return Err(EngineError::Message(
-                        "Server returned an invalid probe range.".into(),
-                    ));
-                }
-                accepts_ranges = true;
-                // The GET representation must supply its own length and identity.
-                // Mixing a changed GET validator with a HEAD length can authorize
-                // the wrong ranges, even when both responses are individually valid.
-                total_bytes = total;
-            } else if response.status().is_success() {
-                accepts_ranges = false;
-                total_bytes = content_length_from_headers(response.headers());
-            }
-            if !response.status().is_success() {
-                return Err(EngineError::Http(response.status()));
-            }
-            reject_html_page(response.headers())?;
-            // Never inherit HEAD identity into a different GET representation.
-            validator = representation_validator(response.headers());
-            final_url = Some(response.url().clone());
-            suggested_file_name = file_name_from_headers(response.headers()).or_else(|| {
-                (head_total == total_bytes && head_validator == validator && head_url == final_url)
-                    .then_some(suggested_file_name)
-                    .flatten()
-            });
-        } else if suggested_file_name.is_none() {
-            // Filename enrichment is optional. It must not inherit the full
-            // metadata retry/cooldown budget or replace an established identity.
-            if let Ok(Ok(response)) = tokio::time::timeout(
-                FILENAME_PROBE_BUDGET,
-                Self::metadata_request(
-                    client,
-                    client
-                        .get(url.clone())
-                        .headers(context_headers(context)?)
-                        .header(RANGE, "bytes=0-0")
-                        .header(ACCEPT_ENCODING, "identity"),
-                    url,
-                    health,
-                ),
-            )
-            .await
-            {
-                let coherent_range =
-                    parse_content_range(response.headers()).is_some_and(|(start, end, total)| {
-                        start == 0 && end == 0 && total == total_bytes
-                    });
-                if response.status() == StatusCode::PARTIAL_CONTENT
-                    && coherent_range
-                    && representation_validator(response.headers()) == validator
-                    && final_url.as_ref() == Some(response.url())
-                    && reject_html_page(response.headers()).is_ok()
-                {
-                    suggested_file_name = file_name_from_headers(response.headers());
-                }
-            }
+            Ok(match range {
+                Some(range) => request.header(RANGE, range),
+                None => request,
+            })
+        };
+        let range = if open { "bytes=0-" } else { "bytes=0-0" };
+        let mut response =
+            Self::metadata_request(client, request(Some(range))?, url, health).await?;
+        if response.0.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            // An empty file has no satisfiable byte range.
+            drop(response);
+            response = Self::metadata_request(client, request(None)?, url, health).await?;
         }
-
-        Ok(ProbeResult {
+        let status = response.0.status();
+        if !status.is_success() {
+            return Err(EngineError::Http(status));
+        }
+        let headers = response.0.headers();
+        reject_html_page(headers)?;
+        let validator = representation_validator(headers);
+        let (total, ranged, to_end) = if status == StatusCode::PARTIAL_CONTENT {
+            let (start, end, total) = parse_content_range(headers).ok_or_else(|| {
+                EngineError::Message("Server returned an invalid Content-Range.".into())
+            })?;
+            if start != 0 || (!open && end != 0) {
+                return Err(EngineError::Message(
+                    "Server returned an invalid probe range.".into(),
+                ));
+            }
+            // Some servers cap a range; only a body that runs to the end can be worker 0.
+            (total, true, total.is_some_and(|total| end + 1 == total))
+        } else {
+            (content_length_from_headers(headers), false, true)
+        };
+        let probe = ProbeResult {
             // Even a zero-length GET probe must not bypass the actual full-body transfer.
-            total_bytes: total_bytes.filter(|bytes| *bytes > 0),
-            accepts_ranges: accepts_ranges && total_bytes != Some(0) && validator.is_some(),
-            suggested_file_name,
+            total_bytes: total.filter(|bytes| *bytes > 0),
+            accepts_ranges: ranged && total.is_some_and(|total| total > 0) && validator.is_some(),
+            suggested_file_name: file_name_from_headers(headers),
             validator,
-            final_url,
-        })
+            final_url: Some(response.0.url().clone()),
+        };
+        // An empty answer to a range request is metadata, never the file's body.
+        let keep = to_end && (open || !ranged) && total != Some(0);
+        Ok((probe, keep.then(|| grow::Primary::new(response, ranged))))
     }
 
     async fn metadata_request(
@@ -7760,7 +7862,7 @@ impl DownloadManager {
         request: reqwest::RequestBuilder,
         _url: &Url,
         health: Option<&crate::health::Health>,
-    ) -> EngineResult<reqwest::Response> {
+    ) -> EngineResult<VerifiedResponse> {
         for attempt in 0..3 {
             let (response, origin_permit, global_permit) = send_admitted(
                 client,
@@ -7779,7 +7881,7 @@ impl DownloadManager {
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
             ) {
-                return Ok(response);
+                return Ok((response, origin_permit, global_permit));
             }
             let delay = retry_after(response.headers(), Utc::now()).unwrap_or_else(|| {
                 Duration::from_millis((500u64 << attempt) + u64::from(Uuid::new_v4().as_bytes()[0]))
@@ -9243,13 +9345,6 @@ fn file_name_from_headers(headers: &HeaderMap) -> Option<String> {
         }
     }
     plain_name
-}
-
-fn header_has_bytes(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT_RANGES)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("bytes"))
 }
 
 fn content_length_from_headers(headers: &HeaderMap) -> Option<u64> {

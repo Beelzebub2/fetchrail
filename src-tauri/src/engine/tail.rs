@@ -15,6 +15,8 @@ const BUDGET_UNIT: u64 = 1024 * 1024;
 pub(super) enum SegmentEnd {
     Complete,
     Yielded,
+    /// A range worker found the first stream had already taken the rest.
+    StoodDown,
 }
 
 #[derive(Default)]
@@ -267,9 +269,9 @@ impl<'a> Handoff<'a> {
                         result = DownloadManager::download_segment(&clients[child].0, clients[child].1,
                             limiter, task, wave_cancel, url, part_dir, parent_index, segment, probe,
                             peer_rate, counters, counters.len(), true, live_peer_rate, PeerRecovery::Disabled,
-                            &rehashed, Some(&proofs[child]), None).await.and_then(|end| match end {
+                            &rehashed, Some(&proofs[child]), None, None).await.and_then(|end| match end {
                                 SegmentEnd::Complete => Ok(()),
-                                SegmentEnd::Yielded => Err(EngineError::Message("A tail child cannot hand off its range.".into())),
+                                SegmentEnd::Yielded | SegmentEnd::StoodDown => Err(EngineError::Message("A tail child cannot hand off its range.".into())),
                             });
                         let Err(error) = &result else { break; };
                         if !matches!(error, EngineError::Cancelled) { count(task, "tailChildFailures").await; }

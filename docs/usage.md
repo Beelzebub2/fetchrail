@@ -18,7 +18,7 @@ Only local clipboard text is examined. Raw clipboard contents and link history a
 
 ### Browser-captured download connections
 
-For a browser-captured HTTP(S) file, Fetchrail preserves the verified full response while checking whether the same file can be requested in byte ranges. A short conditional range check must return the same strong ETag, final URL and total length before parallel downloads and resume are enabled. If the check is refused, unavailable, or inconsistent, the original single connection is preserved. Servers that do not provide a strong identity validator cannot safely resume partial HTTP files; interrupted transfers may restart from the beginning.
+For a browser-captured HTTP(S) file, the verified response starts downloading immediately as the first connection. When the server identifies the file (a strong ETag, or a `Last-Modified` date at least a minute old), Fetchrail also requests the rest of the file in byte ranges. Each range response must repeat the same identity, final URL and exact `Content-Range`. The first valid range response splits the work, and the first connection stops where the next range begins. If range requests are refused, fail, or are too slow to answer, the extra connections stop without writing anything and the original connection finishes the file. A single-use link is therefore never needed twice. Servers that do not identify the file cannot safely resume partial HTTP files; interrupted transfers may restart from the beginning.
 
 ### Replace an expired download link
 

@@ -48,7 +48,7 @@ let probeCooldown = 0;
 const probeTimes = [];
 const server = createServer((request, response) => {
   const name = request.url.slice(1);
-  if (name === "probe-cooldown.bin" && request.method === "HEAD") {
+  if (name === "probe-cooldown.bin" && request.method !== "HEAD") {
     probeTimes.push(Date.now());
     if (probeCooldown++ === 0) { response.writeHead(429, { "Retry-After": "1" }).end(); return; }
   }
@@ -63,6 +63,8 @@ const server = createServer((request, response) => {
   if (request.method !== "HEAD" && name.startsWith("opaque-")) response.setHeader("Content-Disposition",
     `attachment; filename="fallback.bin"; filename*=UTF-8''${name}.rar`);
   response.setHeader("ETag", '"fetchrail-test-v1"');
+  // kernel.org's shape: an old Last-Modified date and no ETag or filename.
+  if (name === "lastmod.bin") { response.removeHeader("ETag"); response.setHeader("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"); }
   const unknown = ["unknown.bin", "zero-head-unknown.bin", "zero-probe.bin"].includes(name);
   if (!unknown && name !== "head-only-size.bin") response.setHeader("Accept-Ranges", "bytes");
   if (request.method === "HEAD") {
@@ -217,7 +219,8 @@ try {
   console.log("PASS: queue start/stop windows gate active transfers and retain partial bytes");
   for (let index = 0; index < 100; index++) await native("ping");
   console.log("PASS: 100 rapid native bridge requests");
-  for (const name of ["zero-head.bin", "zero-head-unknown.bin", "zero-probe.bin", "head-only-size.bin"]) await complete(await add(name), 1);
+  // Metadata comes from the GET, so a HEAD that lies about the size cannot block splitting.
+  for (const [name, connections] of [["zero-head.bin", 4], ["zero-head-unknown.bin", 1], ["zero-probe.bin", 1], ["head-only-size.bin", 1]]) await complete(await add(name), connections);
   const empty = await add("empty.bin");
   const emptyRecord = await waitFor(async () => {
     const item = await record(empty);
@@ -266,8 +269,8 @@ try {
   await native("controlDownload", { downloadId: session.ids[0], action: "resume" });
   if (process.platform === "win32") {
     // Only Windows encrypts the saved credential envelope using the user's DPAPI identity.
-    // Browser verification retains a complete GET and deliberately uses one connection.
-    await complete(session.ids[0], 1);
+    // The restored cookie authorizes every range request, so the file splits.
+    await complete(session.ids[0], 4);
     await waitFor(async () => !parseStateSnapshot(await read("downloads.json")).find((item) => item.id === session.ids[0]).requestContext, "completed session headers are removed from disk");
     console.log("PASS: Windows DPAPI retains browser credentials across a restart, then removes them on completion");
   } else {
@@ -287,7 +290,7 @@ try {
     }] });
     assert.equal(renewed.accepted, 1, "A fresh browser handoff can reauthorize a failed Linux session");
     ids.push(renewed.ids[0]);
-    await complete(renewed.ids[0], 1);
+    await complete(renewed.ids[0], 4);
     console.log("PASS: Linux drops browser credentials on restart, fails closed and accepts a fresh authenticated browser handoff");
   }
   const landing = await add("landing.html");
@@ -352,8 +355,10 @@ try {
     assert.equal(observed.get(name)?.gets, 1, "Capture must verify a full GET before accepting the browser handoff.");
     assert.equal(observed.get(name).ranges.length, 0, "Browser verification must retain its full response without a separate range probe.");
     await native("controlDownload", { downloadId: captured, action: "resume" });
-    await complete(captured, 1);
-    assert.equal(observed.get(name).gets, 1, "The transfer must consume its verified GET without fetching the file again.");
+    await complete(captured, 4);
+    const { gets, ranges } = observed.get(name);
+    assert.equal(gets, 1 + ranges.length, "The verified GET is the only request without a byte range.");
+    assert.ok(ranges.length > 0 && ranges.every((range) => range.start > 0), "Range workers fetch only what the verified GET has not covered.");
     events.length = 0;
     Object.assign(item, { id: 43, state: "in_progress", paused: false, error: undefined, startTime: new Date().toISOString(), url: base + "auth.bin" });
     listener({ ...item });
@@ -376,7 +381,7 @@ try {
     assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
     assert.equal((await record(captured)).requestContext, undefined);
     await native("controlDownload", { downloadId: captured, action: "resume" });
-    await complete(captured, 1);
+    await complete(captured, 4);
     console.log(`PASS: ${browser} regular/private extension capture through the real native host and engine, exact SHA-256, browser fallback`);
   }
   for (const item of [{ url: base + "auth.bin" }, { url: base + "range.bin", expectedBytes: data.length + 1 },
@@ -389,10 +394,18 @@ try {
   ids.push(verifiedFullGet.ids[0]);
   assert.equal((await record(verifiedFullGet.ids[0])).status, "paused", "A captured click-monitor download waits for the user's prompt before transferring.");
   await native("controlDownload", { downloadId: verifiedFullGet.ids[0], action: "resume" });
+  // Every range response is off by one byte, so the range workers stand down and
+  // the verified GET finishes the file alone.
   await complete(verifiedFullGet.ids[0], 1);
-  assert.equal(observed.get("invalid.bin").gets, 1, "The browser handoff must consume its verified GET.");
-  assert.equal(observed.get("invalid.bin").ranges.length, 0, "A verified full GET does not need a byte-range response.");
-  console.log("PASS: browser capture rejects authentication and size/type mismatches, and consumes a valid full GET without relying on broken range responses");
+  const invalid = observed.get("invalid.bin");
+  assert.equal(invalid.gets, 1 + invalid.ranges.length, "The browser handoff must consume its verified GET.");
+  assert.ok(invalid.ranges.every((range) => range.start > 0), "Refused ranges never refetch the file from the start.");
+  const dated = await native("addDownloads", { source: "clickMonitor", items: [{ url: base + "lastmod.bin" }] });
+  assert.equal(dated.accepted, 1, "An old Last-Modified date identifies a file that has no ETag or filename.");
+  ids.push(dated.ids[0]);
+  await native("controlDownload", { downloadId: dated.ids[0], action: "resume" });
+  await complete(dated.ids[0], 4);
+  console.log("PASS: browser capture rejects authentication and size/type mismatches, finishes on its verified GET when ranges are broken, and splits a Last-Modified-only file");
   const opaque = await add("opaque-manual");
   assert.equal((await complete(opaque, 4)).fileName, "opaque-manual.rar", "GET filename must also be detected when HEAD advertises ranges without a name.");
   console.log("PASS: server filenames replace URL IDs before capture prompts and for manually added downloads");
