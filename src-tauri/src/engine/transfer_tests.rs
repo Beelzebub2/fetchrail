@@ -11,7 +11,7 @@ const HTTP_FIXTURE: &str = r#"
 import { createServer } from 'node:http';
 const total = Number(process.argv[1]), mode = process.argv[2], base = mode.replace(/^lastmod-/, '');
 const body = Buffer.alloc(mode === 'uneven-rates' ? 64 * 1024 : 16 * 1024, mode === 'corrupt' ? 0x4b : 0x5a);
-let failed = false, active = 0, peak = 0, firstRangeRequests = 0, redirects = 0, routeRefreshed = false;
+let failed = false, active = 0, peak = 0, firstRangeRequests = 0, redirects = 0, routeRefreshed = false, flaky = 0;
 const served = [];
 const handler = (request, response) => {
   if (request.url === '/stats') { response.end(JSON.stringify({peak, served, redirects})); return; }
@@ -53,6 +53,12 @@ const handler = (request, response) => {
   let end = range?.[2] ? Number(range[2]) : total - 1;
   console.log(JSON.stringify([start, end]));
   const visit = {start, end, at: performance.now(), url: request.url}; served.push(visit);
+  // The second quarter keeps failing (flaky: six times; dead: always) while the rest is healthy.
+  if ((mode === 'dead-range' || (mode === 'flaky-range' && flaky < 6)) && start >= total/4 && start < total/2) {
+    flaky++;
+    setTimeout(() => { if (!response.destroyed) response.writeHead(503, {'Retry-After': '0', 'Content-Length': 0}).end(); }, 100);
+    return;
+  }
   const renewal = mode.startsWith('renewal-');
   const rangeAttempt = renewal && end === total/4-1 ? ++firstRangeRequests : 0;
   active++; peak = Math.max(peak, active);
@@ -1274,8 +1280,12 @@ async fn rejected_cached_route_replays_the_original_route_with_the_same_range_id
 }
 
 #[tokio::test]
-async fn shared_http2_failures_keep_validated_prefixes_and_the_three_attempt_budget() {
-    for (mode, failures) in [("h2-reset-once", 1), ("h2-reset-always", 3)] {
+async fn shared_http2_failures_keep_validated_prefixes_and_the_range_attempt_budget() {
+    // No range ever completes in the "always" mode, so nothing is requeued.
+    for (mode, failures) in [
+        ("h2-reset-once", 1),
+        ("h2-reset-always", RANGE_ATTEMPTS as u64),
+    ] {
         let total = 128 * 1024 * 1024;
         let server = TestServer::new(total, mode);
         let (dir, _, mut probe) = parts(total, 16).await;
@@ -1381,7 +1391,9 @@ async fn shared_http2_failures_keep_validated_prefixes_and_the_three_attempt_bud
             .iter()
             .all(|group| group["active"] == 16));
         let requests = server.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), if failures == 1 { 32 } else { 48 });
+        // Each range makes one request per failure, plus the one that completes.
+        let per_range = if failures == 1 { 2 } else { failures as usize };
+        assert_eq!(requests.len(), 16 * per_range);
         let data = fs::read(dir.join("0.part")).await.unwrap();
         assert_eq!(data.len() as u64, total);
         if failures == 1 {
@@ -1392,7 +1404,7 @@ async fn shared_http2_failures_keep_validated_prefixes_and_the_three_attempt_bud
                 .iter()
                 .filter(|(_, end)| *end == segment.range.end)
                 .collect();
-            assert_eq!(visits.len(), if failures == 1 { 2 } else { 3 });
+            assert_eq!(visits.len(), per_range);
             assert_eq!(visits[0].0, segment.range.start);
             for pair in visits.windows(2) {
                 assert!(pair[0].0 < pair[1].0 && pair[1].0 <= segment.range.end);
@@ -2215,6 +2227,101 @@ async fn weak_transport_recovers_while_healthy_ranges_continue() {
     verify_parts(&dir, &segments).await;
     assert_eq!(server.requests.lock().unwrap().len(), 5);
     fs::remove_dir_all(dir).await.unwrap();
+}
+
+// One range keeps failing while the others complete. Instead of failing the
+// whole file when its attempts run out, the range goes back on the queue and
+// resumes; a range that never recovers still fails after a bounded number of
+// requests.
+#[tokio::test]
+async fn an_exhausted_range_is_requeued_while_healthy_ranges_complete() {
+    let total = 4 * 1024 * 1024;
+    for (mode, requests) in [
+        ("flaky-range", 7),
+        ("dead-range", RANGE_ATTEMPTS * (1 + MAX_REQUEUES as usize)),
+    ] {
+        let server = TestServer::new(total, mode);
+        let (dir, segments, probe) = parts(total, 4).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            DownloadManager::download_ranges(
+                &download_client_builder().no_proxy().build().unwrap(),
+                &RateLimiter::new(0),
+                &task(),
+                &CancellationToken::new(),
+                &server.url,
+                &dir,
+                &segments,
+                &probe,
+            ),
+        )
+        .await
+        .expect("A failing range must recover or fail within its bounded budget");
+        if mode == "flaky-range" {
+            result.unwrap();
+            verify_parts(&dir, &segments).await;
+        } else {
+            assert!(
+                matches!(result, Err(EngineError::RetryAfter { .. })),
+                "{result:?}"
+            );
+        }
+        let second = segments[1].range;
+        let attempts = server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(start, _)| (second.start..=second.end).contains(start))
+            .count();
+        assert_eq!(attempts, requests, "{mode}");
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
+// A connection that goes silent is replaced after BODY_STALL instead of
+// waiting for the 30-second read timeout, and resumes from its saved offset.
+#[tokio::test]
+async fn a_silent_connection_is_replaced_before_the_read_timeout() {
+    let total = 1024 * 1024;
+    let server = TestServer::new(total, "weak");
+    let (dir, segments, probe) = parts(total, 1).await;
+    let started = Instant::now();
+    DownloadManager::download_ranges(
+        &download_client_builder().no_proxy().build().unwrap(),
+        &RateLimiter::new(0),
+        &task(),
+        &CancellationToken::new(),
+        &server.url,
+        &dir,
+        &segments,
+        &probe,
+    )
+    .await
+    .unwrap();
+    verify_parts(&dir, &segments).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        *server.requests.lock().unwrap(),
+        [(0, total - 1), (1024, total - 1)]
+    );
+    fs::remove_dir_all(dir).await.unwrap();
+}
+
+#[test]
+fn retry_backoff_grows_with_jitter_and_stays_capped() {
+    let first = retry_backoff(0);
+    assert!(first >= Duration::from_millis(500) && first < Duration::from_millis(756));
+    let fourth = retry_backoff(3);
+    assert!(fourth >= Duration::from_secs(4) && fourth < Duration::from_millis(4256));
+    for attempt in [5, 7, 64, usize::MAX] {
+        let delay = retry_backoff(attempt);
+        assert!(delay >= Duration::from_secs(10) && delay < Duration::from_millis(10_256));
+    }
 }
 
 #[tokio::test]

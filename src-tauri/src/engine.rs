@@ -92,6 +92,12 @@ const REMOVED_EVENT: &str = "fetchrail://download-removed";
 const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+/// A body silent this long is replaced like a slow peer, well before the read timeout.
+const BODY_STALL: Duration = Duration::from_secs(15);
+/// Attempts per range before it goes back on the queue.
+const RANGE_ATTEMPTS: usize = 5;
+/// How often an exhausted range goes back on the queue while other ranges complete.
+const MAX_REQUEUES: u8 = 2;
 const QUEUED_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 
 fn initial_checkpoint_interval(index: usize, workers: usize, range_bytes: u64) -> Duration {
@@ -329,6 +335,15 @@ pub(crate) fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Dur
             .unwrap_or_default()
     };
     Some(duration.max(Duration::from_millis(250)))
+}
+
+/// Exponential delay before retry `attempt` (0-based), with up to 255 ms of
+/// jitter so connections that failed together do not retry together. Capped
+/// at 10 s so a long mirror budget never sleeps for minutes.
+fn retry_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(
+        (500u64 << attempt.min(5)).min(10_000) + u64::from(Uuid::new_v4().as_bytes()[0]),
+    )
 }
 
 fn validate_transfer_encoding(headers: &HeaderMap) -> EngineResult<()> {
@@ -6443,6 +6458,13 @@ impl DownloadManager {
                 .is_none_or(|primary| primary.proven),
             &batch_cancel,
         );
+        // Ranges that exhausted their attempts while others complete, and how
+        // often each went back on the queue.
+        let requeued = Mutex::new(std::collections::VecDeque::<usize>::new());
+        let requeues = (0..segments.len())
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect::<Vec<_>>();
+        let completed = AtomicUsize::new(0);
         let futures = (0..workers).map(|worker_index| {
             let worker_client = clients[worker_index % clients.len()].clone();
             let mut pool_index = worker_index % clients.len();
@@ -6453,6 +6475,7 @@ impl DownloadManager {
             let next_pool_index = &next_pool_index;
             let worker_slots = worker_slots.clone();
             let growth = &growth;
+            let (requeued, requeues, completed) = (&requeued, &requeues, &completed);
             async move {
                 let _worker_slot = tokio::select! {
                     permit = worker_slots.clone().acquire_owned() => permit.map_err(|_| EngineError::Cancelled)?,
@@ -6466,17 +6489,29 @@ impl DownloadManager {
                     .clone();
                 let mut range_permit = None;
                 let mut forced = None;
+                let mut gave_up = false;
                 loop {
                     task.check_stopped(batch_cancel)?;
+                    let fresh = || {
+                        Some(next_range.fetch_add(1, Ordering::Relaxed))
+                            .filter(|&index| index < segments.len())
+                    };
+                    let retry = || requeued.lock().unwrap().pop_front();
                     let index = match forced.take() {
                         Some(index) => index,
                         // After a refusal the first stream finishes every range in order.
                         None if growth.refused() => return Ok(()),
-                        None => next_range.fetch_add(1, Ordering::Relaxed),
+                        // A worker that just gave up a range tries other work first.
+                        None if std::mem::take(&mut gave_up) => match fresh().or_else(retry) {
+                            Some(index) => index,
+                            None => return Ok(()),
+                        },
+                        None => match retry().or_else(fresh) {
+                            Some(index) => index,
+                            None => return Ok(()),
+                        },
                     };
-                    let Some(segment) = segments.get(index) else {
-                        return Ok(());
-                    };
+                    let segment = &segments[index];
                     // This worker continues the run's first response (see `grow`).
                     let primary_turn = task
                         .prefetched
@@ -6499,7 +6534,7 @@ impl DownloadManager {
                         let mut before_bps = 0;
                         // Try enough sources to reach every qualified mirror,
                         // still bounded to eight attempts per range.
-                        let budget = 3usize.max(mirror_pool.len()).min(8);
+                        let budget = RANGE_ATTEMPTS.max(mirror_pool.len()).min(8);
                         for attempt in 0..budget {
                             #[cfg(feature = "test-tools")]
                             if attempt > 0 {
@@ -6699,9 +6734,7 @@ impl DownloadManager {
                             };
                             let delay = match &error {
                                 EngineError::RetryAfter { delay, .. } => *delay,
-                                _ => Duration::from_millis(
-                                    (500u64 << attempt) + u64::from(Uuid::new_v4().as_bytes()[0]),
-                                ),
+                                _ => retry_backoff(attempt),
                             };
                             transfer_span!(task.trace.as_deref(),Retry,tokio::select! {
                                 _ = tokio::time::sleep(delay) => {},
@@ -6727,12 +6760,27 @@ impl DownloadManager {
                         Err(_) if !primary_turn
                             && !batch_cancel.is_cancelled()
                             && (growth.refused() || growth.refuse()) => return Ok(()),
+                        // Other ranges are completing, so the source is healthy:
+                        // another worker resumes this range from its saved offset.
+                        Err(error) if !batch_cancel.is_cancelled()
+                            && !growth.refused()
+                            && completed.load(Ordering::Acquire) > 0
+                            && (tail::transient(&error)
+                                || (mirror_pool.len() > 1 && tail::mirror_failover(&error)))
+                            && requeues[index].fetch_add(1, Ordering::AcqRel) < MAX_REQUEUES =>
+                        {
+                            task.health.cause(error.health_cause(task.health.failed_phase()));
+                            requeued.lock().unwrap().push_back(index);
+                            gave_up = true;
+                            continue;
+                        }
                         result => result,
                     };
                     if result.is_err() {
                         batch_cancel.cancel();
                         return result;
                     }
+                    completed.fetch_add(1, Ordering::Release);
                     let boundary = segment.range.end.saturating_add(1);
                     if primary_turn
                         && task
@@ -7262,6 +7310,7 @@ impl DownloadManager {
         // keeps task.running true until every checkpoint is drained; restart,
         // replan, removal and final publication must retain this invariant.
         let mut checkpoint_job: Option<tokio::task::JoinHandle<EngineResult<u64>>> = None;
+        let mut stalled = Duration::ZERO;
         let transfer = async {
             let mut written = existing;
             loop {
@@ -7272,6 +7321,7 @@ impl DownloadManager {
                         item = response.chunk() => Some(item.transpose()),
                         _ = cancel.cancelled() => return Err(EngineError::Cancelled),
                         _ = tokio::time::sleep(Duration::from_secs(5).saturating_sub(response_wait)), if recover_peer => None,
+                        _ = tokio::time::sleep(BODY_STALL.saturating_sub(stalled)) => None,
                     })
                 } else {
                     // Bytes worker 0 read past its previous boundary.
@@ -7280,6 +7330,12 @@ impl DownloadManager {
                 let waited = waiting_at.elapsed();
                 response_wait += waited;
                 progress_body_wait += waited;
+                stalled += waited;
+                if stalled >= BODY_STALL {
+                    // A silent connection is replaced like a slow peer, before the read timeout.
+                    task.health.failure(crate::health::Phase::Body);
+                    return Err(EngineError::Slow(0));
+                }
                 if recover_peer && response_wait >= Duration::from_secs(5) {
                     let peer = if limiter.quantum() == usize::MAX && task.limiter.quantum() == usize::MAX { live_peer_rate.load(Ordering::Relaxed) } else { 0 };
                     let waiting_rate = (written.saturating_sub(watched_bytes) as f64 / response_wait.as_secs_f64().max(0.001)) as u64;
@@ -7349,6 +7405,7 @@ impl DownloadManager {
                     task.health.failure(crate::health::Phase::Body);
                     EngineError::from(error)
                 })?;
+                stalled = Duration::ZERO;
                 let excess = expected_len.map_or(0, |expected| {
                     written.saturating_add(chunk.len() as u64).saturating_sub(expected)
                 });
@@ -7883,9 +7940,8 @@ impl DownloadManager {
             ) {
                 return Ok((response, origin_permit, global_permit));
             }
-            let delay = retry_after(response.headers(), Utc::now()).unwrap_or_else(|| {
-                Duration::from_millis((500u64 << attempt) + u64::from(Uuid::new_v4().as_bytes()[0]))
-            });
+            let delay = retry_after(response.headers(), Utc::now())
+                .unwrap_or_else(|| retry_backoff(attempt));
             if attempt < 2 && delay <= Duration::from_secs(3600) {
                 if let Some(health) = health {
                     health.cause(if status == StatusCode::TOO_MANY_REQUESTS {
