@@ -397,9 +397,9 @@ try {
   // Every range response is off by one byte, so the range workers stand down and
   // the verified GET finishes the file alone.
   await complete(verifiedFullGet.ids[0], 1);
-  const invalid = observed.get("invalid.bin");
-  assert.equal(invalid.gets, 1 + invalid.ranges.length, "The browser handoff must consume its verified GET.");
-  assert.ok(invalid.ranges.every((range) => range.start > 0), "Refused ranges never refetch the file from the start.");
+  const brokenRanges = observed.get("invalid.bin");
+  assert.equal(brokenRanges.gets, 1 + brokenRanges.ranges.length, "The browser handoff must consume its verified GET.");
+  assert.ok(brokenRanges.ranges.every((range) => range.start > 0), "Refused ranges never refetch the file from the start.");
   const dated = await native("addDownloads", { source: "clickMonitor", items: [{ url: base + "lastmod.bin" }] });
   assert.equal(dated.accepted, 1, "An old Last-Modified date identifies a file that has no ETag or filename.");
   ids.push(dated.ids[0]);

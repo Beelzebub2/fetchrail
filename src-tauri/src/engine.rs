@@ -7906,7 +7906,8 @@ impl DownloadManager {
             response = Self::metadata_request(client, request(None)?, url, health).await?;
         }
         let status = response.0.status();
-        if !status.is_success() {
+        // 204 succeeds without a file; range responses get the same check.
+        if !status.is_success() || status == StatusCode::NO_CONTENT {
             return Err(EngineError::Http(status));
         }
         let headers = response.0.headers();

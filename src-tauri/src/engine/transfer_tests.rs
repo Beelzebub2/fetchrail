@@ -41,6 +41,7 @@ const handler = (request, response) => {
     response.writeHead(302, {Location: `http://127.0.0.1:${target.address().port}/destination`}).end(); return;
   }
   if (mode === 'redirect-loop') { response.writeHead(302, {Location: request.url}).end(); return; }
+  if (mode === 'no-content' && request.method === 'GET') { response.writeHead(204).end(); return; }
   if (mode === 'redirect-secret' && ['cookie', 'authorization', 'origin', 'referer'].some(name => request.headers[name])) {
     response.writeHead(400).end(); return;
   }
@@ -1068,6 +1069,21 @@ async fn waiting_prompts_hold_a_bounded_share_of_transfer_permits() {
         "older prompts are released first"
     );
     assert!(held(&first[2]), "a running download is never touched");
+}
+
+// 204 is a success status with no file. The first response must refuse it
+// instead of publishing an empty file.
+#[tokio::test]
+async fn a_no_content_first_response_is_rejected() {
+    let server = TestServer::new(1024, "no-content");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    for open in [true, false] {
+        let result = DownloadManager::first_response(&client, &server.url, None, None, open).await;
+        assert!(
+            matches!(result, Err(EngineError::Http(StatusCode::NO_CONTENT))),
+            "open: {open}"
+        );
+    }
 }
 
 // A manual start sends one GET. A 206 to `bytes=0-` both probes the file and
