@@ -488,7 +488,7 @@ pub(crate) struct ProbeResult {
     total_bytes: Option<u64>,
     accepts_ranges: bool,
     pub(crate) suggested_file_name: Option<String>,
-    validator: Option<StrongEtag>,
+    validator: Option<Validator>,
     final_url: Option<Url>,
 }
 
@@ -566,16 +566,38 @@ impl SlowProgress {
     }
 }
 
-/// Dates are deliberately excluded: second-resolution timestamps cannot prove byte identity.
+/// A strong ETag (stored quoted) or, under RFC 9110 §8.8.2.2 and Chrome's
+/// `HasStrongValidators`, a Last-Modified date at least 60 s older than the
+/// response Date (stored as the HTTP-date, never quoted). A date proves less
+/// than an ETag, so every range response repeats the comparison and the exact
+/// Content-Range checks instead of trusting a date-based If-Range.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub(crate) struct StrongEtag(String);
-impl StrongEtag {
+pub(crate) struct Validator(String);
+impl Validator {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+    fn is_etag(&self) -> bool {
+        self.0.starts_with('"')
+    }
+    /// Only an entity tag is sent as If-Range; some servers mishandle date-based
+    /// If-Range by answering 200 and would silently disable ranges.
+    pub(crate) fn if_range(&self) -> Option<&str> {
+        self.is_etag().then_some(self.as_str())
+    }
+    /// Compare like with like, so one edge adding an ETag cannot hide or fake a change.
+    pub(crate) fn matches(&self, headers: &HeaderMap) -> bool {
+        if self.is_etag() {
+            strong_etag(headers).as_ref() == Some(self)
+        } else {
+            http_date(headers, header::LAST_MODIFIED).is_some_and(|value| {
+                DateTime::parse_from_rfc2822(&self.0).is_ok_and(|saved| saved == value)
+            })
+        }
+    }
 }
-impl From<&str> for StrongEtag {
+impl From<&str> for Validator {
     fn from(value: &str) -> Self {
         Self(value.into())
     }
@@ -591,7 +613,7 @@ struct ByteRange {
 struct PartManifest {
     total_bytes: Option<u64>,
     ranges: Vec<ByteRange>,
-    validator: Option<StrongEtag>,
+    validator: Option<Validator>,
     #[serde(default)]
     version: u8,
     #[serde(default)]
@@ -5826,7 +5848,7 @@ impl DownloadManager {
                 accepts_ranges: validated_resume,
                 suggested_file_name: None,
                 validator: if validated_resume {
-                    expected_sha256.map(|hash| StrongEtag(format!("\"sha256:{hash}\"")))
+                    expected_sha256.map(|hash| Validator(format!("\"sha256:{hash}\"")))
                 } else {
                     None
                 },
@@ -6911,8 +6933,8 @@ impl DownloadManager {
                 request = request.header(RANGE, format!("bytes={absolute_start}-"));
             }
             if requested_range {
-                if let Some(validator) = &probe.validator {
-                    request = request.header(IF_RANGE, &validator.0);
+                if let Some(tag) = probe.validator.as_ref().and_then(Validator::if_range) {
+                    request = request.header(IF_RANGE, tag);
                 }
             }
             Ok(request)
@@ -7005,7 +7027,7 @@ impl DownloadManager {
             ));
         }
         if let Some(expected) = &probe.validator {
-            if representation_validator(response.headers()).as_ref() != Some(expected) {
+            if !expected.matches(response.headers()) {
                 return Err(EngineError::Observed(
                     crate::health::Cause::SourceChanged,
                     "File changed while downloading. Refresh the link and restart safely.",
@@ -9240,7 +9262,25 @@ fn content_length_from_headers(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-pub(crate) fn representation_validator(headers: &HeaderMap) -> Option<StrongEtag> {
+pub(crate) fn representation_validator(headers: &HeaderMap) -> Option<Validator> {
+    strong_etag(headers).or_else(|| {
+        let modified = http_date(headers, header::LAST_MODIFIED)?;
+        let date = http_date(headers, header::DATE)?;
+        if date.signed_duration_since(modified).num_seconds() < 60 {
+            return None;
+        }
+        Some(Validator(
+            headers
+                .get(header::LAST_MODIFIED)?
+                .to_str()
+                .ok()?
+                .trim()
+                .into(),
+        ))
+    })
+}
+
+fn strong_etag(headers: &HeaderMap) -> Option<Validator> {
     headers
         .get(header::ETAG)
         .and_then(|value| value.to_str().ok())
@@ -9252,7 +9292,14 @@ pub(crate) fn representation_validator(headers: &HeaderMap) -> Option<StrongEtag
                     .iter()
                     .all(|b| *b == 0x21 || (0x23..=0x7e).contains(b) || *b >= 0x80)
         })
-        .map(StrongEtag::from)
+        .map(Validator::from)
+}
+
+fn http_date(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+) -> Option<DateTime<chrono::FixedOffset>> {
+    DateTime::parse_from_rfc2822(headers.get(name)?.to_str().ok()?.trim()).ok()
 }
 
 async fn shared_staging(part_dir: &Path) -> EngineResult<bool> {

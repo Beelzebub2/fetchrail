@@ -9,7 +9,7 @@ use std::{
 // for complete responses and an intentional early close for the dropped body.
 const HTTP_FIXTURE: &str = r#"
 import { createServer } from 'node:http';
-const total = Number(process.argv[1]), mode = process.argv[2];
+const total = Number(process.argv[1]), mode = process.argv[2], base = mode.replace(/^lastmod-/, '');
 const body = Buffer.alloc(mode === 'uneven-rates' ? 64 * 1024 : 16 * 1024, mode === 'corrupt' ? 0x4b : 0x5a);
 let failed = false, active = 0, peak = 0, firstRangeRequests = 0, redirects = 0, routeRefreshed = false;
 const served = [];
@@ -81,7 +81,7 @@ const handler = (request, response) => {
   if (partial) headers['Content-Range'] = `bytes ${start + Number(mode === 'invalid')}-${end}/${total}`;
   if (mode === 'mirror-tail-invalid' && end < total/4-1) headers['Content-Range'] = `bytes ${start+1}-${end}/${total}`;
   if (!['unknown', 'short'].includes(mode)) headers['Content-Length'] = end - start + 1;
-  if (mode === 'drop' && fail) headers.Connection = 'close';
+  if (base === 'drop' && fail) headers.Connection = 'close';
   if (mode === 'compressed') headers['Content-Encoding'] = 'gzip';
   else headers.ETag = mode === 'changed' ? '\"v2\"' : ['trickle', 'validated-slow'].includes(mode) || mode.startsWith('mirror-tail') ? '\"v1\"' : '\"fixture\"';
   if (mode === 'mirror-tail-changed' && end < total/4-1) headers.ETag = '"changed-after-parent"';
@@ -89,11 +89,18 @@ const handler = (request, response) => {
   if (mode === 'handoff-no-validator') delete headers.ETag;
   if (mode === 'handoff-no-ranges') headers['Accept-Ranges'] = 'none';
   if (mode === 'probe-filename-changed') { headers.ETag = '"changed"'; headers['Content-Disposition'] = 'attachment; filename="wrong.bin"'; }
+  if (mode.startsWith('lastmod')) {
+    // kernel.org's shape: known length, an old Last-Modified, no ETag and no Content-Disposition.
+    delete headers.ETag;
+    headers['Last-Modified'] = mode === 'lastmod-changed' && start > 0 ? 'Tue, 02 Jan 2024 00:00:00 GMT' : 'Mon, 01 Jan 2024 00:00:00 GMT';
+    // Fail loudly if a date-based If-Range is ever sent.
+    if (request.headers['if-range']) { response.writeHead(412).end(); return; }
+  }
   if (mode === 'probe-filename-slow') { setTimeout(() => { if (!response.destroyed) response.writeHead(partial ? 206 : 200, headers).end(body.subarray(0, end-start+1)); }, 2500); return; }
   response.writeHead(partial ? 206 : 200, headers);
   response.flushHeaders();
   if (mode === 'weak' && fail) { response.write(body.subarray(0, 1024)); return; }
-  const count = ['drop', 'short'].includes(mode) && fail ? 123456 : end - start + 1;
+  const count = ['drop', 'short'].includes(base) && fail ? 123456 : end - start + 1;
   let remaining = count;
   let paused = false;
   const began = performance.now();
@@ -119,11 +126,11 @@ const handler = (request, response) => {
       if (remaining === 0) {
         // Give clients time to consume the final prefix before HTTP closes the
         // truncated response; an immediate Windows reset can discard that packet.
-        if (mode === 'drop' && fail) setTimeout(() => response.end(), 100);
+        if (base === 'drop' && fail) setTimeout(() => response.end(), 100);
         else response.end();
         return;
       }
-      const delay = mode === 'uneven-rates' ? (start === 0 ? 0 : 20) : trickling ? 50 : ['validated-slow', 'weak', 'host-pause'].includes(mode) ? 10 : ['slow', 'retry', 'drop', 'trickle'].includes(mode) ? 2 : 0;
+      const delay = mode === 'uneven-rates' ? (start === 0 ? 0 : 20) : trickling ? 50 : ['validated-slow', 'weak', 'host-pause'].includes(mode) ? 10 : ['slow', 'retry', 'drop', 'trickle'].includes(base) ? 2 : 0;
       const next = () => delay ? setTimeout(pump, delay) : pump();
       if (blocked) { response.once('drain', next); return; }
       if (delay) { setTimeout(pump, delay); return; }
@@ -981,6 +988,58 @@ async fn browser_handoff_qualifies_ranges_without_losing_the_original_stream() {
             assert_eq!(bytes.len() as u64, total, "{mode}");
             assert!(bytes.iter().all(|&byte| byte == 0x5a), "{mode}");
         }
+    }
+}
+
+// kernel.org's shape: a known length and an old Last-Modified, with no ETag and
+// no Content-Disposition. The date is a strong validator, so the file splits,
+// and every range repeats the date and exact Content-Range checks.
+#[tokio::test]
+async fn an_old_last_modified_date_splits_and_rejects_a_changed_range() {
+    let total = 4 * 1024 * 1024;
+    for (mode, intact) in [("lastmod", true), ("lastmod-changed", false)] {
+        let server = TestServer::new(total, mode);
+        let client = download_client_builder().no_proxy().build().unwrap();
+        let probe = DownloadManager::probe_with_client(&client, &server.url, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.validator,
+            Some("Mon, 01 Jan 2024 00:00:00 GMT".into())
+        );
+        assert!(probe.accepts_ranges, "{mode}");
+        assert_eq!(probe.total_bytes, Some(total));
+        let dir = std::env::temp_dir().join(format!("fetchrail-lastmod-{}", Uuid::new_v4()));
+        let ranges = split_ranges(total, 4);
+        prepare_parts(&dir, &probe, &ranges).await.unwrap();
+        let segments = segment_counters(&dir, &ranges).await.unwrap();
+        let result = DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task(),
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &segments,
+            &probe,
+        )
+        .await;
+        if intact {
+            result.unwrap();
+            verify_parts(&dir, &segments).await;
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(EngineError::Observed(
+                        crate::health::Cause::SourceChanged,
+                        _
+                    ))
+                ),
+                "A range with a different Last-Modified is a different file"
+            );
+        }
+        fs::remove_dir_all(dir).await.unwrap();
     }
 }
 

@@ -1810,7 +1810,7 @@ fn finalize_pipeline(
 #[derive(Clone)]
 struct Source {
     url: String,
-    representation: Option<(u64, crate::engine::StrongEtag)>,
+    representation: Option<(u64, crate::engine::Validator)>,
 }
 impl Source {
     fn public(url: &str) -> Self {
@@ -1826,13 +1826,14 @@ impl Source {
         offset: u64,
     ) -> reqwest::RequestBuilder {
         let request = if let Some((_, validator)) = &self.representation {
-            client
-                .get(&self.url)
-                .header(
-                    reqwest::header::RANGE,
-                    format!("bytes={offset}-{}", offset + bytes - 1),
-                )
-                .header(reqwest::header::IF_RANGE, validator.as_str())
+            let request = client.get(&self.url).header(
+                reqwest::header::RANGE,
+                format!("bytes={offset}-{}", offset + bytes - 1),
+            );
+            match validator.if_range() {
+                Some(tag) => request.header(reqwest::header::IF_RANGE, tag),
+                None => request,
+            }
         } else {
             client.get(format!(
                 "{}?bytes={bytes}&nonce={}",
@@ -1849,8 +1850,7 @@ impl Source {
             response.status() == reqwest::StatusCode::PARTIAL_CONTENT
                 && crate::engine::parse_content_range(response.headers())
                     == Some((offset, offset + bytes - 1, Some(*size)))
-                && crate::engine::representation_validator(response.headers()).as_ref()
-                    == Some(validator)
+                && validator.matches(response.headers())
         } else {
             response.status() == reqwest::StatusCode::OK
         }

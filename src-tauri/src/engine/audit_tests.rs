@@ -297,25 +297,94 @@ fn finalizing_http_releases_only_its_transfer_slot() {
 }
 
 #[test]
-fn dates_weak_and_malformed_etags_never_authorize_resume() {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::LAST_MODIFIED,
-        "Mon, 12 Oct 2026 12:00:00 GMT".parse().unwrap(),
-    );
-    headers.insert(
-        header::DATE,
-        "Mon, 12 Oct 2026 12:10:00 GMT".parse().unwrap(),
-    );
-    assert!(representation_validator(&headers).is_none());
+fn only_strong_etags_or_dates_a_minute_older_than_the_response_authorize_resume() {
+    const MODIFIED: &str = "Mon, 12 Oct 2026 12:00:00 GMT";
+    let headers = |modified: Option<&str>, date: Option<&str>, etag: Option<&str>| {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            (header::LAST_MODIFIED, modified),
+            (header::DATE, date),
+            (header::ETAG, etag),
+        ] {
+            if let Some(value) = value {
+                headers.insert(name, value.parse().unwrap());
+            }
+        }
+        headers
+    };
+    // RFC 9110 §8.8.2.2 / Chrome HasStrongValidators: Date - Last-Modified >= 60 s.
+    let old = headers(Some(MODIFIED), Some("Mon, 12 Oct 2026 12:01:00 GMT"), None);
+    assert_eq!(representation_validator(&old), Some(MODIFIED.into()));
+    for (date, reason) in [
+        (
+            Some("Mon, 12 Oct 2026 12:00:59 GMT"),
+            "changed within a minute",
+        ),
+        (
+            Some("Mon, 12 Oct 2026 11:59:00 GMT"),
+            "modified after the response",
+        ),
+        (None, "no Date to compare"),
+        (Some("not a date"), "malformed Date"),
+    ] {
+        assert!(
+            representation_validator(&headers(Some(MODIFIED), date, None)).is_none(),
+            "{reason}"
+        );
+    }
+    // A weak or malformed ETag falls back to the date rule, as in Chrome.
     for value in ["W/\"v1\"", "not-quoted", "\"contains space\"", "\"a\"b\""] {
-        headers.insert(header::ETAG, value.parse().unwrap());
-        assert!(representation_validator(&headers).is_none(), "{value}");
+        let date = Some("Mon, 12 Oct 2026 12:10:00 GMT");
+        assert!(
+            representation_validator(&headers(None, date, Some(value))).is_none(),
+            "{value}"
+        );
+        assert_eq!(
+            representation_validator(&headers(Some(MODIFIED), date, Some(value))),
+            Some(MODIFIED.into()),
+            "{value}"
+        );
     }
     for value in ["\"v1\"", "\"\""] {
-        headers.insert(header::ETAG, value.parse().unwrap());
-        assert_eq!(representation_validator(&headers), Some(value.into()));
+        let strong = headers(
+            Some(MODIFIED),
+            Some("Mon, 12 Oct 2026 12:10:00 GMT"),
+            Some(value),
+        );
+        assert_eq!(representation_validator(&strong), Some(value.into()));
     }
+}
+
+#[test]
+fn date_validators_compare_like_with_like_and_never_become_if_range() {
+    let modified: Validator = "Mon, 12 Oct 2026 12:00:00 GMT".into();
+    assert_eq!(modified.if_range(), None);
+    let mut same = HeaderMap::new();
+    // Equal instants match even when an edge formats the date differently.
+    same.insert(
+        header::LAST_MODIFIED,
+        "Mon, 12 Oct 2026 12:00:00 +0000".parse().unwrap(),
+    );
+    same.insert(header::ETAG, "\"edge-added\"".parse().unwrap());
+    assert!(modified.matches(&same));
+    let mut changed = HeaderMap::new();
+    changed.insert(
+        header::LAST_MODIFIED,
+        "Mon, 12 Oct 2026 12:00:01 GMT".parse().unwrap(),
+    );
+    assert!(!modified.matches(&changed));
+    assert!(!modified.matches(&HeaderMap::new()));
+
+    let tag: Validator = "\"v1\"".into();
+    assert_eq!(tag.if_range(), Some("\"v1\""));
+    assert!(
+        !tag.matches(&same),
+        "a different ETag is a different representation"
+    );
+    assert!(
+        !tag.matches(&changed),
+        "a date cannot stand in for a missing ETag"
+    );
 }
 
 #[test]

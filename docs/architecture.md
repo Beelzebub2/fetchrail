@@ -53,7 +53,13 @@ Download history, queues, settings, and partial segments live in the Tauri per-u
 
 Transfers interrupted by process exit recover as paused. Pausing closes network streams and frees a download slot.
 
-Resume reprobes the URL. Saved partial files are reused only when their recorded range layout, total length, and strong ETag still match. Changed or unverifiable representations restart safely.
+Resume reprobes the URL. Saved partial files are reused only when their recorded range layout, total length, and representation validator still match. Changed or unverifiable representations restart safely.
+
+The representation validator follows RFC 9110 §8.8.2.2 and Chrome's strong-validator rule:
+
+- A strong (non-`W/`) ETag is preferred. It is sent as `If-Range` and must match on every range response.
+- Otherwise, a `Last-Modified` date qualifies when the response `Date` is at least 60 seconds later. A file that changed within the last minute does not qualify. A date is never sent as `If-Range`, because some servers answer a date-based `If-Range` with the whole file. Instead, every `206` response must repeat the same `Last-Modified` value and an exact `Content-Range` start, end and total.
+- Without either, the file downloads on one connection, and an interruption restarts it from the beginning.
 
 A single-instance guard prevents two engines from racing over the same state or partial files.
 

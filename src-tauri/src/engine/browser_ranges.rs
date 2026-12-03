@@ -37,12 +37,14 @@ pub(super) async fn qualify(
         return Ok(verified);
     }
 
-    let request = client
+    let mut request = client
         .get(url.clone())
         .headers(context_headers(task.request_context.as_ref())?)
         .header(ACCEPT_ENCODING, "identity")
-        .header(RANGE, "bytes=0-0")
-        .header(IF_RANGE, validator.as_str());
+        .header(RANGE, "bytes=0-0");
+    if let Some(tag) = validator.if_range() {
+        request = request.header(IF_RANGE, tag);
+    }
     let qualified = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(EngineError::Cancelled),
