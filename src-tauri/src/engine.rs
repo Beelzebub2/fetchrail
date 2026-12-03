@@ -95,6 +95,14 @@ const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 /// A body silent this long is replaced like a slow peer, well before the read timeout.
 const BODY_STALL: Duration = Duration::from_secs(15);
+
+/// Test builds can time transport alone: FETCHRAIL_TEST_RECEIVE_MODE=memory in a test root.
+fn transport_only_diagnostics() -> bool {
+    cfg!(feature = "test-tools")
+        && crate::platform::test_root().is_ok_and(|root| root.is_some())
+        && std::env::var("FETCHRAIL_TEST_RECEIVE_MODE").is_ok_and(|v| v == "memory")
+}
+
 /// Attempts per range before it goes back on the queue.
 const RANGE_ATTEMPTS: usize = 5;
 /// How often an exhausted range goes back on the queue while other ranges complete.
@@ -5854,6 +5862,12 @@ impl DownloadManager {
         if let Some(trace) = &task.trace {
             trace.phase(trace::Phase::Probe);
         }
+        // Transport-only diagnostics time fresh range requests and never write,
+        // so they keep no first stream, whose range would go to disk.
+        let transport_only = transport_only_diagnostics();
+        if transport_only {
+            drop(task.prefetched.lock().unwrap().take());
+        }
         let verified = task.browser_verification.lock().unwrap().clone();
         // Held locally until the transfer starts, so an early exit releases its permits.
         let mut first_stream = None;
@@ -5887,12 +5901,13 @@ impl DownloadManager {
             browser_ranges::plan(verified, primary.as_ref().expect("verified primary"))
         } else {
             // A fresh start streams its probe response; saved parts need only metadata.
-            let fresh = !fs::try_exists(
-                self.part_dir(task.record.read().await.id)
-                    .join("transfer.json"),
-            )
-            .await
-            .unwrap_or(false);
+            let fresh = !transport_only
+                && !fs::try_exists(
+                    self.part_dir(task.record.read().await.id)
+                        .join("transfer.json"),
+                )
+                .await
+                .unwrap_or(false);
             let (probe, primary) = transfer_span!(
                 task.trace.as_deref(),
                 Probe,
@@ -7266,11 +7281,11 @@ impl DownloadManager {
         }
 
         #[cfg(feature = "test-tools")]
-        if let Some(trace) = task.trace.as_deref().filter(|_| {
-            carried.is_none()
-                && crate::platform::test_root().is_ok_and(|root| root.is_some())
-                && std::env::var("FETCHRAIL_TEST_RECEIVE_MODE").is_ok_and(|v| v == "memory")
-        }) {
+        if let Some(trace) = task
+            .trace
+            .as_deref()
+            .filter(|_| carried.is_none() && transport_only_diagnostics())
+        {
             if existing != 0
                 || expected_len.is_none()
                 || limiter.quantum() != usize::MAX
