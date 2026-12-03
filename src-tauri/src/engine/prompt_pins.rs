@@ -1,9 +1,9 @@
 //! A browser capture waiting for its prompt keeps its verified response open,
 //! so a single-use link is never requested twice. That open response holds an
 //! origin permit and a global transfer permit. Waiting prompts may hold at
-//! most a quarter of either budget, and never an origin's last permit. The
-//! oldest are released first; a released capture starts with a new request
-//! once its prompt is confirmed.
+//! most a quarter of either budget, rounded up, and never an origin's last
+//! permit. The oldest are released first; a released capture starts with a
+//! new request once its prompt is confirmed.
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Weak;
