@@ -84,6 +84,9 @@ pub async fn relocate(
             return Err(error);
         }
         tokio::fs::rename(&copy, wanted).await?;
+    } else if tokio::fs::canonicalize(current).await? == tokio::fs::canonicalize(wanted).await? {
+        // The same folder named another way (letter case, `..`, a link).
+        return Ok(false);
     }
     // `wanted` is complete; a leftover old folder only wastes space.
     let _ = tokio::fs::remove_dir_all(current).await;
@@ -265,6 +268,31 @@ mod tests {
         assert!(relocate(&copied, &wanted, &cancel).await.unwrap());
         assert!(!copied.exists() && wanted.join("0.part").exists());
         assert!(!relocate(&copied, &wanted, &cancel).await.unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A folder named another way (letter case on Windows, `..`, a link) can be
+    // the folder the parts are already in. It is not a finished copy to keep
+    // while removing the old one: that would remove the only copy.
+    #[tokio::test]
+    async fn relocating_to_the_same_folder_by_another_name_keeps_the_parts() {
+        let root = std::env::temp_dir().join(format!("relocate-alias-{}", uuid::Uuid::new_v4()));
+        let current = root.join("Downloads").join(".fetchrail-x");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("0.part"), b"parts").unwrap();
+        let cancel = CancellationToken::new();
+        let mut aliases = vec![root
+            .join("Downloads")
+            .join("..")
+            .join("Downloads")
+            .join(".fetchrail-x")];
+        if cfg!(windows) {
+            aliases.push(root.join("DOWNLOADS").join(".fetchrail-x"));
+        }
+        for alias in aliases {
+            assert!(!relocate(&current, &alias, &cancel).await.unwrap());
+            assert_eq!(std::fs::read(current.join("0.part")).unwrap(), b"parts");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
