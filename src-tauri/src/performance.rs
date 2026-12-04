@@ -508,7 +508,7 @@ impl Performance {
         store
             .reports
             .iter()
-            .find(|r| Some(r.id) == store.applied && fresh(r, hardware) && self.same_staging(r))
+            .find(|r| Some(r.id) == store.applied && fresh(r, hardware))
             .map(|r| {
                 let mut profile = recommendations(r);
                 // Memory pressure is current context, not a two-week restriction from the test.
@@ -523,27 +523,13 @@ impl Performance {
             })
     }
     pub fn report_issue(&self, report: &Report, hardware: &Hardware) -> Option<&'static str> {
-        if !fresh(report, hardware) || !self.same_staging(report) {
+        if !fresh(report, hardware) {
             Some("This report is no longer applicable: the engine, network or drive changed, or it expired. Run a new calibration to use its recommendations.")
         } else if recommendations(report).confidence == "insufficient" {
             Some("This report has insufficient sustained evidence. Keep the current defaults or increase the test budget and try again.")
         } else {
             None
         }
-    }
-    fn same_staging(&self, report: &Report) -> bool {
-        let Some(parent) = self.path.parent() else {
-            return false;
-        };
-        let actual =
-            platform::volume_key(&parent.join("parts")).or_else(|| platform::volume_key(parent));
-        let expected = report
-            .staging_hardware
-            .as_ref()
-            .unwrap_or(&report.hardware)
-            .drive_key
-            .clone();
-        actual == Some(expected)
     }
     #[cfg(test)]
     pub fn connections(&self, host: &str, hardware: &Hardware, size: u64, ceiling: usize) -> usize {
@@ -595,9 +581,7 @@ impl Performance {
                 store
                     .reports
                     .iter()
-                    .find(|r| {
-                        Some(r.id) == store.applied && fresh(r, hardware) && self.same_staging(r)
-                    })
+                    .find(|r| Some(r.id) == store.applied && fresh(r, hardware))
                     .and_then(|r| {
                         let profile = recommendations(r);
                         (profile.measured_network_bps > 0).then_some(profile)
@@ -1341,21 +1325,9 @@ async fn run(
 ) -> Result<Report, String> {
     let started = Instant::now();
     let (hardware, before) = platform::inventory(directory);
-    let staging = owner
-        .path
-        .parent()
-        .map(|p| p.join("parts"))
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| directory.to_owned());
-    let staging = std::fs::canonicalize(staging)
-        .map_err(|_| "Could not resolve the temporary-parts test volume.")?;
-    let staging_hardware = platform::inventory(&staging).0;
     let needed = options.disk_budget_mib * MIB + 512 * MIB;
     if hardware.free_disk_bytes.is_some_and(|v| v < needed) {
         return Err("Not enough free space for the chosen test and a 512 MiB safety margin. Reduce temporary space or choose another drive.".into());
-    }
-    if staging_hardware.free_disk_bytes.is_some_and(|v| v < needed) {
-        return Err("The app's temporary-parts drive needs the selected test space plus a 512 MiB safety margin.".into());
     }
     let directory =
         std::fs::canonicalize(directory).map_err(|_| "Could not open the selected test folder.")?;
@@ -1364,17 +1336,6 @@ async fn run(
     let temporary = Temporary(temp.clone());
     crate::platform::private_dir(&temp)
         .map_err(|_| "Could not protect the temporary test directory.")?;
-    let staging_temp = if staging_hardware.drive_key == hardware.drive_key {
-        temp.clone()
-    } else {
-        let p = staging.join(format!(".fetchrail-calibration-{}", Uuid::new_v4()));
-        std::fs::create_dir(&p)
-            .map_err(|_| "Could not create a new test folder beside temporary parts.")?;
-        crate::platform::private_dir(&p)
-            .map_err(|_| "Could not protect the temporary-parts test directory.")?;
-        p
-    };
-    let staging_temporary = Temporary(staging_temp.clone());
     let sample_stop = CancellationToken::new();
     let resources = Arc::new(Mutex::new(Vec::new()));
     let sampler = {
@@ -1424,15 +1385,8 @@ async fn run(
             tokio::task::spawn_blocking(move || disk_trials(&path,&options,&token,started)).await.map_err(|_|"Disk measurement worker failed.")?? };
         // Reuse the footprint budget rather than keeping disk fixtures beside pipeline files.
         for name in ["owned-data.bin","owned-copy.bin"] {std::fs::remove_file(temp.join(name)).map_err(|_|"Could not remove the completed disk test file.")?;}
-        if staging_temp!=temp {
-            owner.phase("temporary-parts drive writes and flushes",15);
-            let path=staging_temp.clone();let options=options.clone();let token=cancel.clone();
-            let trials=tokio::task::spawn_blocking(move||disk_trials(&path,&options,&token,started)).await.map_err(|_|"Temporary-parts drive worker failed.")??;
-            disk.extend(trials.into_iter().map(|mut t|{let mut kind=t.kind.chars();t.kind=format!("staging{}{}",kind.next().unwrap_or(' ').to_ascii_uppercase(),kind.as_str());t}));
-            for name in ["owned-data.bin","owned-copy.bin"] {std::fs::remove_file(staging_temp.join(name)).map_err(|_|"Could not clean the temporary-parts drive test.")?;}
-        }
         check(cancel,started,options.deep)?;
-        let mut report=Report {engine_build:env!("FETCHRAIL_ENGINE_BUILD").into(),staging_hardware:(staging_temp!=temp).then_some(staging_hardware.clone()),dns_lookup_ms:None,resolved_address_families:Vec::new(),id:Uuid::new_v4(),created_at:Utc::now(),application_version:env!("CARGO_PKG_VERSION").into(),options:options.clone(),hardware:hardware.clone(),elapsed_ms:0,requested_network_bytes:0,received_network_bytes:0,disk_written_bytes:disk.iter().filter(|t|t.kind.ends_with("Write")||t.kind.ends_with("Copy")).map(|t|t.bytes).sum(),idle_latency_ms:Vec::new(),failed_latency_requests:0,trials:disk,resources:Vec::new(),system_tcp_retransmissions:None,adapter_receive_errors:0,adapter_receive_discards:0,profile:Profile::default(),notes:vec![
+        let mut report=Report {engine_build:env!("FETCHRAIL_ENGINE_BUILD").into(),staging_hardware:None,dns_lookup_ms:None,resolved_address_families:Vec::new(),id:Uuid::new_v4(),created_at:Utc::now(),application_version:env!("CARGO_PKG_VERSION").into(),options:options.clone(),hardware:hardware.clone(),elapsed_ms:0,requested_network_bytes:0,received_network_bytes:0,disk_written_bytes:disk.iter().filter(|t|t.kind.ends_with("Write")||t.kind.ends_with("Copy")).map(|t|t.bytes).sum(),idle_latency_ms:Vec::new(),failed_latency_requests:0,trials:disk,resources:Vec::new(),system_tcp_retransmissions:None,adapter_receive_errors:0,adapter_receive_discards:0,profile:Profile::default(),notes:vec![
             "Results apply to this network and destination volume for 14 days. Link speed is not Internet speed.".into(),
             "HTTP timing includes application/server work. HTTP request failures are not packet loss; system TCP counters include other applications and do not measure this server's retransmitted download bytes.".into(),
             "Disk tests include an end flush but may fit in OS or SSD caches. Reads and hashing use owned test data; these are not cold-disk or SSD-cache exhaustion guarantees.".into(),
@@ -1489,7 +1443,7 @@ async fn run(
             for (index,buffer) in pipeline_buffers.iter().enumerate() {
                 check(cancel,started,options.deep)?;
                 owner.phase(&format!("receive/write/hash/flush: {} KiB buffer, run {}",buffer/1024,index+1),80+index*2);
-                let input=staging_temp.join(format!("pipeline-input-{index}"));
+                let input=temp.join(format!("pipeline-input-{index}"));
                 let target=temp.join(format!("pipeline-output-{index}"));
                 std::fs::create_dir(&input).map_err(|_|"Could not create the owned pipeline input directory.")?;
                 let owned_input=Temporary(input.clone());
@@ -1553,7 +1507,8 @@ async fn run(
         report
     });
     owner.phase("removing temporary test files", 99);
-    for folder in [&staging_temp, &temp] {
+    {
+        let folder = &temp;
         let mut removed = false;
         for _ in 0..5 {
             match std::fs::remove_dir_all(folder) {
@@ -1569,10 +1524,9 @@ async fn run(
             }
         }
         if !removed {
-            return Err("Could not remove generated calibration files. Check the .fetchrail-calibration folders in the download and temporary-parts locations.".into());
+            return Err("Could not remove generated calibration files. Check the .fetchrail-calibration folder in the test folder.".into());
         }
     }
-    drop(staging_temporary);
     drop(temporary);
     result
 }

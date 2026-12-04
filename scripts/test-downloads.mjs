@@ -158,6 +158,7 @@ async function complete(id, connections) {
   assert.equal(item.connections, connections);
   const full = parseStateSnapshot(await read("downloads.json")).find((item) => item.id === id);
   assert.equal(digest(await readFile(full.destination)), expectedHash, "Downloaded bytes must match the original.");
+  await waitFor(() => access(join(dirname(full.destination), `.fetchrail-${id}`)).then(() => false, () => true), "staging folder cleanup");
   assert.equal(item.downloadedBytes, data.length);
   if (process.env.FETCHRAIL_VERIFY_HEALTH === "1") {
     const health = await waitFor(async () => {
@@ -430,11 +431,14 @@ try {
   await delay(250);
   const snapshot = await record(paused);
   assert.equal(snapshot.status, "paused");
+  const pausedRecord = parseStateSnapshot(await read("downloads.json")).find((item) => item.id === paused);
+  await access(join(dirname(pausedRecord.destination), `.fetchrail-${paused}`, "transfer.json"));
+  await assert.rejects(access(join(stateDir, "parts", paused)), "Parts stage on the destination's drive, not in the app data folder.");
   await delay(300); assert.equal((await record(paused)).downloadedBytes, snapshot.downloadedBytes);
   await native("controlDownload", { downloadId: paused, action: "resume" });
   await complete(paused, 4);
   assert.ok(observed.get("pause.bin").ranges.some((range) => range.start % (data.length / 4) !== 0));
-  console.log("PASS: pause stops traffic, resume continues saved segments");
+  console.log("PASS: pause stops traffic, resume continues saved segments staged beside the file");
   const recovery = await add("restart.bin");
   await waitFor(async () => (await record(recovery))?.downloadedBytes > 0, "restart progress");
   app.kill(); await new Promise((done) => app.once("exit", done));

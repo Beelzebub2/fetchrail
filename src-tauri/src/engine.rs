@@ -1505,6 +1505,9 @@ struct DownloadTask {
     mirror_urls: Mutex<Vec<Url>>,
     qualified_mirrors: Mutex<Vec<mirrors::QualifiedMirror>>,
     tail_progress: tail::Progress,
+    /// Where this transfer's parts live. None: the app data folder, where
+    /// transfers started by older builds keep their parts.
+    staging_dir: Mutex<Option<PathBuf>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1520,6 +1523,8 @@ pub(crate) struct StoredDownload {
     browser_verification: Option<ProbeResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mirror_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging_dir: Option<PathBuf>,
 }
 
 impl DownloadTask {
@@ -1544,6 +1549,7 @@ impl DownloadTask {
             mirror_urls: Mutex::new(Vec::new()),
             qualified_mirrors: Mutex::new(Vec::new()),
             tail_progress: tail::Progress::default(),
+            staging_dir: Mutex::new(None),
             request_context,
             browser_verification: Mutex::new(None),
             prefetched: Mutex::new(None),
@@ -1750,7 +1756,7 @@ impl DownloadManager {
                 "Pause this download and wait for it to stop before updating its link.".into(),
             );
         }
-        let part_dir = self.part_dir(id);
+        let part_dir = self.part_dir(&task, id);
         if fs::try_exists(part_dir.join("publication.json"))
             .await
             .map_err(|e| e.to_string())?
@@ -1763,7 +1769,11 @@ impl DownloadManager {
         // A same ETag on a new URL proves nothing. Only a trusted end-to-end
         // checksum can authorize cross-URL reuse; rebind individual checkpointed
         // ranges after the replacement source has been probed on the next run.
-        let preserved = part_dir.with_file_name(format!("{id}.previous-source-{}", Uuid::new_v4()));
+        let preserved = part_dir.with_file_name(format!(
+            "{}.previous-source-{}",
+            part_dir.file_name().unwrap_or_default().to_string_lossy(),
+            Uuid::new_v4()
+        ));
         let moved = if reuse_verified_parts {
             false
         } else {
@@ -1798,6 +1808,7 @@ impl DownloadManager {
             id,
             Arc::new(DownloadTask {
                 health: task.health.clone(),
+                staging_dir: Mutex::new(task.staging_dir.lock().unwrap().clone()),
                 ..DownloadTask::new(record.clone(), None, self.analytics.prepare(), None)
             }),
         );
@@ -1915,6 +1926,10 @@ impl DownloadManager {
         {
             for stored in records {
                 let mut record = stored.record;
+                let part_dir = stored
+                    .staging_dir
+                    .clone()
+                    .unwrap_or_else(|| parts_dir.join(record.id.to_string()));
                 if let (Some(torrent), Some(priorities)) =
                     (&mut record.torrent, stored.torrent_priorities)
                 {
@@ -1957,13 +1972,8 @@ impl DownloadManager {
                     );
                 }
                 if record.torrent.is_none() {
-                    match recover_verified_publication(
-                        &parts_dir.join(record.id.to_string()),
-                        &mut record,
-                    )
-                    .await
-                    {
-                        Ok(Some(file)) => recovered_publications.push((record.id, file)),
+                    match recover_verified_publication(&part_dir, &mut record).await {
+                        Ok(Some(file)) => recovered_publications.push((part_dir.clone(), file)),
                         Ok(None) => (),
                         Err(error) => {
                             record.status = DownloadStatus::Failed;
@@ -1997,6 +2007,7 @@ impl DownloadManager {
                         .collect();
                 }
                 *task.browser_verification.lock().unwrap() = stored.browser_verification;
+                *task.staging_dir.lock().unwrap() = stored.staging_dir;
                 task_map.insert(id, Arc::new(task));
             }
         }
@@ -2070,9 +2081,9 @@ impl DownloadManager {
                 .acknowledge_catalog()
                 .await
                 .map_err(|e| e.to_string())?;
-            for (id, file) in recovered_publications {
+            for (part_dir, file) in recovered_publications {
                 drop(file);
-                let _ = fs::remove_dir_all(manager.part_dir(id)).await;
+                let _ = fs::remove_dir_all(part_dir).await;
             }
         }
         manager
@@ -4530,7 +4541,7 @@ impl DownloadManager {
             if renamed || Path::new(&record.destination).parent() != Some(directory.as_path()) {
                 let destination = unique_destination(&directory, &name).await;
                 self.check_torrent_path(&destination).await?;
-                let part_dir = self.part_dir(id);
+                let part_dir = self.part_dir(&task, id);
                 if fs::try_exists(part_dir.join("publication.json"))
                     .await
                     .map_err(|error| {
@@ -4590,7 +4601,7 @@ impl DownloadManager {
             return Err("Pause or cancel the download before removing it.".into());
         }
         let record = task.record.read().await.clone();
-        let part_dir = self.part_dir(id);
+        let part_dir = self.part_dir(&task, id);
         // Do this before discarding the only ownership proof. A failed cleanup
         // leaves both the history entry and checkpoints available for retry.
         cleanup_prepared_output(part_dir.clone(), record.clone()).await?;
@@ -5858,7 +5869,19 @@ impl DownloadManager {
         task.check_stopped(&cancel)?;
         {
             let mut record = task.record.read().await.clone();
-            let part_dir = self.part_dir(record.id);
+            // A new transfer stages next to its file, so the chosen drive holds the
+            // bytes and publication is a hard link instead of a full copy.
+            let unchosen = task.staging_dir.lock().unwrap().is_none();
+            let legacy = self.parts_dir.join(record.id.to_string());
+            if unchosen
+                && record.torrent.is_none()
+                && !fs::try_exists(&legacy).await.unwrap_or(true)
+            {
+                *task.staging_dir.lock().unwrap() = Path::new(&record.destination)
+                    .parent()
+                    .map(|folder| folder.join(format!(".fetchrail-{}", record.id)));
+            }
+            let part_dir = self.part_dir(&task, record.id);
             if let Some(verified_file) =
                 recover_verified_publication(&part_dir, &mut record).await?
             {
@@ -5931,7 +5954,7 @@ impl DownloadManager {
             let fresh = !transport_only
                 && !mirrored
                 && !fs::try_exists(
-                    self.part_dir(task.record.read().await.id)
+                    self.part_dir(&task, task.record.read().await.id)
                         .join("transfer.json"),
                 )
                 .await
@@ -5989,7 +6012,7 @@ impl DownloadManager {
             // Rebind only checkpointed bytes verified against the local staged
             // content. Mismatched size, missing range support, or an invalid
             // checkpoint leaves the old attempt quarantined by prepare_parts.
-            let part_dir = self.part_dir(snapshot.id);
+            let part_dir = self.part_dir(&task, snapshot.id);
             let recovered =
                 rebind_trusted_source_parts(&part_dir, &probe, snapshot.expected_sha256.as_deref())
                     .await?;
@@ -6075,7 +6098,7 @@ impl DownloadManager {
 
         let total = probe.total_bytes;
         self.emit_record(&*task.record.read().await);
-        let part_dir = self.part_dir(task.record.read().await.id);
+        let part_dir = self.part_dir(&task, task.record.read().await.id);
         let planned_count = if remote_transport::is_remote_url(&url) && probe.accepts_ranges {
             // FTP/SFTP starts a new authenticated session for every segment.
             // Excess HTTP-style micro-ranges would waste SSH/TLS handshakes.
@@ -8727,6 +8750,7 @@ impl DownloadManager {
                     .iter()
                     .map(Url::to_string)
                     .collect(),
+                staging_dir: task.staging_dir.lock().unwrap().clone(),
             });
         }
         records.sort_by_key(|task| task.record.created_at);
@@ -8882,8 +8906,12 @@ impl DownloadManager {
         let _ = self.app.emit(REMOVED_EVENT, id);
     }
 
-    fn part_dir(&self, id: Uuid) -> PathBuf {
-        self.parts_dir.join(id.to_string())
+    fn part_dir(&self, task: &DownloadTask, id: Uuid) -> PathBuf {
+        task.staging_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.parts_dir.join(id.to_string()))
     }
 }
 
@@ -9777,7 +9805,7 @@ async fn prepare_parts(
                 .total_bytes
                 .is_some_and(|total| total >= 8 * 1024 * 1024);
     }
-    fs::create_dir_all(part_dir).await?;
+    crate::platform::staging_dir(part_dir)?;
     // Merge checkpoints fingerprint the original bytes, including legacy JSON layouts.
     if !reusable {
         write_json_atomic(&part_dir.join("transfer.json"), &manifest).await?;
@@ -10698,6 +10726,7 @@ mod tests {
             request_context: Some(context),
             browser_verification: None,
             mirror_urls: vec!["https://mirror.example.com/file?token=private-source-secret".into()],
+            staging_dir: Some("D:/Downloads/.fetchrail-staged".into()),
         };
         let disk = serde_json::to_string(&stored).unwrap();
         assert!(disk.contains("session=secret"));
@@ -10712,6 +10741,11 @@ mod tests {
         assert_eq!(
             loaded.request_context.unwrap().cookie.as_deref(),
             Some("session=secret")
+        );
+        // A restart must find parts staged next to the destination.
+        assert_eq!(
+            loaded.staging_dir.as_deref(),
+            Some(Path::new("D:/Downloads/.fetchrail-staged"))
         );
         assert!(context_headers(Some(&BrowserRequestContext {
             origin: None,
