@@ -667,10 +667,19 @@ struct MergeCheckpoint {
     identity: Option<FileIdentity>,
 }
 
-fn private_assembly_suffix(name: &str) -> String {
+/// Longest file name kept, in bytes. The hidden assembly name adds up to 107
+/// bytes to it, and file systems refuse any name longer than 255.
+const MAX_FILE_NAME_BYTES: usize = 140;
+
+fn short_extension(name: &str) -> Option<&str> {
     Path::new(name)
-        .extension()
-        .and_then(|extension| extension.to_str())
+        .extension()?
+        .to_str()
+        .filter(|extension| extension.len() <= 16)
+}
+
+fn private_assembly_suffix(name: &str) -> String {
+    short_extension(name)
         .map(|extension| format!(".fetchrail-part.{extension}"))
         .unwrap_or_else(|| ".fetchrail-part".into())
 }
@@ -9425,7 +9434,26 @@ async fn write_settings_atomic(path: &Path, value: &DownloadSettings) -> EngineR
 
 fn safe_file_name(value: &str) -> String {
     let trimmed = value.trim().trim_matches('.');
-    let sanitized = sanitize_filename::sanitize(trimmed);
+    let mut sanitized = sanitize_filename::sanitize_with_options(
+        trimmed,
+        sanitize_filename::Options {
+            truncate: false,
+            ..Default::default()
+        },
+    );
+    if sanitized.len() > MAX_FILE_NAME_BYTES {
+        let extension = short_extension(&sanitized)
+            .map(|extension| format!(".{extension}"))
+            .unwrap_or_default();
+        let mut end = MAX_FILE_NAME_BYTES - extension.len();
+        while !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitized = format!(
+            "{}{extension}",
+            sanitized[..end].trim_end_matches(['.', ' '])
+        );
+    }
     if sanitized.is_empty() {
         "download".to_string()
     } else {
@@ -10144,7 +10172,10 @@ mod transfer_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{context_headers, default_settings, reject_html_page, StoredDownload};
+    use super::{
+        context_headers, default_settings, private_assembly_suffix, reject_html_page,
+        unique_destination_blocking, StoredDownload,
+    };
     use crate::model::{BrowserRequestContext, DownloadSettings};
     use chrono::{DateTime, Duration as ChronoDuration, Utc};
     use reqwest::header::{
@@ -10747,6 +10778,34 @@ mod tests {
     fn unsafe_file_names_are_sanitized() {
         assert_eq!(safe_file_name("  report?.zip  "), "report.zip");
         assert_eq!(safe_file_name("..."), "download");
+    }
+
+    #[test]
+    fn long_file_names_leave_room_for_assembly_and_duplicate_names() {
+        let dir = std::env::temp_dir().join(format!("fetchrail-long-name-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let long_extension = format!("report.{}", "x".repeat(200));
+        for raw in [
+            format!("{}.pdf", "é".repeat(150)),
+            "a".repeat(300),
+            long_extension,
+        ] {
+            let name = safe_file_name(&raw);
+            assert!(name.len() <= 140, "{} bytes", name.len());
+            // The hidden assembly file, named as merge_parts names it.
+            let assembly = format!(
+                ".{}.{}.{}{}",
+                safe_file_name(&name),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                private_assembly_suffix(&name)
+            );
+            std::fs::write(dir.join(&assembly), b"x").unwrap();
+            std::fs::write(dir.join(&name), b"x").unwrap();
+            std::fs::write(unique_destination_blocking(&dir, &name), b"x").unwrap();
+        }
+        assert!(safe_file_name(&format!("{}.pdf", "é".repeat(150))).ends_with("é.pdf"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
