@@ -131,7 +131,11 @@ impl PromptPins {
         // Other captures' places count as waiting prompts; this one's is used now.
         let (reserved, others) = {
             let mut places = self.live_reservations();
-            let reserved = reservation.is_some_and(|key| places.remove(key).is_some());
+            // A place counts only for the site it was kept for: a redirect hands
+            // the response, and its permit, to the site that answered.
+            let reserved = reservation
+                .and_then(|key| places.remove(key))
+                .is_some_and(|place| place.origin == waiting[new].0.origin);
             let others = places
                 .values()
                 .map(|place| place.origin.clone())

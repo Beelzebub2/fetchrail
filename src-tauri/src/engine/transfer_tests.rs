@@ -1244,6 +1244,37 @@ async fn prompt_places_are_reserved_before_the_pause_and_the_get() {
     assert!(!pins.reserve("e:0", site, 8, None).await);
 }
 
+// A place is reserved for the site the capture asked, but a redirect can hand
+// the verified response, and its permit, to another site. The pin counts
+// against the site that answered, so redirected prompts never hold all of its
+// permits.
+#[tokio::test]
+async fn a_redirected_capture_fits_the_caps_of_the_site_that_answered() {
+    let server = TestServer::new(64 * 1024, "normal");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let pins = prompt_pins::PromptPins::default();
+    let (asked, answered) = ("https://downloads.test", "https://cdn.test");
+
+    // An origin limit of 4 leaves room for one prompt per site.
+    let first = waiting_capture(&client, &server).await;
+    assert!(pins.reserve("a:0", asked, 4, None).await);
+    assert!(
+        pins.pin(&first, answered.into(), 4, true, Some("a:0"))
+            .await
+    );
+    let second = waiting_capture(&client, &server).await;
+    assert!(
+        pins.reserve("b:0", asked, 4, None).await,
+        "the asked site holds nothing"
+    );
+    assert!(
+        !pins
+            .pin(&second, answered.into(), 4, true, Some("b:0"))
+            .await,
+        "the answering site's share is full"
+    );
+}
+
 // 204 is a success status with no file. The first response must refuse it
 // instead of publishing an empty file.
 #[tokio::test]
