@@ -35,6 +35,7 @@ pub enum NativeMethod {
     FinishBrowserRequest,
     ControlDownload,
     ShowApp,
+    ReservePrompt,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -186,6 +187,28 @@ pub fn validate_request(request: &NativeRequest) -> Result<(), String> {
             }
         }
         NativeMethod::Ping | NativeMethod::GetDownloads | NativeMethod::ShowApp => {}
+        NativeMethod::ReservePrompt => {
+            Uuid::parse_str(
+                request
+                    .params
+                    .handoff_id
+                    .as_deref()
+                    .ok_or("Handoff id is required.")?,
+            )
+            .map_err(|_| "Handoff id must be a UUID.")?;
+            let [item] = request.params.items.as_slice() else {
+                return Err("A prompt reservation names one download.".into());
+            };
+            // Only the site matters: no credentials travel with the question.
+            if item.request_headers.is_some() || item.request_context.is_some() {
+                return Err("A prompt reservation carries no session data.".into());
+            }
+            if item.url.len() > MAX_BROWSER_URL_BYTES
+                || !Url::parse(&item.url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            {
+                return Err("Invalid download URL.".into());
+            }
+        }
         NativeMethod::AddDownloads | NativeMethod::AddTorrents => {
             if request.params.source.is_none() {
                 return Err("Download requests must include their browser source.".into());
@@ -317,7 +340,7 @@ pub fn validate_request(request: &NativeRequest) -> Result<(), String> {
     if !matches!(
         request.method,
         NativeMethod::AddDownloads | NativeMethod::AddTorrents
-    ) && (!request.params.items.is_empty()
+    ) && ((!request.params.items.is_empty() && request.method != NativeMethod::ReservePrompt)
         || (request.params.source.is_some() && request.method != NativeMethod::CommitHandoff)
         || request.params.connections.is_some()
         || request.params.queue.is_some()
@@ -383,7 +406,10 @@ pub fn validate_request(request: &NativeRequest) -> Result<(), String> {
     if request.params.handoff_id.is_some()
         && !matches!(
             request.method,
-            NativeMethod::GetHandoff | NativeMethod::CommitHandoff | NativeMethod::AbortHandoff
+            NativeMethod::GetHandoff
+                | NativeMethod::CommitHandoff
+                | NativeMethod::AbortHandoff
+                | NativeMethod::ReservePrompt
         )
     {
         return Err("Handoff id is only accepted by handoff controls.".into());
@@ -504,6 +530,22 @@ mod tests {
     fn rejects_non_http_schemes() {
         assert!(validate_request(&request("file:///C:/secret.txt")).is_err());
         assert!(validate_request(&request("javascript:alert(1)")).is_err());
+    }
+
+    #[test]
+    fn a_prompt_reservation_names_one_http_download_and_its_handoff() {
+        let mut req = request("https://example.com/file.zip");
+        req.method = NativeMethod::ReservePrompt;
+        req.params.source = None;
+        assert!(validate_request(&req).is_err(), "handoff id required");
+        req.params.handoff_id = Some(Uuid::new_v4().to_string());
+        assert!(validate_request(&req).is_ok());
+        req.params.items.push(req.params.items[0].clone());
+        assert!(validate_request(&req).is_err(), "one download");
+        let mut ftp = request("ftp://example.com/file.zip");
+        ftp.method = NativeMethod::ReservePrompt;
+        ftp.params.handoff_id = req.params.handoff_id.clone();
+        assert!(validate_request(&ftp).is_err());
     }
 
     #[test]

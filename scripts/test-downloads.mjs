@@ -33,7 +33,9 @@ try {
   });
 } catch {}
 assert.equal(running, false, "Close Fetchrail before running the isolated download check.");
-const out = await mkdtemp(join(tmpdir(), "fetchrail-download-check-"));
+// FETCHRAIL_TEST_DOWNLOADS can put downloads on another drive than the app data.
+const downloadsRoot = process.env.FETCHRAIL_TEST_DOWNLOADS ?? tmpdir();
+const out = await mkdtemp(join(downloadsRoot, "fetchrail-download-check-"));
 let app;
 let host;
 const ids = [];
@@ -62,6 +64,7 @@ const server = createServer((request, response) => {
   // File hosts can expose a URL ID and send the real filename only on GET.
   if (request.method !== "HEAD" && name.startsWith("opaque-")) response.setHeader("Content-Disposition",
     `attachment; filename="fallback.bin"; filename*=UTF-8''${name}.rar`);
+  if (request.method !== "HEAD" && name === "late-sorted") response.setHeader("Content-Disposition", 'attachment; filename="late-sorted.zip"');
   response.setHeader("ETag", '"fetchrail-test-v1"');
   // kernel.org's shape: an old Last-Modified date and no ETag or filename.
   if (name === "lastmod.bin") { response.removeHeader("ETag"); response.setHeader("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"); }
@@ -351,7 +354,7 @@ try {
     vm.runInContext(await readFile(join(root, "browser-extension", "dist", browser, "background.js"), "utf8"), context);
     listener({ ...item });
     await waitFor(() => vm.runInContext("activeActions", context) === 0, `${browser} extension capture`);
-    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
+    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["reservePrompt", "pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
     assert.equal((await record(captured)).fileName, detectedName);
     assert.equal(observed.get(name)?.gets, 1, "Capture must verify a full GET before accepting the browser handoff.");
     assert.equal(observed.get(name).ranges.length, 0, "Browser verification must retain its full response without a separate range probe.");
@@ -379,7 +382,7 @@ try {
     webRequest({ url: base + detectedName, tabId: 11, incognito: false, method: "GET", requestHeaders: [{ name: "Cookie", value: "wrong-regular-session" }] });
     listener({ ...item });
     await waitFor(() => vm.runInContext("activeActions", context) === 0, `${browser} private session capture`);
-    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
+    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["reservePrompt", "pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
     assert.equal((await record(captured)).requestContext, undefined);
     await native("controlDownload", { downloadId: captured, action: "resume" });
     await complete(captured, 4);
@@ -401,6 +404,8 @@ try {
   const brokenRanges = observed.get("invalid.bin");
   assert.equal(brokenRanges.gets, 1 + brokenRanges.ranges.length, "The browser handoff must consume its verified GET.");
   assert.ok(brokenRanges.ranges.every((range) => range.start > 0), "Refused ranges never refetch the file from the start.");
+  // The extension asks for a prompt place before it pauses a caught download.
+  assert.equal((await native("reservePrompt", { handoffId: randomUUID(), items: [{ url: base + "lastmod.bin" }] })).room, true);
   const dated = await native("addDownloads", { source: "clickMonitor", items: [{ url: base + "lastmod.bin" }] });
   assert.equal(dated.accepted, 1, "An old Last-Modified date identifies a file that has no ETag or filename.");
   ids.push(dated.ids[0]);
@@ -413,7 +418,17 @@ try {
   const sorted = await add("sorted.zip");
   await complete(sorted, 4);
   await waitFor(async () => parseStateSnapshot(await read("downloads.json")).find((item) => item.id === sorted).destination === join(out, "Sorted", "sorted.zip"), "category folder", 5000);
-  console.log("PASS: a file ending sorts the download into its category's folder");
+  // A name only the GET gives sorts the file before any byte is staged; its parts follow it.
+  const late = await add("late-sorted");
+  await waitFor(async () => (await record(late))?.downloadedBytes > 0, "late-sorted progress");
+  await native("controlDownload", { downloadId: late, action: "pause" });
+  await waitFor(async () => (await record(late))?.status === "paused", "late-sorted pause");
+  await access(join(out, "Sorted", `.fetchrail-${late}`, "transfer.json"));
+  await assert.rejects(access(join(out, `.fetchrail-${late}`)), "Parts follow the file into its category's folder.");
+  await native("controlDownload", { downloadId: late, action: "resume" });
+  await complete(late, 4);
+  await waitFor(async () => parseStateSnapshot(await read("downloads.json")).find((item) => item.id === late).destination === join(out, "Sorted", "late-sorted.zip"), "late category folder", 5000);
+  console.log("PASS: a file ending sorts the download into its category's folder, and its parts follow");
   const collisionA = await add("collision-a.bin");
   const collisionB = await add("collision-b.bin");
   await complete(collisionA, 4); await complete(collisionB, 4);
@@ -491,6 +506,6 @@ try {
   if (app?.pid && app.exitCode == null && app.signalCode == null) { app.kill(); await new Promise((done) => app.once("exit", done)); }
   server.closeAllConnections(); await new Promise((done) => server.close(done));
   await fixture.cleanup();
-  assert.ok(resolve(out).startsWith(resolve(tmpdir()) + sep + "fetchrail-download-check-"));
+  assert.ok(resolve(out).startsWith(resolve(downloadsRoot) + sep + "fetchrail-download-check-"));
   await rm(out, { recursive: true, force: true });
 }

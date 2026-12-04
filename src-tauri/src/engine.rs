@@ -520,6 +520,9 @@ pub(crate) struct ProbeResult {
     final_url: Option<Url>,
 }
 
+/// How long a manual start's first GET may take before a HEAD asks too.
+const HEAD_AFTER: Duration = Duration::from_millis(250);
+
 type VerifiedResponse = (
     reqwest::Response,
     crate::network::OriginPermit,
@@ -1619,6 +1622,8 @@ pub struct DownloadManager {
     minimize_to_tray: AtomicBool,
     limiter: RateLimiter,
     dispatch_lock: tokio::sync::Mutex<()>,
+    /// Wakes the scheduler when a download is added or resumed, or a slot frees.
+    dispatch_wake: tokio::sync::Notify,
     dispatch_suspended: AtomicBool,
     prompt_pins: prompt_pins::PromptPins,
 }
@@ -1834,6 +1839,7 @@ impl DownloadManager {
                 .cause(crate::health::Cause::SourceChanged);
         }
         self.emit_record(&record);
+        self.dispatch_wake.notify_one();
         Ok(record)
     }
 
@@ -2049,6 +2055,7 @@ impl DownloadManager {
             minimize_to_tray: AtomicBool::new(settings.minimize_to_tray),
             limiter: RateLimiter::new(settings.speed_limit_bps),
             dispatch_lock: tokio::sync::Mutex::new(()),
+            dispatch_wake: tokio::sync::Notify::new(),
             bandwidth_broker: Mutex::new((Instant::now(), 0, (false, false), (0, 0))),
             dispatch_suspended: AtomicBool::new(false),
             prompt_pins: Default::default(),
@@ -3090,6 +3097,7 @@ impl DownloadManager {
         }
         self.register_analytics(&record).await;
         self.torrent_imports.write().await.remove(&id);
+        self.dispatch_wake.notify_one();
         let _ = self.acknowledge_torrent_offer(&offered_source, "imported");
         // The durable row is committed. Configuration failure must not turn success into a ghost job.
         if let Err(error) = self.apply_torrent_budget().await {
@@ -3989,6 +3997,7 @@ impl DownloadManager {
             }
             self.register_analytics(&record).await;
             self.emit_record(&record);
+            self.dispatch_wake.notify_one();
         }
         Ok(record)
     }
@@ -4036,6 +4045,7 @@ impl DownloadManager {
             self.register_analytics(record).await;
             self.emit_record(record);
         }
+        self.dispatch_wake.notify_one();
         Ok(result)
     }
 
@@ -4201,11 +4211,42 @@ impl DownloadManager {
         })
     }
 
+    /// Keeps a place for a browser capture's prompt under `key`, before the
+    /// browser pauses its download (`hold` false: the place expires) or before
+    /// the app's verification GET (`hold` true: until its pin). False when
+    /// waiting prompts already fill the caps for the URL's site.
+    pub(crate) async fn reserve_prompt(
+        &self,
+        key: &str,
+        url: &str,
+        hold: bool,
+    ) -> Result<bool, String> {
+        let origin = Url::parse(url)
+            .map_err(|_| "Invalid download URL.".to_string())?
+            .origin()
+            .ascii_serialization();
+        let expires = (!hold).then(|| std::time::Instant::now() + prompt_pins::RESERVATION_TTL);
+        Ok(self
+            .prompt_pins
+            .reserve(
+                key,
+                &origin,
+                ORIGIN_REQUEST_LIMIT.load(Ordering::Acquire),
+                expires,
+            )
+            .await)
+    }
+
+    pub(crate) fn release_prompt(&self, key: &str) {
+        self.prompt_pins.release(key);
+    }
+
     pub(crate) async fn pin_browser_verification(
         &self,
         id: Uuid,
         verification: Option<BrowserVerification>,
         prompt: bool,
+        reservation: Option<&str>,
     ) -> Result<(), String> {
         let task = self.task(id).await?;
         if let Some(verification) = verification {
@@ -4220,6 +4261,7 @@ impl DownloadManager {
                     origin,
                     ORIGIN_REQUEST_LIMIT.load(Ordering::Acquire),
                     prompt,
+                    reservation,
                 )
                 .await;
             if !admitted {
@@ -4465,6 +4507,7 @@ impl DownloadManager {
         drop(persist);
         self.analytics.feature("resume");
         self.emit_record(&snapshot);
+        self.dispatch_wake.notify_one();
         Ok(snapshot)
     }
 
@@ -4609,6 +4652,14 @@ impl DownloadManager {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!("Could not remove staging files at {}: {error}. Retry removal after resolving the error.", part_dir.display()));
             }
+        }
+        // Parts moved beside the file before the catalog recorded the move.
+        if let Some(beside) = Path::new(&record.destination)
+            .parent()
+            .map(|folder| folder.join(format!(".fetchrail-{id}")))
+            .filter(|beside| *beside != part_dir && record.torrent.is_none())
+        {
+            let _ = fs::remove_dir_all(beside).await;
         }
         if delete_file && record.status == DownloadStatus::Completed {
             if let Err(error) = fs::remove_file(&record.destination).await {
@@ -5430,6 +5481,7 @@ impl DownloadManager {
             }
             // Shutdown/removal wait for terminal accounting as well as writers.
             task.running.store(false, Ordering::Release);
+            manager.dispatch_wake.notify_one();
         });
     }
 
@@ -5585,9 +5637,13 @@ impl DownloadManager {
         });
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
+            // The tick still catches schedules, retries and queue windows.
             let mut ticker = interval(Duration::from_millis(400));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = manager.dispatch_wake.notified() => {}
+                }
                 manager.dispatch_ready_downloads().await;
             }
         });
@@ -5869,18 +5925,6 @@ impl DownloadManager {
         task.check_stopped(&cancel)?;
         {
             let mut record = task.record.read().await.clone();
-            // A new transfer stages next to its file, so the chosen drive holds the
-            // bytes and publication is a hard link instead of a full copy.
-            let unchosen = task.staging_dir.lock().unwrap().is_none();
-            let legacy = self.parts_dir.join(record.id.to_string());
-            if unchosen
-                && record.torrent.is_none()
-                && !fs::try_exists(&legacy).await.unwrap_or(true)
-            {
-                *task.staging_dir.lock().unwrap() = Path::new(&record.destination)
-                    .parent()
-                    .map(|folder| folder.join(format!(".fetchrail-{}", record.id)));
-            }
             let part_dir = self.part_dir(&task, record.id);
             if let Some(verified_file) =
                 recover_verified_publication(&part_dir, &mut record).await?
@@ -5897,6 +5941,7 @@ impl DownloadManager {
                 return Ok(());
             }
         }
+        self.stage_beside_file(&task, &cancel).await?;
         self.set_status(&task, &cancel, DownloadStatus::Connecting, None)
             .await?;
 
@@ -5963,7 +6008,13 @@ impl DownloadManager {
                 task.trace.as_deref(),
                 Probe,
                 tokio::select! {
-                    result = Self::first_response(&self.client, &url, task.request_context.as_ref(), Some(&task.health), fresh) => result,
+                    result = async {
+                        if fresh {
+                            Self::first_or_head(&self.client, &url, task.request_context.clone(), task.health.clone()).await
+                        } else {
+                            Self::first_response(&self.client, &url, task.request_context.as_ref(), Some(&task.health), false).await
+                        }
+                    } => result,
                     _ = cancel.cancelled() => Err(EngineError::Cancelled),
                 }
             )?;
@@ -6095,6 +6146,9 @@ impl DownloadManager {
         self.persist_records().await?;
 
         task.check_stopped(&cancel)?;
+        // A server name can sort the file into another folder, perhaps on
+        // another drive, before any byte is staged.
+        self.stage_beside_file(&task, &cancel).await?;
 
         let total = probe.total_bytes;
         self.emit_record(&*task.record.read().await);
@@ -7279,7 +7333,34 @@ impl DownloadManager {
             })
             .flatten();
         let (response, mut leftover, carried) = match primary {
-            Some(primary) => (primary.response, primary.leftover, Some(primary.proven)),
+            Some(grow::Primary {
+                response: grow::FirstResponse::Ready(response),
+                leftover,
+                proven,
+                ..
+            }) => (response, leftover, Some(proven)),
+            Some(grow::Primary {
+                response: grow::FirstResponse::Pending(first),
+                ..
+            }) => match first.arrive(probe, cancel).await? {
+                Some((response, leftover, proven)) => (response, leftover, Some(proven)),
+                // The GET did not answer for the file the HEAD described: ask
+                // for this range like any other worker.
+                None => (
+                    send_admitted_with_pool(
+                        client,
+                        request_for(request_url)?,
+                        cancel,
+                        pool_index,
+                        Some(&task.health),
+                        #[cfg(feature = "test-tools")]
+                        task.trace.as_deref(),
+                    )
+                    .await?,
+                    Vec::new(),
+                    None,
+                ),
+            },
             None => (
                 send_admitted_with_pool(
                     client,
@@ -7751,7 +7832,7 @@ impl DownloadManager {
             // Park the still-open first stream at the boundary for whoever continues.
             if probe.total_bytes.is_some_and(|total| range.end + 1 < total) {
                 *task.prefetched.lock().unwrap() = Some(grow::Primary {
-                    response: (response, origin_permit, global_permit),
+                    response: grow::FirstResponse::Ready((response, origin_permit, global_permit)),
                     offset: range.end + 1,
                     leftover,
                     proven,
@@ -7975,6 +8056,74 @@ impl DownloadManager {
         Ok(Self::first_response(client, url, context, health, false)
             .await?
             .0)
+    }
+
+    /// A manual start's first GET streams as worker 0. If it has not answered
+    /// after `HEAD_AFTER`, a HEAD asks for the file's description as well: on
+    /// a server slow to answer GETs the range workers then start without
+    /// waiting for it, and worker 0 takes the GET when it answers (see `grow`).
+    /// The HEAD goes out after the GET, so a single-use link is spent by the GET.
+    async fn first_or_head(
+        client: &Client,
+        url: &Url,
+        context: Option<BrowserRequestContext>,
+        health: Arc<crate::health::Health>,
+    ) -> EngineResult<(ProbeResult, Option<grow::Primary>)> {
+        let mut first = grow::FirstGet::spawn({
+            let (client, url, context) = (client.clone(), url.clone(), context.clone());
+            async move {
+                Self::first_response(&client, &url, context.as_ref(), Some(&health), true).await
+            }
+        });
+        let head = async {
+            tokio::time::sleep(HEAD_AFTER).await;
+            Self::head_probe(client, url, context.as_ref()).await
+        };
+        let described = tokio::select! {
+            answer = &mut first => return answer,
+            described = head => described,
+        };
+        match described {
+            Some(probe) => Ok((probe, Some(grow::Primary::pending(first)))),
+            None => first.await,
+        }
+    }
+
+    /// A HEAD that fully describes a file the engine can split, or None.
+    async fn head_probe(
+        client: &Client,
+        url: &Url,
+        context: Option<&BrowserRequestContext>,
+    ) -> Option<ProbeResult> {
+        let request = client
+            .head(url.clone())
+            .headers(context_headers(context).ok()?)
+            .header(ACCEPT_ENCODING, "identity");
+        let response = Self::metadata_request(client, request, url, None)
+            .await
+            .ok()?;
+        let headers = response.0.headers();
+        let suggested_file_name = file_name_from_headers(headers);
+        // The ranges must come from the resource the GET answers for, and its
+        // name must not wait for the GET: no redirect, and a name from the
+        // HEAD or the URL itself.
+        if response.0.url() != url || (suggested_file_name.is_none() && !names_a_file(url)) {
+            return None;
+        }
+        let splits = response.0.status() == StatusCode::OK
+            && reject_html_page(headers).is_ok()
+            && headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("bytes"));
+        let total = content_length_from_headers(headers).filter(|total| splits && *total > 1)?;
+        Some(ProbeResult {
+            total_bytes: Some(total),
+            accepts_ranges: true,
+            suggested_file_name,
+            validator: Some(representation_validator(headers)?),
+            final_url: Some(response.0.url().clone()),
+        })
     }
 
     /// One GET supplies status, length, validator and filename. A fresh start
@@ -8226,12 +8375,21 @@ impl DownloadManager {
             let (identity, length) = match result {
                 Ok(assembled) => assembled,
                 Err(error) => {
-                    let _ = fs::remove_file(&temp_path).await;
+                    // A renamed staging file that could not go back stays for the resume.
+                    if fs::try_exists(part_dir.join("0.part"))
+                        .await
+                        .unwrap_or(false)
+                        || ranges.len() > 1
+                    {
+                        let _ = fs::remove_file(&temp_path).await;
+                    }
                     return Err(error);
                 }
             };
-            let linked =
-                open_publication_file(&part_dir.join("0.part")).is_ok_and(|v| v.0 == identity);
+            // A rename (no hard links on this drive) copies nothing either.
+            let linked = ranges.len() == 1
+                && open_publication_file(&part_dir.join("0.part"))
+                    .map_or(true, |v| v.0 == identity);
             task.health.assembly(
                 if linked {
                     crate::health::AssemblyMode::HardLink
@@ -8906,6 +9064,51 @@ impl DownloadManager {
         let _ = self.app.emit(REMOVED_EVENT, id);
     }
 
+    /// Parts stage beside the file, so its drive holds the bytes and the
+    /// finished file is a link or a rename, never a copy. Parts saved elsewhere
+    /// (an older build's app data folder, or the folder a paused download was
+    /// moved from) follow the file first.
+    async fn stage_beside_file(
+        &self,
+        task: &DownloadTask,
+        cancel: &CancellationToken,
+    ) -> EngineResult<()> {
+        let (id, destination) = {
+            let record = task.record.read().await;
+            if record.torrent.is_some() {
+                return Ok(());
+            }
+            (record.id, PathBuf::from(&record.destination))
+        };
+        let Some(folder) = destination.parent() else {
+            return Ok(());
+        };
+        let part_dir = self.part_dir(task, id);
+        let wanted = folder.join(format!(".fetchrail-{id}"));
+        if part_dir != wanted
+            && !fs::try_exists(part_dir.join("publication.json"))
+                .await
+                .unwrap_or(true)
+        {
+            let moved = crate::staging::relocate(&part_dir, &wanted, cancel)
+                .await
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        EngineError::Cancelled
+                    } else {
+                        EngineError::Message(format!(
+                            "Could not move this download's saved parts beside its file: {error}"
+                        ))
+                    }
+                })?;
+            *task.staging_dir.lock().unwrap() = Some(wanted.clone());
+            if moved {
+                self.persist_records().await?;
+            }
+        }
+        Ok(restore_moved_stage(&wanted, id).await?)
+    }
+
     fn part_dir(&self, task: &DownloadTask, id: Uuid) -> PathBuf {
         task.staging_dir
             .lock()
@@ -9489,6 +9692,21 @@ fn safe_file_name(value: &str) -> String {
     }
 }
 
+/// True when the URL ends in a file name with an extension that is not a
+/// server script, so a GET-only `Content-Disposition` is unlikely to rename it.
+fn names_a_file(url: &Url) -> bool {
+    let name = name_from_url(url);
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (1..=8).contains(&extension.len())
+            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && ![
+                "php", "asp", "aspx", "jsp", "cgi", "pl", "py", "do", "action", "htm", "html",
+            ]
+            .contains(&extension.to_ascii_lowercase().as_str())
+    })
+}
+
 fn name_from_url(url: &Url) -> String {
     url.path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
@@ -10014,6 +10232,47 @@ fn unique_destination_blocking(directory: &Path, file_name: &str) -> PathBuf {
     directory.join(format!("{}-{}", stem, Uuid::new_v4()))
 }
 
+/// Names the file a staging file was renamed to for publication, so a resume
+/// can put it back if publication did not finish.
+const MOVED_STAGE: &str = "moved";
+
+/// On a drive without hard links the finished staging file is renamed into
+/// place. If publication did not finish, put it back, so the saved ranges are
+/// checked and the download resumes instead of starting over.
+async fn restore_moved_stage(part_dir: &Path, id: Uuid) -> std::io::Result<()> {
+    let stage = part_dir.join("0.part");
+    if fs::try_exists(&stage).await? || fs::try_exists(part_dir.join("publication.json")).await? {
+        return Ok(());
+    }
+    let Ok(moved) = fs::read_to_string(part_dir.join(MOVED_STAGE)).await else {
+        return Ok(());
+    };
+    let moved = PathBuf::from(moved);
+    // Only this download's own hidden assembly file beside its staging folder.
+    let ours = moved.parent() == part_dir.parent()
+        && moved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.') && name.contains(&id.to_string()));
+    if ours
+        && fs::symlink_metadata(&moved)
+            .await
+            .is_ok_and(|m| m.is_file())
+    {
+        crate::platform::publish_noreplace(&moved, &stage)?;
+    }
+    Ok(())
+}
+
+fn hard_link(source: &Path, target: &Path) -> std::io::Result<()> {
+    // Tests stand in for a FAT drive, which has no hard links.
+    #[cfg(test)]
+    if source.with_file_name("no-hard-links").exists() {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    std::fs::hard_link(source, target)
+}
+
 #[cfg(test)]
 fn join_parts(
     part_dir: &Path,
@@ -10078,20 +10337,40 @@ fn join_parts_cancellable(
         }
         // Keep the original resume file until publication. On the same filesystem
         // a hard link avoids reading and writing the entire payload a second time.
-        // Other filesystems and destinations keep the checked copy path below.
-        if std::fs::hard_link(&source, temp_path).is_ok() {
-            let output = std::fs::OpenOptions::new().write(true).open(temp_path)?;
-            if let Some(expected) = expected_sha256 {
-                verify_file_hash(temp_path, expected, cancel)?;
+        // A file system without hard links (FAT, exFAT) renames it instead, after
+        // noting where it went so a resume can put it back. Other cases copy below.
+        let linked = hard_link(&source, temp_path);
+        let moved = match &linked {
+            // Never replace a file already at the assembly name.
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                let mut note = std::fs::File::create(part_dir.join(MOVED_STAGE))?;
+                note.write_all(temp_path.to_string_lossy().as_bytes())?;
+                note.sync_all()?;
+                crate::platform::publish_noreplace(&source, temp_path).is_ok()
             }
-            if output.metadata()?.len() != total {
-                return Err(EngineError::Message(
-                    "Part size changed while joining.".into(),
-                ));
+            _ => false,
+        };
+        let linked = linked.is_ok();
+        if linked || moved {
+            let checked = (|| -> EngineResult<()> {
+                let output = std::fs::OpenOptions::new().write(true).open(temp_path)?;
+                if let Some(expected) = expected_sha256 {
+                    verify_file_hash(temp_path, expected, cancel)?;
+                }
+                if output.metadata()?.len() != total {
+                    return Err(EngineError::Message(
+                        "Part size changed while joining.".into(),
+                    ));
+                }
+                merged.store(total, Ordering::Relaxed);
+                output.sync_all()?;
+                Ok(())
+            })();
+            if checked.is_err() && moved {
+                // Put the only copy back where a resume looks for it.
+                let _ = crate::platform::publish_noreplace(temp_path, &source);
             }
-            merged.store(total, Ordering::Relaxed);
-            output.sync_all()?;
-            return Ok(());
+            return checked;
         }
     }
     let parent = temp_path
@@ -11193,6 +11472,51 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"existing destination");
         assert_eq!(std::fs::read(&part).unwrap(), payload);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // A drive without hard links (FAT, exFAT) renames the finished staging file
+    // into place instead of copying it, so it needs no room for a second copy.
+    // A failed check puts it back, and a resume undoes an unfinished publication.
+    #[tokio::test]
+    async fn without_hard_links_the_stage_is_moved_and_put_back_for_a_resume() {
+        let root = std::env::temp_dir().join(format!("fetchrail-no-links-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let dir = root.join(format!(".fetchrail-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("no-hard-links"), b"").unwrap();
+        let payload = b"finished bytes".to_vec();
+        let total = payload.len() as u64;
+        std::fs::write(dir.join("0.part"), &payload).unwrap();
+        let ranges = split_ranges(total, 1);
+        let merged = std::sync::atomic::AtomicU64::new(0);
+
+        let rejected = root.join(format!(".file.{id}.rejected.fetchrail-part"));
+        let wrong = "0".repeat(64);
+        assert!(super::join_parts(&dir, &rejected, &ranges, total, &merged, Some(&wrong)).is_err());
+        assert!(!rejected.exists());
+        assert_eq!(std::fs::read(dir.join("0.part")).unwrap(), payload);
+
+        let output = root.join(format!(".file.{id}.moved.fetchrail-part"));
+        super::join_parts(&dir, &output, &ranges, total, &merged, None).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), payload);
+        assert!(!dir.join("0.part").exists(), "moved, not copied");
+
+        super::restore_moved_stage(&dir, id).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("0.part")).unwrap(), payload);
+        assert!(!output.exists());
+
+        // Only this download's own assembly file comes back.
+        std::fs::remove_file(dir.join("0.part")).unwrap();
+        let foreign = root.join("someone-else.bin");
+        std::fs::write(&foreign, b"x").unwrap();
+        std::fs::write(
+            dir.join(super::MOVED_STAGE),
+            foreign.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        super::restore_moved_stage(&dir, id).await.unwrap();
+        assert!(foreign.exists() && !dir.join("0.part").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

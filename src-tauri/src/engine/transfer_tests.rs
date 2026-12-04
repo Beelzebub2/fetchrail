@@ -37,6 +37,7 @@ const handler = (request, response) => {
     }
     response.writeHead(200, headers).end(); return;
   }
+  if (mode === 'probe-slow-get' && !request.delayed) { request.delayed = true; setTimeout(() => handler(request, response), 1500); return; }
   if (mode === 'redirect-secret' && request.url !== '/destination') {
     response.writeHead(302, {Location: `http://127.0.0.1:${target.address().port}/destination`}).end(); return;
   }
@@ -1025,6 +1026,88 @@ async fn waiting_capture(client: &Client, server: &TestServer) -> Arc<DownloadTa
     task
 }
 
+// A manual start's first GET streams as worker 0. On a server slow to answer
+// GETs a HEAD describes the file after a moment, so range workers start without
+// waiting; worker 0 takes the GET when it answers, if it answers for the URL,
+// length and validator the HEAD gave, and otherwise requests its range itself.
+// A prompt GET sends no HEAD, and neither does a URL whose name only the GET
+// could give.
+#[tokio::test]
+async fn a_slow_first_get_lets_a_head_describe_the_file() {
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let health = Arc::new(crate::health::Health::default());
+    let cancel = CancellationToken::new();
+
+    let server = TestServer::new(64 * 1024, "probe-slow-get");
+    let started = Instant::now();
+    let (probe, primary) =
+        DownloadManager::first_or_head(&client, &server.url, None, health.clone())
+            .await
+            .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "the HEAD answered before the GET"
+    );
+    assert_eq!(probe.total_bytes, Some(64 * 1024));
+    assert!(probe.accepts_ranges && probe.validator.is_some());
+    let Some(grow::Primary {
+        response: grow::FirstResponse::Pending(first),
+        ..
+    }) = primary
+    else {
+        panic!("worker 0 waits for the GET");
+    };
+    let (response, _, proven) = first.arrive(&probe, &cancel).await.unwrap().unwrap();
+    assert_eq!(response.0.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(proven);
+
+    let (mut elsewhere, primary) =
+        DownloadManager::first_or_head(&client, &server.url, None, health.clone())
+            .await
+            .unwrap();
+    let Some(grow::Primary {
+        response: grow::FirstResponse::Pending(first),
+        ..
+    }) = primary
+    else {
+        panic!("worker 0 waits for the GET");
+    };
+    elsewhere.final_url = Some(server.url.join("elsewhere.bin").unwrap());
+    assert!(
+        first.arrive(&elsewhere, &cancel).await.unwrap().is_none(),
+        "a GET answered from another URL is not used"
+    );
+
+    let unnamed = server.url.join("download").unwrap();
+    let (_, primary) = DownloadManager::first_or_head(&client, &unnamed, None, health.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            primary,
+            Some(grow::Primary {
+                response: grow::FirstResponse::Ready(_),
+                ..
+            })
+        ),
+        "only the GET can name this file"
+    );
+
+    let server = TestServer::new(64 * 1024, "normal");
+    let (_, primary) = DownloadManager::first_or_head(&client, &server.url, None, health)
+        .await
+        .unwrap();
+    assert!(matches!(
+        primary,
+        Some(grow::Primary {
+            response: grow::FirstResponse::Ready(_),
+            ..
+        })
+    ));
+    tokio::time::sleep(HEAD_AFTER * 2).await;
+    assert_eq!(server.requests.lock().unwrap().len(), 1, "no HEAD");
+}
+
 // A capture waiting for its prompt keeps its verified response, and with it an
 // origin and a global permit. Waiting prompts hold at most a quarter of either
 // budget and never an origin's last permit. A prompt never gives its response
@@ -1042,7 +1125,8 @@ async fn waiting_prompts_keep_their_responses_and_refuse_beyond_the_caps() {
     for expected in [true, true, false] {
         let task = waiting_capture(&client, &server).await;
         assert_eq!(
-            pins.pin(&task, "https://one.test".into(), 8, true).await,
+            pins.pin(&task, "https://one.test".into(), 8, true, None)
+                .await,
             expected
         );
         first.push(task);
@@ -1055,12 +1139,20 @@ async fn waiting_prompts_keep_their_responses_and_refuse_beyond_the_caps() {
     // A started download owns its response and no longer counts as waiting.
     first[1].record.write().await.status = DownloadStatus::Downloading;
     let next = waiting_capture(&client, &server).await;
-    assert!(pins.pin(&next, "https://one.test".into(), 8, true).await);
+    assert!(
+        pins.pin(&next, "https://one.test".into(), 8, true, None)
+            .await
+    );
     assert!(held(&first[0]) && held(&first[1]) && held(&next));
 
-    // With one request per origin, a prompt never holds that permit.
+    // With one request per origin, no prompt waits: it would stall the site.
     let lone = waiting_capture(&client, &server).await;
-    assert!(!pins.pin(&lone, "https://two.test".into(), 1, true).await);
+    assert!(
+        !pins
+            .pin(&lone, "https://two.test".into(), 1, true, None)
+            .await
+    );
+    assert!(!pins.reserve("lone", "https://two.test", 1, None).await);
 
     // At most 16 across all origins.
     let pins = prompt_pins::PromptPins::default();
@@ -1068,7 +1160,7 @@ async fn waiting_prompts_keep_their_responses_and_refuse_beyond_the_caps() {
     for index in 0..17 {
         let task = waiting_capture(&client, &server).await;
         many.push(
-            pins.pin(&task, format!("https://site-{index}.test"), 32, true)
+            pins.pin(&task, format!("https://site-{index}.test"), 32, true, None)
                 .await,
         );
         tasks.push(task);
@@ -1081,13 +1173,16 @@ async fn waiting_prompts_keep_their_responses_and_refuse_beyond_the_caps() {
     let pins = prompt_pins::PromptPins::default();
     let prompt = waiting_capture(&client, &server).await;
     assert!(
-        pins.pin(&prompt, "https://three.test".into(), 8, true)
+        pins.pin(&prompt, "https://three.test".into(), 8, true, None)
             .await
     );
     let mut batch = Vec::new();
     for _ in 0..3 {
         let task = waiting_capture(&client, &server).await;
-        assert!(pins.pin(&task, "https://three.test".into(), 8, false).await);
+        assert!(
+            pins.pin(&task, "https://three.test".into(), 8, false, None)
+                .await
+        );
         batch.push(task);
     }
     assert!(held(&prompt));
@@ -1097,10 +1192,56 @@ async fn waiting_prompts_keep_their_responses_and_refuse_beyond_the_caps() {
     );
     let second = waiting_capture(&client, &server).await;
     assert!(
-        pins.pin(&second, "https://three.test".into(), 8, true)
+        pins.pin(&second, "https://three.test".into(), 8, true, None)
             .await
     );
     assert!(held(&prompt) && held(&second) && !held(&batch[2]));
+}
+
+// A caught download reserves its prompt's place before the browser pauses it
+// and before the verification GET, so a capture beyond the caps is refused
+// before either. A place counts like a waiting prompt, the capture's own pin
+// uses it, and the extension's place expires.
+#[tokio::test]
+async fn prompt_places_are_reserved_before_the_pause_and_the_get() {
+    let server = TestServer::new(64 * 1024, "normal");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let pins = prompt_pins::PromptPins::default();
+    let site = "https://one.test";
+    let later = Some(std::time::Instant::now() + Duration::from_secs(60));
+
+    // An origin limit of 8 leaves room for two prompts.
+    assert!(pins.reserve("a:0", site, 8, later).await);
+    assert!(pins.reserve("b:0", site, 8, None).await);
+    assert!(
+        !pins.reserve("c:0", site, 8, None).await,
+        "refused before any request"
+    );
+    assert!(
+        pins.reserve("a:0", site, 8, None).await,
+        "the app keeps the extension's place"
+    );
+
+    let unreserved = waiting_capture(&client, &server).await;
+    assert!(!pins.pin(&unreserved, site.into(), 8, true, None).await);
+    let a = waiting_capture(&client, &server).await;
+    assert!(pins.pin(&a, site.into(), 8, true, Some("a:0")).await);
+    assert!(
+        !pins.reserve("c:0", site, 8, None).await,
+        "a pinned prompt still counts"
+    );
+
+    // A released place, or an expired one, frees its room.
+    pins.release("b:0");
+    assert!(
+        pins.reserve("c:0", site, 8, Some(std::time::Instant::now()))
+            .await
+    );
+    assert!(
+        pins.reserve("d:0", site, 8, None).await,
+        "the expired place no longer counts"
+    );
+    assert!(!pins.reserve("e:0", site, 8, None).await);
 }
 
 // 204 is a success status with no file. The first response must refuse it

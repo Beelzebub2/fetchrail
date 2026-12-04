@@ -10,6 +10,8 @@
 
 Pause a transfer to free a download slot, then resume it when you are ready. If Fetchrail closes during a transfer, the download returns paused on the next launch.
 
+While a download is unfinished, its received data is kept in a hidden `.fetchrail-<id>` folder next to the file, on the drive you chose. Fetchrail removes the folder when the download finishes or you remove it. If you move a paused download to another folder, its data moves with it when you resume.
+
 ### Clipboard link suggestions (opt-in)
 
 Enable **Settings → General → Suggest links copied to clipboard** if you want Fetchrail to recognize newly copied HTTP, HTTPS, FTP, SFTP or magnet links while the app is running. It is off by default. After enabling it, newly copied links appear in a small suggestion bar; select **Review links** to open the normal download confirmation window, or dismiss them. No transfer starts automatically. The existing clipboard contents are ignored when the setting is first enabled.
@@ -68,7 +70,7 @@ Metalink's declared size is checked against the primary server's HTTP probe befo
 
 ### Desktop HTTP proxy and per-website request limits
 
-In **Settings → Downloads → Network routing**, set the maximum number of simultaneous HTTP requests to a single website (1–32, default 32). This applies across all downloads, including redirect destinations, and does not bypass server `Retry-After` cooldowns. Reducing the limit causes new requests to wait until the currently active ones finish; transfers are not restarted.
+In **Settings → Downloads → Network routing**, set the maximum number of simultaneous HTTP requests to a single website (1–32, default 32). This applies across all downloads, including redirect destinations, and does not bypass server `Retry-After` cooldowns. Reducing the limit causes new requests to wait until the currently active ones finish; transfers are not restarted. At a limit of 1, a caught browser download that needs your confirmation continues in the browser, because waiting for your answer would hold the website's only request.
 
 Choose **HTTP proxy** or **SOCKS5 (remote DNS)** and enter a proxy host and port for the desktop's HTTP/HTTPS download engine. An explicit proxy applies to probes, each segmented connection, retries and browser download handoffs after the next full Fetchrail restart. If the proxy is unreachable, the request fails instead of falling back to a direct connection. Changes are **saved immediately but require restarting the application**; until then both new and active transfers continue using the previous route. **System/default routing** retains the app's existing environment/system proxy behavior. No proxy credentials or proxy URLs are stored in download history or logs.
 

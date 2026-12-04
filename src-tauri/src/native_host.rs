@@ -101,6 +101,13 @@ fn forward_request(request: NativeRequest) -> Result<NativeResponse, String> {
             }
         }
         if attempt == 0 {
+            // A closed app has no waiting prompt; asking must not start it.
+            if request.method == NativeMethod::ReservePrompt {
+                return Ok(NativeResponse::success(
+                    request.id,
+                    serde_json::json!({ "room": true }),
+                ));
+            }
             launch_fetchrail()?;
         }
         thread::sleep(Duration::from_millis(100));

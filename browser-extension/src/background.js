@@ -731,6 +731,12 @@ async function routeBrowserDownload(item) {
       handoff.autoStart = !options.startPaused;
     }
     await saveHandoff(handoff); // Must precede even an unresolved pause() promise.
+    if (!batch && !torrent) {
+      // Ask before pausing: a prompt beyond the app's caps leaves the file in the browser untouched.
+      const place = await nativeRequest("reservePrompt", { handoffId: handoff.id,
+        items: [{ url: trace?.method === "GET" ? trace.url : browserHttpUrl(item) }] }).catch(() => null);
+      if (place?.room === false) throw nativeError("PROMPTS_FULL", "Too many files are waiting for confirmation. This one continues in the browser.");
+    }
     if (batch) await changeBatch(async () => { batch.status = "capturing"; batch.browserDownloadId = item.id; await saveBatch(batch); await stopFollowingButtons(batch.tabIds); });
     await api.downloads.pause(item.id); paused = true;
     const [current] = await api.downloads.search({ id: item.id });

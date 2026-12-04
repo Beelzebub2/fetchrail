@@ -6,13 +6,13 @@ use super::*;
 /// the original keeps streaming (see `grow`). Nothing waits on a probe and the
 /// verified response is never thrown away.
 pub(super) fn plan(mut verified: ProbeResult, primary: &grow::Primary) -> ProbeResult {
-    let refuses_ranges = primary
-        .response
-        .0
-        .headers()
-        .get(header::ACCEPT_RANGES)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"));
+    let refuses_ranges = matches!(&primary.response, grow::FirstResponse::Ready(response)
+        if response
+            .0
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("none")));
     verified.accepts_ranges = verified.accepts_ranges
         || (verified.validator.is_some()
             && verified.total_bytes.is_some_and(|total| total > 1)

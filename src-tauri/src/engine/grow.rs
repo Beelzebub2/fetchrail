@@ -16,7 +16,7 @@ const REFUSED: u8 = 2;
 /// The first response, kept open as worker 0. `offset` is the next
 /// representation byte its body yields; `leftover` was read past a boundary.
 pub(super) struct Primary {
-    pub(super) response: VerifiedResponse,
+    pub(super) response: FirstResponse,
     pub(super) offset: u64,
     pub(super) leftover: Vec<u8>,
     /// A 206 to `bytes=0-` already proved ranges; a browser's 200 did not.
@@ -26,11 +26,90 @@ pub(super) struct Primary {
 impl Primary {
     pub(super) fn new(response: VerifiedResponse, proven: bool) -> Self {
         Self {
-            response,
+            response: FirstResponse::Ready(response),
             offset: 0,
             leftover: Vec::new(),
             proven,
         }
+    }
+
+    /// A first GET still waiting for its headers; a HEAD described the file.
+    pub(super) fn pending(first: FirstGet) -> Self {
+        Self {
+            response: FirstResponse::Pending(first),
+            offset: 0,
+            leftover: Vec::new(),
+            proven: false,
+        }
+    }
+}
+
+pub(super) enum FirstResponse {
+    Ready(VerifiedResponse),
+    Pending(FirstGet),
+}
+
+type FirstAnswer = EngineResult<(ProbeResult, Option<Primary>)>;
+
+/// A manual start's first GET, running on its own. Dropped, it stops waiting.
+pub(super) struct FirstGet(tokio::task::JoinHandle<FirstAnswer>);
+
+impl FirstGet {
+    pub(super) fn spawn(
+        get: impl std::future::Future<Output = FirstAnswer> + Send + 'static,
+    ) -> Self {
+        Self(tokio::spawn(get))
+    }
+
+    /// Worker 0 waits for the GET. Its answer is used only if it comes from
+    /// the URL, length and validator the HEAD planned the ranges with; None
+    /// tells worker 0 to request its range like any other worker.
+    pub(super) async fn arrive(
+        mut self,
+        planned: &ProbeResult,
+        cancel: &CancellationToken,
+    ) -> EngineResult<Option<(VerifiedResponse, Vec<u8>, bool)>> {
+        let answer = tokio::select! {
+            answer = &mut self => answer,
+            _ = cancel.cancelled() => return Err(EngineError::Cancelled),
+        };
+        Ok(match answer {
+            Ok((
+                probe,
+                Some(Primary {
+                    response: FirstResponse::Ready(response),
+                    leftover,
+                    proven,
+                    ..
+                }),
+            )) if probe.final_url == planned.final_url
+                && probe.total_bytes == planned.total_bytes
+                && probe.validator == planned.validator =>
+            {
+                Some((response, leftover, proven))
+            }
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+            _ => None,
+        })
+    }
+}
+
+impl std::future::Future for FirstGet {
+    type Output = FirstAnswer;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<FirstAnswer> {
+        std::pin::Pin::new(&mut self.0).poll(context).map(|joined| {
+            joined.unwrap_or_else(|error| Err(EngineError::Message(error.to_string())))
+        })
+    }
+}
+
+impl Drop for FirstGet {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

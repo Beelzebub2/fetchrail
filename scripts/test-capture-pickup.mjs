@@ -36,6 +36,17 @@ for (const family of ["chromium", "firefox"]) {
     assert.deepEqual({ ...state.result.pickup.kept }, { [code]: 1 },"The companion can show why the file stayed in the browser");
   }
 
+  // A prompt beyond the app's caps is refused before the browser pauses its
+  // download and before any verification request.
+  const full = await browserFixture(family);
+  full.faults.native = request => request.method === "reservePrompt" ? { room: false } : undefined;
+  full.create(); await full.settle();
+  if (family === "chromium") full.events.get("filename")({ ...full.item }, () => {});
+  await full.settle();
+  assert.deepEqual(full.saved.pickupStats.kept, { PROMPTS_FULL: 1 });
+  assert.deepEqual(full.actions, [], `${family}: the browser download is never paused`);
+  assert.deepEqual(full.calls.map(call => call.method), ["reservePrompt"], `${family}: no verification request`);
+
   // Attempts and acceptances make the pickup rate measurable.
   const counted = await browserFixture(family);
   const fresh = { ...counted.item };
