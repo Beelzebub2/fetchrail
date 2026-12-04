@@ -103,9 +103,11 @@ fn forward_request(request: NativeRequest) -> Result<NativeResponse, String> {
         if attempt == 0 {
             // A closed app has no waiting prompt; asking must not start it.
             if request.method == NativeMethod::ReservePrompt {
+                let room = crate::platform::app_data_dir()
+                    .is_ok_and(|dir| crate::engine::closed_app_has_prompt_room(&dir));
                 return Ok(NativeResponse::success(
                     request.id,
-                    serde_json::json!({ "room": true }),
+                    serde_json::json!({ "room": room }),
                 ));
             }
             launch_fetchrail()?;

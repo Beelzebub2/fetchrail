@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 const total = Number(process.argv[1]), mode = process.argv[2], base = mode.replace(/^lastmod-/, '').replace(/-ignore$/, '');
 const body = Buffer.alloc(mode === 'uneven-rates' ? 64 * 1024 : 16 * 1024, mode === 'corrupt' ? 0x4b : 0x5a);
 let failed = false, active = 0, peak = 0, firstRangeRequests = 0, redirects = 0, routeRefreshed = false, flaky = 0;
+let refusedPeer = false, recoveredPrimary = false;
 const served = [];
 const handler = (request, response) => {
   if (request.url === '/stats') { response.end(JSON.stringify({peak, served, redirects})); return; }
@@ -48,11 +49,20 @@ const handler = (request, response) => {
   }
   if (mode === 'forbid-unranged-if-range' && request.headers['if-range'] && !request.headers.range) { response.writeHead(400).end(); return; }
   const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '');
+  if (mode === 'bounded-only' && range && !range[2]) { response.writeHead(400).end(); return; }
   if (mode === 'handoff-range-denied' && range) { response.writeHead(403).end(); return; }
   if (mode === 'handoff-range-slow' && range) { setTimeout(() => { if (!response.destroyed) response.writeHead(403).end(); }, 3500); return; }
   if (mode === 'handoff-range-throttled' && range) { response.writeHead(429, {'Retry-After': '60'}).end(); return; }
   let start = range ? Number(range[1]) : 0;
   let end = range?.[2] ? Number(range[2]) : total - 1;
+  if (mode === 'handoff-drop-after-refusal' && range && !recoveredPrimary) {
+    if (start >= total / 4) {
+      refusedPeer = true;
+      response.writeHead(403).end();
+      return;
+    }
+    recoveredPrimary = true;
+  }
   console.log(JSON.stringify([start, end]));
   const visit = {start, end, at: performance.now(), url: request.url}; served.push(visit);
   // The second quarter keeps failing (flaky: six times; dead: always) while the rest is healthy.
@@ -89,7 +99,8 @@ const handler = (request, response) => {
   if (partial) headers['Content-Range'] = `bytes ${start + Number(mode === 'invalid')}-${end}/${total}`;
   if (mode === 'mirror-tail-invalid' && end < total/4-1) headers['Content-Range'] = `bytes ${start+1}-${end}/${total}`;
   if (!['unknown', 'short', 'overlong'].includes(mode)) headers['Content-Length'] = end - start + 1;
-  if (base === 'drop' && fail) headers.Connection = 'close';
+  const dropPrimary = mode === 'handoff-drop-after-refusal' && !range;
+  if ((base === 'drop' && fail) || dropPrimary) headers.Connection = 'close';
   if (mode === 'compressed') headers['Content-Encoding'] = 'gzip';
   else headers.ETag = mode === 'changed' ? '\"v2\"' : ['trickle', 'validated-slow'].includes(mode) || mode.startsWith('mirror-tail') ? '\"v1\"' : '\"fixture\"';
   if (mode === 'mirror-tail-changed' && end < total/4-1) headers.ETag = '"changed-after-parent"';
@@ -106,7 +117,7 @@ const handler = (request, response) => {
   response.writeHead(partial ? 206 : 200, headers);
   response.flushHeaders();
   if (mode === 'weak' && fail) { response.write(body.subarray(0, 1024)); return; }
-  const count = ['drop', 'short'].includes(base) && fail ? 123456 : end - start + 1;
+  const count = (['drop', 'short'].includes(base) && fail) || dropPrimary ? 123456 : end - start + 1;
   let remaining = count;
   let paused = false;
   const began = performance.now();
@@ -135,7 +146,15 @@ const handler = (request, response) => {
         if (mode === 'overlong') response.write(body.subarray(0, 1024));
         // Give clients time to consume the final prefix before HTTP closes the
         // truncated response; an immediate Windows reset can discard that packet.
-        if (base === 'drop' && fail) setTimeout(() => response.end(), 100);
+        if (dropPrimary) {
+          const disconnect = () => {
+            if (response.destroyed) return;
+            if (refusedPeer) setTimeout(() => response.end(), 100);
+            else setTimeout(disconnect, 10);
+          };
+          disconnect();
+        }
+        else if (base === 'drop' && fail) setTimeout(() => response.end(), 100);
         else response.end();
         return;
       }
@@ -930,6 +949,7 @@ async fn browser_handoff_grows_from_the_original_stream_and_never_loses_it() {
         ("ignore", true),
         ("invalid", true),
         ("handoff-range-denied", true),
+        ("handoff-drop-after-refusal", true),
         ("handoff-range-changed", true),
         ("handoff-range-slow", true),
         ("handoff-range-throttled", true),
@@ -1368,6 +1388,63 @@ async fn an_overlong_first_response_fails_instead_of_completing() {
         result.is_err(),
         "an overlong body must not complete: {result:?}"
     );
+    let resume_probe = DownloadManager::probe_with_client(&client, &server.url, None, None)
+        .await
+        .unwrap();
+    prepare_parts(&dir, &resume_probe, &ranges).await.unwrap();
+    let resumed = segment_counters(&dir, &ranges).await.unwrap();
+    assert!(resumed[0].downloaded.load(Ordering::Relaxed) < total);
+    assert!(
+        DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task,
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &resumed,
+            &resume_probe,
+        )
+        .await
+        .is_err(),
+        "Resume must reject the same overlong response"
+    );
+    fs::remove_dir_all(dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_start_falls_back_to_bounded_ranges() {
+    let total = 1024 * 1024;
+    let server = TestServer::new(total, "bounded-only");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let (probe, primary) = DownloadManager::first_or_head(
+        &client,
+        &server.url,
+        None,
+        Arc::new(crate::health::Health::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probe.total_bytes, Some(total));
+    assert!(probe.accepts_ranges);
+    assert!(primary.is_none());
+    let dir = std::env::temp_dir().join(format!("fetchrail-bounded-{}", Uuid::new_v4()));
+    let ranges = split_ranges(total, 1);
+    prepare_parts(&dir, &probe, &ranges).await.unwrap();
+    let segments = segment_counters(&dir, &ranges).await.unwrap();
+    DownloadManager::download_ranges(
+        &client,
+        &RateLimiter::new(0),
+        &task(),
+        &CancellationToken::new(),
+        &server.url,
+        &dir,
+        &segments,
+        &probe,
+    )
+    .await
+    .unwrap();
+    verify_parts(&dir, &segments).await;
     fs::remove_dir_all(dir).await.unwrap();
 }
 

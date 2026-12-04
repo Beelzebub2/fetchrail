@@ -61,13 +61,16 @@ impl PromptPins {
             }
         }
         let mut reserved = self.live_reservations();
-        if let Some(place) = reserved.get_mut(key) {
+        if let Some(place) = reserved.get_mut(key).filter(|place| place.origin == origin) {
             place.expires = expires;
             return true;
         }
-        let held = waiting
-            .into_iter()
-            .chain(reserved.values().map(|place| place.origin.as_str()));
+        let held = waiting.into_iter().chain(
+            reserved
+                .iter()
+                .filter(|(other, _)| other.as_str() != key)
+                .map(|(_, place)| place.origin.as_str()),
+        );
         let (mut here, mut total) = (0, 0);
         for held in held {
             here += usize::from(held == origin);

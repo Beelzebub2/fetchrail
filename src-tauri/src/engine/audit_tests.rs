@@ -433,14 +433,20 @@ async fn publication_crash_stages_reconcile_exactly_one_file_and_reject_foreign_
     for repetition in 0..5 {
         for stage in 0..4 {
             let root = std::env::temp_dir().join(format!("fetchrail-publish-{}", Uuid::new_v4()));
-            let output = root.join("file.bin");
+            let name = if repetition == 4 && stage == 0 {
+                format!("{}.bin", "a".repeat(150))
+            } else {
+                "file.bin".into()
+            };
+            let output = root.join(&name);
             let mut saved = record(&output);
+            saved.file_name = name.clone();
             let suffix = if repetition % 2 == 0 {
                 ".fetchrail-part".to_owned()
             } else {
                 private_assembly_suffix(&saved.file_name)
             };
-            let temp = root.join(format!(".file.bin.{}.fixture{suffix}", saved.id));
+            let temp = root.join(format!(".{name}.{}.{}{suffix}", saved.id, Uuid::new_v4()));
             let part_dir = root.join("parts").join(saved.id.to_string());
             fs::create_dir_all(&part_dir).await.unwrap();
             fs::write(part_dir.join("transfer.json"), b"manifest")
@@ -552,7 +558,11 @@ async fn shared_range_commitments_recover_without_an_initial_full_file_digest() 
         .unwrap()
         .unwrap();
     assert_eq!(hashes.len(), 4);
-    let temp = root.join(format!(".file.bin.{}.fixture.fetchrail-part", saved.id));
+    let temp = root.join(format!(
+        ".file.bin.{}.{}.fetchrail-part",
+        saved.id,
+        Uuid::new_v4()
+    ));
     std::fs::hard_link(&stage, &temp).unwrap();
     let (identity, bytes, _) = open_publication_file(&temp).unwrap();
     assert_eq!(bytes, total);
@@ -1376,7 +1386,11 @@ fn publication_child_fault_fixture() {
         .block_on(async {
             let output = root.join("file.bin");
             let mut saved = record(&output);
-            let temporary = root.join(format!(".file.bin.{}.fixture.fetchrail-part", saved.id));
+            let temporary = root.join(format!(
+                ".file.bin.{}.{}.fetchrail-part",
+                saved.id,
+                Uuid::new_v4()
+            ));
             let parts = root.join("parts").join(saved.id.to_string());
             fs::create_dir_all(&parts).await.unwrap();
             fs::write(parts.join("transfer.json"), b"manifest")

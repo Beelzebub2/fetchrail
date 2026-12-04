@@ -538,6 +538,7 @@ async fn process_request(
                                     item.expected_mime.as_deref(),
                                     item.expected_etag.as_deref(),
                                     item.request_context.as_ref(),
+                                    reservation.as_deref(),
                                 )
                                 .await?,
                         )

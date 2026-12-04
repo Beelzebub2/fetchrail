@@ -9,9 +9,15 @@ use tokio_util::sync::CancellationToken;
 // Keep staging in the existing private part directory. Old individual parts remain resumable.
 pub async fn create(path: &Path, total: u64) -> io::Result<()> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || create_sparse(&path, total)?.sync_all())
-        .await
-        .map_err(io::Error::other)?
+    tokio::task::spawn_blocking(move || {
+        let result = create_sparse(&path, total)?.sync_all();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        result
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// A new private file of `total` bytes whose unwritten ranges take no space
@@ -47,15 +53,19 @@ fn create_sparse(path: &Path, total: u64) -> io::Result<std::fs::File> {
             )
         };
     }
-    file.set_len(total)?;
+    if let Err(error) = file.set_len(total) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
     Ok(file)
 }
 
 /// Moves a transfer's staging folder to `wanted`, beside its file. On one
 /// volume this is a rename. Across volumes the files are copied into a hidden
 /// sibling, unwritten ranges left as holes, and synced; that sibling becomes
-/// `wanted` in one rename before the old folder goes, so `wanted` only ever
-/// holds a complete copy. Returns whether anything moved.
+/// `wanted` in one rename. After a copy, the caller keeps the source until
+/// the catalog records the new location. Returns whether anything moved.
 pub async fn relocate(
     current: &Path,
     wanted: &Path,
@@ -64,32 +74,49 @@ pub async fn relocate(
     if !tokio::fs::try_exists(current).await? {
         return Ok(false);
     }
-    if !tokio::fs::try_exists(wanted).await? {
-        if let Some(folder) = wanted.parent() {
-            tokio::fs::create_dir_all(folder).await?;
+    match tokio::fs::symlink_metadata(wanted).await {
+        Ok(_)
+            if tokio::fs::canonicalize(current).await?
+                == tokio::fs::canonicalize(wanted).await? =>
+        {
+            // The same folder named another way (letter case, `..`, a link).
+            return Ok(false);
         }
-        if tokio::fs::rename(current, wanted).await.is_ok() {
-            return Ok(true);
+        Ok(metadata) if metadata.is_dir() => {
+            // A previous move can leave an older copy at this destination.
+            // The catalog's current stage owns the latest checkpoints.
+            let mut name = wanted.file_name().unwrap_or_default().to_owned();
+            name.push(format!(".incompatible-{}", uuid::Uuid::new_v4()));
+            tokio::fs::rename(wanted, wanted.with_file_name(name)).await?;
         }
-        let mut name = wanted.file_name().unwrap_or_default().to_owned();
-        name.push(".moving");
-        let copy = wanted.with_file_name(name);
-        let _ = tokio::fs::remove_dir_all(&copy).await;
-        let (from, to, token) = (current.to_owned(), copy.clone(), cancel.clone());
-        let copied = tokio::task::spawn_blocking(move || copy_tree(&from, &to, &token))
-            .await
-            .map_err(io::Error::other)?;
-        if let Err(error) = copied {
-            let _ = tokio::fs::remove_dir_all(&copy).await;
-            return Err(error);
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Staging destination is not a directory",
+            ))
         }
-        tokio::fs::rename(&copy, wanted).await?;
-    } else if tokio::fs::canonicalize(current).await? == tokio::fs::canonicalize(wanted).await? {
-        // The same folder named another way (letter case, `..`, a link).
-        return Ok(false);
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
-    // `wanted` is complete; a leftover old folder only wastes space.
-    let _ = tokio::fs::remove_dir_all(current).await;
+    if let Some(folder) = wanted.parent() {
+        tokio::fs::create_dir_all(folder).await?;
+    }
+    if tokio::fs::rename(current, wanted).await.is_ok() {
+        return Ok(true);
+    }
+    let mut name = wanted.file_name().unwrap_or_default().to_owned();
+    name.push(".moving");
+    let copy = wanted.with_file_name(name);
+    let _ = tokio::fs::remove_dir_all(&copy).await;
+    let (from, to, token) = (current.to_owned(), copy.clone(), cancel.clone());
+    let copied = tokio::task::spawn_blocking(move || copy_tree(&from, &to, &token))
+        .await
+        .map_err(io::Error::other)?;
+    if let Err(error) = copied {
+        let _ = tokio::fs::remove_dir_all(&copy).await;
+        return Err(error);
+    }
+    tokio::fs::rename(&copy, wanted).await?;
     Ok(true)
 }
 
@@ -285,7 +312,8 @@ mod tests {
         );
         assert!(allocated(&copied.join("0.part")).await.unwrap() < part.len() as u64);
 
-        // An earlier move that finished its copy only removes the old folder.
+        // A leftover target cannot override newer progress at the current stage.
+        std::fs::write(copied.join("0.part"), b"outdated").unwrap();
         assert!(relocate(&current, &copied, &cancel).await.unwrap());
         assert!(!current.exists());
         assert_eq!(std::fs::read(copied.join("0.part")).unwrap(), part);
@@ -355,7 +383,7 @@ mod tests {
     /// Set FETCHRAIL_TEST_OTHER_VOLUME to a folder on another drive than TEMP.
     #[tokio::test]
     #[ignore = "needs a second drive"]
-    async fn relocation_across_drives_copies_then_removes() {
+    async fn relocation_across_drives_preserves_the_source_until_catalog_ack() {
         let Ok(other) = std::env::var("FETCHRAIL_TEST_OTHER_VOLUME") else {
             return;
         };
@@ -369,10 +397,23 @@ mod tests {
         assert!(relocate(&current, &wanted, &CancellationToken::new())
             .await
             .unwrap());
-        assert!(!current.exists());
+        assert_eq!(std::fs::read(current.join("0.part")).unwrap(), part);
         assert_eq!(std::fs::read(wanted.join("0.part")).unwrap(), part);
         assert!(allocated(&wanted.join("0.part")).await.unwrap() < part.len() as u64);
         std::fs::remove_dir_all(wanted).unwrap();
+        std::fs::remove_dir_all(current).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_allocation_leaves_no_file_to_block_retry() {
+        let root = std::env::temp_dir().join(format!("allocation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("0.part");
+        assert!(create(&path, u64::MAX).await.is_err());
+        assert!(!path.exists());
+        create(&path, 1024).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

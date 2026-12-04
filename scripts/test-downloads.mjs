@@ -47,9 +47,15 @@ const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const expectedHash = digest(data);
 let retryFailed = false;
 let probeCooldown = 0;
+let changeReplayTarget = false;
 const probeTimes = [];
 const server = createServer((request, response) => {
   const name = request.url.slice(1);
+  if (["replay-stable.bin", "replay-changed.bin"].includes(name)) {
+    const target = changeReplayTarget && name === "replay-changed.bin" ? "replacement.bin" : "original.bin";
+    response.writeHead(302, { Location: `/${name}/${target}` }).end();
+    return;
+  }
   if (name === "probe-cooldown.bin" && request.method !== "HEAD") {
     probeTimes.push(Date.now());
     if (probeCooldown++ === 0) { response.writeHead(429, { "Retry-After": "1" }).end(); return; }
@@ -76,6 +82,10 @@ const server = createServer((request, response) => {
     response.end(); return;
   }
   entry.gets = (entry.gets ?? 0) + 1;
+  if (name === "bounded-only.bin" && request.headers.range === "bytes=0-") {
+    response.writeHead(400).end();
+    return;
+  }
   if (name === "no-content.bin") { response.writeHead(204).end(); return; }
   if (request.headers.range && ["zero-probe.bin", "head-only-size.bin"].includes(name)) {
     response.setHeader("Content-Length", 0); response.end(); return;
@@ -94,13 +104,18 @@ const server = createServer((request, response) => {
     response.setHeader("Content-Range", `bytes ${name === "invalid.bin" ? start + 1 : start}-${end}/${data.length}`);
     response.statusCode = 206;
   }
-  if (!unknown) response.setHeader("Content-Length", end - start + 1);
+  if (!unknown && name !== "overlong.bin") response.setHeader("Content-Length", end - start + 1);
   response.flushHeaders();
   entry.active++; entry.peak = Math.max(entry.peak, entry.active);
   const timer = setInterval(() => {
     const next = Math.min(start + 65536, end + 1);
-    response.write(data.subarray(start, next)); start = next;
-    if (start > end) { clearInterval(timer); response.end(); }
+    const chunk = data.subarray(start, next);
+    response.write(name.endsWith("/replacement.bin") ? Buffer.alloc(chunk.length, 7) : chunk);
+    start = next;
+    if (start > end) {
+      clearInterval(timer);
+      response.end(name === "overlong.bin" && end === data.length - 1 ? Buffer.of(7) : undefined);
+    }
   }, 15);
   response.once("close", () => { clearInterval(timer); entry.active--; });
 });
@@ -485,6 +500,83 @@ try {
   assert.equal((await record(invalid)).speedBps, 0);
   assert.equal((await record(invalid)).downloadedBytes, invalidSnapshot.downloadedBytes);
   console.log("PASS: scheduling, cancellation, invalid ranges, failed-progress cleanup");
+
+  await complete(await add("bounded-only.bin"), 4);
+  console.log("PASS: manual downloads fall back to bounded ranges after open-ended rejection");
+  const overlong = await add("overlong.bin", { connections: 1 });
+  for (const attempt of ["start", "resume"]) {
+    if (attempt === "resume") await native("controlDownload", { downloadId: overlong, action: "resume" });
+    const item = await waitFor(async () => {
+      const current = await record(overlong);
+      assert.notEqual(current?.status, "completed", "A rejected response must never publish");
+      return current?.status === "failed" && current;
+    }, `overlong response ${attempt}`);
+    assert.match(item.error, /more bytes than requested/);
+    await assert.rejects(access(join(out, "overlong.bin")), { code: "ENOENT" });
+  }
+  console.log("PASS: start and resume reject overlong bodies without publishing");
+
+  async function capturePaused(name) {
+    const handoffId = randomUUID();
+    const source = "browserBatch";
+    const added = await native("addDownloads", { source, handoffProtocol: 2, startPaused: true,
+      items: [{ url: base + name, expectedBytes: data.length }] }, handoffId);
+    assert.equal(added.accepted, 1);
+    const id = added.ids[0]; ids.push(id);
+    await native("commitHandoff", { handoffId, autoStart: false, source });
+    return id;
+  }
+  for (let count = 0; count < 10; count++) {
+    const id = await capturePaused(`cancel-capture-${count}.bin`);
+    await native("controlDownload", { downloadId: id, action: "resume" });
+    await native("controlDownload", { downloadId: id, action: "cancel" });
+    assert.equal((await record(id)).status, "cancelled");
+  }
+  assert.ok((await native("ping")).capabilities.includes("controlDownload"));
+  console.log("PASS: release app survives repeated cancellation during capture startup");
+
+  if (process.platform === "win32") {
+    const stable = await capturePaused("replay-stable.bin");
+    const changed = await capturePaused("replay-changed.bin");
+    app.kill(); await new Promise((done) => app.once("exit", done));
+    changeReplayTarget = true;
+    await launch();
+    await native("controlDownload", { downloadId: stable, action: "resume" });
+    await complete(stable, 4);
+    await native("controlDownload", { downloadId: changed, action: "resume" });
+    const refused = await waitFor(async () => {
+      const item = await record(changed);
+      assert.notEqual(item?.status, "completed", "Matching ETags cannot bind different resources");
+      return item?.status === "failed" && item;
+    }, "changed redirect refusal after restart");
+    assert.match(refused.error, /different file/);
+    const saved = parseStateSnapshot(await read("downloads.json")).find(item => item.id === changed);
+    await assert.rejects(access(saved.destination), { code: "ENOENT" });
+    console.log("PASS: restart resumes the original redirected resource and rejects a different one with the same ETag");
+  }
+
+  const reserve = url => native("reservePrompt", { handoffId: randomUUID(), items: [{ url }] });
+  let room = true;
+  for (let count = 0; room && count <= 32; count++) room = (await reserve(base + "overflow.bin")).room;
+  assert.equal(room, false, "Fill the destination origin's prompt quota");
+  const redirect = createServer((_, response) => response.writeHead(302, { Location: base + "overflow.bin" }).end());
+  await new Promise(done => redirect.listen(0, "127.0.0.1", done));
+  try {
+    const url = `http://127.0.0.1:${redirect.address().port}/redirect`;
+    const result = await native("addDownloads", { source: "clickMonitor", items: [{ url }] });
+    assert.equal(result.accepted, 0);
+    assert.equal(observed.get("overflow.bin")?.gets ?? 0, 0, "Do not verify at a redirected origin whose prompt quota is full");
+  } finally {
+    redirect.closeAllConnections(); await new Promise(done => redirect.close(done));
+  }
+  console.log("PASS: a redirect into a full prompt origin sends zero GETs to the destination");
+
+  app.kill(); await new Promise((done) => app.once("exit", done));
+  await writeFile(join(stateDir, "settings.json"), JSON.stringify({ ...settings, maxRequestsPerOrigin: 1 }));
+  assert.equal((await reserve(base + "limit.bin")).room, false);
+  await launch();
+  assert.equal((await reserve(base + "limit.bin")).room, false);
+  console.log("PASS: open and closed desktop both decline waiting prompts at an origin limit of one");
 } catch (error) {
   console.error("Test app state:", { exitCode: app?.exitCode, signalCode: app?.signalCode });
   // Keep only fixture counters/statuses; never copy stored browser credentials.

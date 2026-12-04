@@ -25,16 +25,13 @@ pub(super) fn plan(mut verified: ProbeResult, primary: &grow::Primary) -> ProbeR
 /// or after a restart) requests the file again. The answer must be the file
 /// the browser handed over, by the identity its verification relied on.
 pub(super) fn same_file(verified: &ProbeResult, probe: &ProbeResult) -> bool {
-    verified
-        .total_bytes
-        .is_none_or(|size| probe.total_bytes == Some(size))
-        && match &verified.validator {
-            Some(validator) => probe.validator.as_ref() == Some(validator),
-            None => {
-                verified.total_bytes.is_some()
-                    && probe.suggested_file_name == verified.suggested_file_name
-            }
-        }
+    verified.final_url.is_some()
+        && verified.final_url == probe.final_url
+        && verified
+            .total_bytes
+            .is_none_or(|size| probe.total_bytes == Some(size))
+        && verified.validator.is_some()
+        && verified.validator == probe.validator
 }
 
 #[cfg(test)]
@@ -47,7 +44,7 @@ mod tests {
             accepts_ranges: true,
             suggested_file_name: name.map(Into::into),
             validator: validator.map(|value| Validator(value.into())),
-            final_url: None,
+            final_url: Some(Url::parse("https://example.test/a.bin").unwrap()),
         }
     }
 
@@ -72,17 +69,10 @@ mod tests {
             !same_file(&tagged, &probe(Some(100), None, None)),
             "identity lost"
         );
-        // Without a validator, the size and server filename were the identity.
+        // A live verified body can be streamed without a validator. A replay
+        // cannot establish that it still contains the bytes we verified.
         let named = probe(Some(100), None, Some("a.bin"));
-        assert!(same_file(&named, &probe(Some(100), None, Some("a.bin"))));
-        assert!(!same_file(
-            &named,
-            &probe(Some(100), None, Some("login.bin"))
-        ));
-        assert!(
-            !same_file(&named, &probe(None, None, Some("a.bin"))),
-            "size unknown"
-        );
+        assert!(!same_file(&named, &probe(Some(100), None, Some("a.bin"))));
         // A verified response of unknown length is checked by its validator.
         let unknown_size = probe(None, Some("\"v1\""), None);
         assert!(same_file(
@@ -93,5 +83,15 @@ mod tests {
             &unknown_size,
             &probe(Some(100), Some("\"v2\""), None)
         ));
+    }
+
+    #[test]
+    fn replay_checks_the_final_resource_even_with_matching_metadata() {
+        let mut verified = probe(Some(100), Some("\"v1\""), None);
+        verified.final_url = Some(Url::parse("https://example.test/first.bin").unwrap());
+        let mut replayed = verified.clone();
+        assert!(same_file(&verified, &replayed));
+        replayed.final_url = Some(Url::parse("https://example.test/second.bin").unwrap());
+        assert!(!same_file(&verified, &replayed));
     }
 }
