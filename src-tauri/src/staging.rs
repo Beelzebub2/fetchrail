@@ -93,6 +93,33 @@ pub async fn relocate(
     Ok(true)
 }
 
+/// Removes what a download left beside its staging folder `stage`: a copy a
+/// move never finished (`.moving`) and folders set aside when its source or
+/// file changed (`.incompatible-<uuid>`, `.previous-source-<uuid>`). A resume
+/// never reads any of them, and `stage` itself stays.
+pub async fn remove_leftovers(stage: &Path) {
+    let (Some(folder), Some(name)) = (stage.parent(), stage.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(folder).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let entry_name = entry.file_name();
+        let Some(rest) = entry_name.to_str().and_then(|n| n.strip_prefix(name)) else {
+            continue;
+        };
+        let set_aside = rest
+            .strip_prefix(".incompatible-")
+            .or_else(|| rest.strip_prefix(".previous-source-"))
+            .is_some_and(|nonce| uuid::Uuid::parse_str(nonce).is_ok());
+        if (rest == ".moving" || set_aside) && entry.file_type().await.is_ok_and(|t| t.is_dir()) {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
+}
+
 fn copy_tree(from: &Path, to: &Path, cancel: &CancellationToken) -> io::Result<()> {
     crate::platform::staging_dir(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -293,6 +320,35 @@ mod tests {
             assert!(!relocate(&current, &alias, &cancel).await.unwrap());
             assert_eq!(std::fs::read(current.join("0.part")).unwrap(), b"parts");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A move that never finished, and folders set aside when the source or the
+    // file changed, hold nothing a resume reads. Only this download's go.
+    #[tokio::test]
+    async fn leftovers_beside_a_staging_folder_are_removed() {
+        let root = std::env::temp_dir().join(format!("leftovers-{}", uuid::Uuid::new_v4()));
+        let stage = root.join(format!(".fetchrail-{}", uuid::Uuid::new_v4()));
+        let name = stage.file_name().unwrap().to_str().unwrap().to_owned();
+        let other = format!(".fetchrail-{}.moving", uuid::Uuid::new_v4());
+        let gone = [
+            format!("{name}.moving"),
+            format!("{name}.incompatible-{}", uuid::Uuid::new_v4()),
+            format!("{name}.previous-source-{}", uuid::Uuid::new_v4()),
+        ];
+        let kept = [other, format!("{name}.incompatible-notes"), name.clone()];
+        for folder in gone.iter().chain(&kept) {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("0.part"), b"x").unwrap();
+        }
+        std::fs::write(root.join(format!("{name}.moving.zip")), b"user file").unwrap();
+
+        remove_leftovers(&stage).await;
+        assert!(gone.iter().all(|folder| !root.join(folder).exists()));
+        assert!(kept
+            .iter()
+            .all(|folder| root.join(folder).join("0.part").exists()));
+        assert!(root.join(format!("{name}.moving.zip")).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

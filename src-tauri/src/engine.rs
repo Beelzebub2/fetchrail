@@ -2092,7 +2092,8 @@ impl DownloadManager {
                 .map_err(|e| e.to_string())?;
             for (part_dir, file) in recovered_publications {
                 drop(file);
-                let _ = fs::remove_dir_all(part_dir).await;
+                let _ = fs::remove_dir_all(&part_dir).await;
+                crate::staging::remove_leftovers(&part_dir).await;
             }
         }
         manager
@@ -4603,6 +4604,11 @@ impl DownloadManager {
                         return Err(format!("Could not retire the prepared-output checkpoint: {error}. The destination was kept; resolve the error and retry."));
                     }
                 }
+                crate::staging::remove_leftovers(&part_dir).await;
+                if let Some(folder) = Path::new(&record.destination).parent() {
+                    crate::staging::remove_leftovers(&folder.join(format!(".fetchrail-{id}")))
+                        .await;
+                }
                 record.file_name = destination
                     .file_name()
                     .and_then(|value| value.to_str())
@@ -4661,8 +4667,10 @@ impl DownloadManager {
             .map(|folder| folder.join(format!(".fetchrail-{id}")))
             .filter(|beside| *beside != part_dir && record.torrent.is_none())
         {
-            let _ = fs::remove_dir_all(beside).await;
+            let _ = fs::remove_dir_all(&beside).await;
+            crate::staging::remove_leftovers(&beside).await;
         }
+        crate::staging::remove_leftovers(&part_dir).await;
         if delete_file && record.status == DownloadStatus::Completed {
             if let Err(error) = fs::remove_file(&record.destination).await {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -5939,6 +5947,7 @@ impl DownloadManager {
                 self.observe_quality(&task, &completed);
                 drop(verified_file);
                 let _ = fs::remove_dir_all(&part_dir).await;
+                crate::staging::remove_leftovers(&part_dir).await;
                 self.emit_record(&completed);
                 return Ok(());
             }
@@ -6523,6 +6532,7 @@ impl DownloadManager {
             }
         }
         let _ = fs::remove_dir_all(&part_dir).await;
+        crate::staging::remove_leftovers(&part_dir).await;
         #[cfg(feature = "test-tools")]
         self.save_test_trace(&task).await;
         self.emit_record(&snapshot);
@@ -10006,7 +10016,8 @@ async fn prepare_parts(
         && probe.total_bytes.is_some()
         && stored.as_ref() == Some(&manifest);
     if !reusable {
-        // Preserve incompatible bytes for manual recovery; never stitch different identities.
+        // Set incompatible bytes aside until the download finishes or is removed;
+        // never stitch different identities.
         let quarantine = part_dir.with_file_name(format!(
             "{}.incompatible-{}",
             part_dir.file_name().unwrap_or_default().to_string_lossy(),
