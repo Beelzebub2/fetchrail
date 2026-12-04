@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -10,41 +10,178 @@ use tokio_util::sync::CancellationToken;
 pub async fn create(path: &Path, total: u64) -> io::Result<()> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let result = create_sparse(&path, total)?.sync_all();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&path);
         }
-        let file = options.open(path)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows::Win32::{
-                Foundation::HANDLE,
-                System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl},
-            };
-            let mut returned = 0;
-            // Unsupported filesystems retain normal allocation; creation still never overwrites.
-            let _ = unsafe {
-                DeviceIoControl(
-                    HANDLE(file.as_raw_handle()),
-                    FSCTL_SET_SPARSE,
-                    None,
-                    0,
-                    None,
-                    0,
-                    Some(&mut returned),
-                    None,
-                )
-            };
-        }
-        file.set_len(total)?;
-        file.sync_all()
+        result
     })
     .await
     .map_err(io::Error::other)?
+}
+
+/// A new private file of `total` bytes whose unwritten ranges take no space
+/// where the file system allows it.
+fn create_sparse(path: &Path, total: u64) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl},
+        };
+        let mut returned = 0;
+        // Unsupported filesystems retain normal allocation; creation still never overwrites.
+        let _ = unsafe {
+            DeviceIoControl(
+                HANDLE(file.as_raw_handle()),
+                FSCTL_SET_SPARSE,
+                None,
+                0,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        };
+    }
+    if let Err(error) = file.set_len(total) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+/// Moves a transfer's staging folder to `wanted`, beside its file. On one
+/// volume this is a rename. Across volumes the files are copied into a hidden
+/// sibling, unwritten ranges left as holes, and synced; that sibling becomes
+/// `wanted` in one rename. After a copy, the caller keeps the source until
+/// the catalog records the new location. Returns whether anything moved.
+pub async fn relocate(
+    current: &Path,
+    wanted: &Path,
+    cancel: &CancellationToken,
+) -> io::Result<bool> {
+    if !tokio::fs::try_exists(current).await? {
+        return Ok(false);
+    }
+    match tokio::fs::symlink_metadata(wanted).await {
+        Ok(_)
+            if tokio::fs::canonicalize(current).await?
+                == tokio::fs::canonicalize(wanted).await? =>
+        {
+            // The same folder named another way (letter case, `..`, a link).
+            return Ok(false);
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            // A previous move can leave an older copy at this destination.
+            // The catalog's current stage owns the latest checkpoints.
+            let mut name = wanted.file_name().unwrap_or_default().to_owned();
+            name.push(format!(".incompatible-{}", uuid::Uuid::new_v4()));
+            tokio::fs::rename(wanted, wanted.with_file_name(name)).await?;
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Staging destination is not a directory",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Some(folder) = wanted.parent() {
+        tokio::fs::create_dir_all(folder).await?;
+    }
+    if tokio::fs::rename(current, wanted).await.is_ok() {
+        return Ok(true);
+    }
+    let mut name = wanted.file_name().unwrap_or_default().to_owned();
+    name.push(".moving");
+    let copy = wanted.with_file_name(name);
+    let _ = tokio::fs::remove_dir_all(&copy).await;
+    let (from, to, token) = (current.to_owned(), copy.clone(), cancel.clone());
+    let copied = tokio::task::spawn_blocking(move || copy_tree(&from, &to, &token))
+        .await
+        .map_err(io::Error::other)?;
+    if let Err(error) = copied {
+        let _ = tokio::fs::remove_dir_all(&copy).await;
+        return Err(error);
+    }
+    tokio::fs::rename(&copy, wanted).await?;
+    Ok(true)
+}
+
+/// Removes what a download left beside its staging folder `stage`: a copy a
+/// move never finished (`.moving`) and folders set aside when its source or
+/// file changed (`.incompatible-<uuid>`, `.previous-source-<uuid>`). A resume
+/// never reads any of them, and `stage` itself stays.
+pub async fn remove_leftovers(stage: &Path) {
+    let (Some(folder), Some(name)) = (stage.parent(), stage.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(folder).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let entry_name = entry.file_name();
+        let Some(rest) = entry_name.to_str().and_then(|n| n.strip_prefix(name)) else {
+            continue;
+        };
+        let set_aside = rest
+            .strip_prefix(".incompatible-")
+            .or_else(|| rest.strip_prefix(".previous-source-"))
+            .is_some_and(|nonce| uuid::Uuid::parse_str(nonce).is_ok());
+        if (rest == ".moving" || set_aside) && entry.file_type().await.is_ok_and(|t| t.is_dir()) {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path, cancel: &CancellationToken) -> io::Result<()> {
+    crate::platform::staging_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target, cancel)?;
+        } else if kind.is_file() {
+            let mut input = std::fs::File::open(entry.path())?;
+            let mut output = create_sparse(&target, input.metadata()?.len())?;
+            let mut buffer = vec![0; 1024 * 1024];
+            let mut offset = 0;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let read = match input.read(&mut buffer) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if read == 0 {
+                    break;
+                }
+                // A range never downloaded reads as zeros; leave it a hole.
+                if buffer[..read].iter().any(|&byte| byte != 0) {
+                    output.seek(io::SeekFrom::Start(offset))?;
+                    output.write_all(&buffer[..read])?;
+                }
+                offset += read as u64;
+            }
+            output.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn allocated(path: &Path) -> io::Result<u64> {
@@ -143,6 +280,141 @@ pub async fn prefix_hasher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relocated_staging_keeps_its_bytes_and_leaves_holes_unwritten() {
+        let root = std::env::temp_dir().join(format!("relocate-{}", uuid::Uuid::new_v4()));
+        let current = root.join("app-data").join("parts");
+        std::fs::create_dir_all(current.join("nested")).unwrap();
+        let mut part = vec![0u8; 4 * 1024 * 1024];
+        part[..1024].fill(7);
+        part[3 * 1024 * 1024..3 * 1024 * 1024 + 10].fill(9);
+        std::fs::write(current.join("0.part"), &part).unwrap();
+        std::fs::write(current.join("nested").join("transfer.json"), b"{}").unwrap();
+        let cancel = CancellationToken::new();
+
+        // Across volumes: a hidden copy that becomes the folder in one rename.
+        let copied = root.join("downloads").join(".fetchrail-copied");
+        let moving = root.join("downloads").join(".fetchrail-copied.moving");
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        tokio::task::spawn_blocking({
+            let (from, to, cancel) = (current.clone(), moving.clone(), cancel.clone());
+            move || copy_tree(&from, &to, &cancel)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        std::fs::rename(&moving, &copied).unwrap();
+        assert_eq!(std::fs::read(copied.join("0.part")).unwrap(), part);
+        assert_eq!(
+            std::fs::read(copied.join("nested").join("transfer.json")).unwrap(),
+            b"{}"
+        );
+        assert!(allocated(&copied.join("0.part")).await.unwrap() < part.len() as u64);
+
+        // A leftover target cannot override newer progress at the current stage.
+        std::fs::write(copied.join("0.part"), b"outdated").unwrap();
+        assert!(relocate(&current, &copied, &cancel).await.unwrap());
+        assert!(!current.exists());
+        assert_eq!(std::fs::read(copied.join("0.part")).unwrap(), part);
+
+        // On one volume the folder is renamed; nothing to move is not an error.
+        let wanted = root.join("other").join(".fetchrail-renamed");
+        assert!(relocate(&copied, &wanted, &cancel).await.unwrap());
+        assert!(!copied.exists() && wanted.join("0.part").exists());
+        assert!(!relocate(&copied, &wanted, &cancel).await.unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A folder named another way (letter case on Windows, `..`, a link) can be
+    // the folder the parts are already in. It is not a finished copy to keep
+    // while removing the old one: that would remove the only copy.
+    #[tokio::test]
+    async fn relocating_to_the_same_folder_by_another_name_keeps_the_parts() {
+        let root = std::env::temp_dir().join(format!("relocate-alias-{}", uuid::Uuid::new_v4()));
+        let current = root.join("Downloads").join(".fetchrail-x");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("0.part"), b"parts").unwrap();
+        let cancel = CancellationToken::new();
+        let mut aliases = vec![root
+            .join("Downloads")
+            .join("..")
+            .join("Downloads")
+            .join(".fetchrail-x")];
+        if cfg!(windows) {
+            aliases.push(root.join("DOWNLOADS").join(".fetchrail-x"));
+        }
+        for alias in aliases {
+            assert!(!relocate(&current, &alias, &cancel).await.unwrap());
+            assert_eq!(std::fs::read(current.join("0.part")).unwrap(), b"parts");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A move that never finished, and folders set aside when the source or the
+    // file changed, hold nothing a resume reads. Only this download's go.
+    #[tokio::test]
+    async fn leftovers_beside_a_staging_folder_are_removed() {
+        let root = std::env::temp_dir().join(format!("leftovers-{}", uuid::Uuid::new_v4()));
+        let stage = root.join(format!(".fetchrail-{}", uuid::Uuid::new_v4()));
+        let name = stage.file_name().unwrap().to_str().unwrap().to_owned();
+        let other = format!(".fetchrail-{}.moving", uuid::Uuid::new_v4());
+        let gone = [
+            format!("{name}.moving"),
+            format!("{name}.incompatible-{}", uuid::Uuid::new_v4()),
+            format!("{name}.previous-source-{}", uuid::Uuid::new_v4()),
+        ];
+        let kept = [other, format!("{name}.incompatible-notes"), name.clone()];
+        for folder in gone.iter().chain(&kept) {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("0.part"), b"x").unwrap();
+        }
+        std::fs::write(root.join(format!("{name}.moving.zip")), b"user file").unwrap();
+
+        remove_leftovers(&stage).await;
+        assert!(gone.iter().all(|folder| !root.join(folder).exists()));
+        assert!(kept
+            .iter()
+            .all(|folder| root.join(folder).join("0.part").exists()));
+        assert!(root.join(format!("{name}.moving.zip")).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Set FETCHRAIL_TEST_OTHER_VOLUME to a folder on another drive than TEMP.
+    #[tokio::test]
+    #[ignore = "needs a second drive"]
+    async fn relocation_across_drives_preserves_the_source_until_catalog_ack() {
+        let Ok(other) = std::env::var("FETCHRAIL_TEST_OTHER_VOLUME") else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4();
+        let current = std::env::temp_dir().join(format!("relocate-from-{id}"));
+        let wanted = Path::new(&other).join(format!(".fetchrail-{id}"));
+        std::fs::create_dir_all(&current).unwrap();
+        let mut part = vec![0u8; 8 * 1024 * 1024];
+        part[5 * 1024 * 1024..5 * 1024 * 1024 + 3].fill(1);
+        std::fs::write(current.join("0.part"), &part).unwrap();
+        assert!(relocate(&current, &wanted, &CancellationToken::new())
+            .await
+            .unwrap());
+        assert_eq!(std::fs::read(current.join("0.part")).unwrap(), part);
+        assert_eq!(std::fs::read(wanted.join("0.part")).unwrap(), part);
+        assert!(allocated(&wanted.join("0.part")).await.unwrap() < part.len() as u64);
+        std::fs::remove_dir_all(wanted).unwrap();
+        std::fs::remove_dir_all(current).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_allocation_leaves_no_file_to_block_retry() {
+        let root = std::env::temp_dir().join(format!("allocation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("0.part");
+        assert!(create(&path, u64::MAX).await.is_err());
+        assert!(!path.exists());
+        create(&path, 1024).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn empty_prefix_needs_no_disk_access_but_honors_cancellation() {

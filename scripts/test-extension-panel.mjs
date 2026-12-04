@@ -19,14 +19,16 @@ try {
     const saved={connections:0,queue:"Default"};let listener;
     window.calls=[];window.committed=false;window.failSave=false;
     window.grantWebsiteAccess=true;window.permissionRequests=[];
+    // Like Firefox's user-input handling, the gesture lasts for the synchronous
+    // dispatch of the change event. Real input runs microtasks between listeners,
+    // so a microtask cannot mark its end.
     let permissionGesture=false;
-    document.addEventListener("change", event=>{
-      if(event.target.id!=="browser-session")return;
-      permissionGesture=true;queueMicrotask(()=>{permissionGesture=false;});
-    },true);
+    document.addEventListener("change", event=>{ if(event.target.id==="browser-session")permissionGesture=true; },true);
+    window.addEventListener("change", ()=>{ permissionGesture=false; });
     const tabs=[{id:1,title:"Fixture source",url:"https://fixture.test",incognito:false}];
     window.chrome={
-      storage:{local:{async get(){return {...saved};},async set(values){if(window.failSave)throw Error("Save failed");Object.assign(saved,values);listener?.(Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{newValue}])),"local");}},onChanged:{addListener(fn){listener=fn;}}},
+      // Extension storage completes in a later task, never within the gesture.
+      storage:{local:{async get(){await new Promise(resolve=>setTimeout(resolve));return {...saved};},async set(values){if(window.failSave)throw Error("Save failed");Object.assign(saved,values);listener?.(Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{newValue}])),"local");}},onChanged:{addListener(fn){listener=fn;}}},
       permissions:{async request(options){
         window.permissionRequests.push({options,permissionGesture});
         if(!permissionGesture)throw Error("Permission must be requested during the initiating gesture");
@@ -37,7 +39,7 @@ try {
         window.calls.push(m);let result={};
         if(m.type==="ping")result={appVersion:"0.8.2",capabilities:["getDownloads"],connectionsPerDownload:4,maxConcurrentDownloads:3,minSegmentSizeMb:1,queues:[{name:"Default"}]};
         if(m.type==="sourceTabs")result=tabs;
-        if(m.type==="recoveryState")result={handoffs:[],outcomes:[{id:"outcome",state:"browser",code:"STAGE_REJECTED",time:Date.now()}]};
+        if(m.type==="recoveryState")result={handoffs:[],outcomes:[{id:"outcome",state:"browser",code:"STAGE_REJECTED",time:Date.now()}],pickup:{attempted:4,accepted:3,kept:{STAGE_REJECTED:1,AUTOMATIC_OFF:2},recent:[]}};
         if(m.type==="getDownloads")result={downloads:[{id:"staged",fileName:"waiting.zip",status:"paused",queue:"Default",downloadedBytes:0,totalBytes:1024,speedBps:0,connections:1,segments:[],handoffId:"receipt:0",handoffCommitted:window.committed}],total:1,overview:{currentSpeedBps:0,active:0,queued:0}};
         if(m.type==="getBrowserBatch")result=null;
         if(m.type==="collectLinks")result={items:[{url:"https://fixture.test/file",title:"File",kind:"file"}],warnings:[],source:tabs[0]};
@@ -77,7 +79,9 @@ try {
   assert.deepEqual(prompt,Array.from({length:3},()=>({options:{origins:["http://*/*","https://*/*"]},permissionGesture:true})));
   await page.locator("#sheet-done").click();
   await page.waitForTimeout(500);
-  assert.ok((await page.locator(".capture-recovery").textContent()).includes("The app could not verify this file"));
+  const recoveryText=await page.locator(".capture-recovery").textContent();
+  assert.ok(recoveryText.includes("The app could not verify this file"));
+  assert.ok(recoveryText.includes("took over 3 of 4 browser downloads it tried. Left in the browser: Catch browser downloads is off (2), The app could not verify this file (1)."),"Pickup reasons are readable");
   assert.equal(errors.length,0,errors.join("\n"));
   await mkdir("artifacts/extension-browser",{recursive:true});await page.screenshot({path:"artifacts/extension-browser/panel.png"});
   console.log("PASS panel: provisional controls, commit refresh, concurrent input edits, shared busy state, failed session preference save and readable recovery");

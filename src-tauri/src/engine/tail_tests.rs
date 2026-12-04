@@ -437,7 +437,7 @@ async fn prepared(server: &Server) -> (Directory, PathBuf, ProbeResult, Segments
     let probe = ProbeResult {
         total_bytes: Some(48 * MIB),
         accepts_ranges: true,
-        validator: Some(StrongEtag::from("\"tail-fixture\"")),
+        validator: Some(Validator::from("\"tail-fixture\"")),
         final_url: Some(server.url.clone()),
         suggested_file_name: None,
     };

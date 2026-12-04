@@ -53,7 +53,7 @@ disclosed budget; one never silently starts the other.
 | CPU model, architecture and available logical processors | Read-only Windows registry / Linux proc metadata; process affinity can affect available processors. No serial identifiers. |
 | System and core-process CPU | Deltas of GetSystemTimes/GetProcessTimes, or proc counters, sampled once per second during calibration. Core-process memory/CPU exclude WebView child processes. |
 | RAM and pressure | Total/available physical memory and process working set/RSS, including the sample history. This is not a RAM integrity or bandwidth stress test. |
-| Destination and temporary-parts volumes | Free/total space, filesystem, hashed volume identity; both volumes are measured if they differ. Windows storage-property queries report bus/seek-penalty/TRIM when supported. Unknown is retained when a driver refuses the query. |
+| Destination volume | Free/total space, filesystem, hashed volume identity. Downloads stage their parts on this volume, beside the file. Windows storage-property queries report bus/seek-penalty/TRIM when supported. Unknown is retained when a driver refuses the query. |
 | Drive throughput and durability | Repeated 64 KiB, 256 KiB, 1 MiB and 4 MiB buffered writes, with the end sync included in elapsed time. Repeated parallel four-lane writes, plus sixteen-lane writes in deep mode. Read and SHA-256 throughput, copy/finalization throughput and flush duration. |
 | Network inventory | Active adapter kind, negotiated receive/transmit link rates, MTU, byte/error/discard counters. Adapter names, addresses, MACs and SSIDs are not retained. Link rate is not Internet capacity. |
 | Power and metering | Battery/AC state and Windows connection-cost API where available; unknown on unsupported platforms. |
@@ -220,11 +220,11 @@ It does not add test traffic or a continuous detailed trace. Native inventory is
 cached for 30 seconds in automatic mode. The earlier development collector is
 unchanged and remains separate from this product feature.
 
-Test files are generated inside newly owned UUID directories in the selected
-destination and private temporary-parts folder. Completed disk fixtures are removed
+Test files are generated inside a newly owned UUID directory in the selected
+destination. Completed disk fixtures are removed
 before the pipeline starts. Total temporary footprint is bounded by the selected
-64–2048 MiB; repeated writes can be considerably larger, especially on two volumes.
-Each volume requires the budget plus a 512 MiB free-space margin. Cancellation is
+64–2048 MiB; repeated writes can be considerably larger. The volume requires the
+budget plus a 512 MiB free-space margin. Cancellation is
 cooperative and waits for in-flight OS writes/flushes before cleanup. The 3/10 minute
 time budgets are checked between operations; a stalled filesystem call can delay
 termination. Crashes/power loss can leave the clearly named generated test folder.

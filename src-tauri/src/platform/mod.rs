@@ -122,24 +122,63 @@ pub fn private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A transfer's staging folder: private, and hidden from Explorer on Windows.
+/// Elsewhere its leading dot hides it.
+pub fn staging_dir(path: &Path) -> std::io::Result<()> {
+    if let Err(error) = private_dir(path) {
+        // FAT and exFAT drives refuse permission changes; the finished file
+        // gets that folder's access anyway. A symlink is still refused.
+        let real_dir = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
+        if !cfg!(unix) || error.kind() != std::io::ErrorKind::PermissionDenied || !real_dir {
+            return Err(error);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows::{
+            core::PCWSTR,
+            Win32::Storage::FileSystem::{
+                SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_FLAGS_AND_ATTRIBUTES,
+            },
+        };
+        let attributes = fs::metadata(path)?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_HIDDEN.0 == 0 {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // Hiding is cosmetic: a file system without the attribute still stages.
+            let _ = unsafe {
+                SetFileAttributesW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(attributes | FILE_ATTRIBUTE_HIDDEN.0),
+                )
+            };
+        }
+    }
+    Ok(())
+}
+
 /// Credentials never become world-readable between creation and publication.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic(path, bytes, true)
+    write_atomic(path, bytes, private_dir)
+}
+
+pub fn write_staging_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic(path, bytes, staging_dir)
 }
 
 pub fn write_shared_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic(path, bytes, false)
+    write_atomic(path, bytes, |parent| fs::create_dir_all(parent))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], private_parent: bool) -> std::io::Result<()> {
+fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    prepare_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("Missing state parent"))?;
-    if private_parent {
-        private_dir(parent)?;
-    } else {
-        fs::create_dir_all(parent)?;
-    }
+    prepare_parent(parent)?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut options = fs::OpenOptions::new();

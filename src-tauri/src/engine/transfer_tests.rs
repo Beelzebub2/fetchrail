@@ -9,9 +9,10 @@ use std::{
 // for complete responses and an intentional early close for the dropped body.
 const HTTP_FIXTURE: &str = r#"
 import { createServer } from 'node:http';
-const total = Number(process.argv[1]), mode = process.argv[2];
+const total = Number(process.argv[1]), mode = process.argv[2], base = mode.replace(/^lastmod-/, '').replace(/-ignore$/, '');
 const body = Buffer.alloc(mode === 'uneven-rates' ? 64 * 1024 : 16 * 1024, mode === 'corrupt' ? 0x4b : 0x5a);
-let failed = false, active = 0, peak = 0, firstRangeRequests = 0, redirects = 0, routeRefreshed = false;
+let failed = false, active = 0, peak = 0, firstRangeRequests = 0, redirects = 0, routeRefreshed = false, flaky = 0;
+let refusedPeer = false, recoveredPrimary = false;
 const served = [];
 const handler = (request, response) => {
   if (request.url === '/stats') { response.end(JSON.stringify({peak, served, redirects})); return; }
@@ -37,22 +38,39 @@ const handler = (request, response) => {
     }
     response.writeHead(200, headers).end(); return;
   }
+  if (mode === 'probe-slow-get' && !request.delayed) { request.delayed = true; setTimeout(() => handler(request, response), 1500); return; }
   if (mode === 'redirect-secret' && request.url !== '/destination') {
     response.writeHead(302, {Location: `http://127.0.0.1:${target.address().port}/destination`}).end(); return;
   }
   if (mode === 'redirect-loop') { response.writeHead(302, {Location: request.url}).end(); return; }
+  if (mode === 'no-content' && request.method === 'GET') { response.writeHead(204).end(); return; }
   if (mode === 'redirect-secret' && ['cookie', 'authorization', 'origin', 'referer'].some(name => request.headers[name])) {
     response.writeHead(400).end(); return;
   }
   if (mode === 'forbid-unranged-if-range' && request.headers['if-range'] && !request.headers.range) { response.writeHead(400).end(); return; }
   const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '');
+  if (mode === 'bounded-only' && range && !range[2]) { response.writeHead(400).end(); return; }
   if (mode === 'handoff-range-denied' && range) { response.writeHead(403).end(); return; }
   if (mode === 'handoff-range-slow' && range) { setTimeout(() => { if (!response.destroyed) response.writeHead(403).end(); }, 3500); return; }
   if (mode === 'handoff-range-throttled' && range) { response.writeHead(429, {'Retry-After': '60'}).end(); return; }
   let start = range ? Number(range[1]) : 0;
   let end = range?.[2] ? Number(range[2]) : total - 1;
+  if (mode === 'handoff-drop-after-refusal' && range && !recoveredPrimary) {
+    if (start >= total / 4) {
+      refusedPeer = true;
+      response.writeHead(403).end();
+      return;
+    }
+    recoveredPrimary = true;
+  }
   console.log(JSON.stringify([start, end]));
   const visit = {start, end, at: performance.now(), url: request.url}; served.push(visit);
+  // The second quarter keeps failing (flaky: six times; dead: always) while the rest is healthy.
+  if ((mode === 'dead-range' || (mode.startsWith('flaky-range') && flaky < 6)) && start >= total/4 && start < total/2) {
+    flaky++;
+    setTimeout(() => { if (!response.destroyed) response.writeHead(503, {'Retry-After': '0', 'Content-Length': 0}).end(); }, 100);
+    return;
+  }
   const renewal = mode.startsWith('renewal-');
   const rangeAttempt = renewal && end === total/4-1 ? ++firstRangeRequests : 0;
   active++; peak = Math.max(peak, active);
@@ -74,26 +92,32 @@ const handler = (request, response) => {
   if (mode === 'mirror-tail-forbidden' && end < total/4-1) {
     response.writeHead(403, {'Content-Length': 0}).end(); return;
   }
-  const ignoredRange = mode === 'ignore' || (mode === 'mirror-tail-ignore' && end < total/4-1);
+  const ignoredRange = mode === 'ignore' || mode === 'drop-ignore' || (mode === 'mirror-tail-ignore' && end < total/4-1);
   if (ignoredRange) { start = 0; end = total - 1; }
   const partial = range && !ignoredRange;
   const headers = {'Content-Type': 'application/octet-stream'};
   if (partial) headers['Content-Range'] = `bytes ${start + Number(mode === 'invalid')}-${end}/${total}`;
   if (mode === 'mirror-tail-invalid' && end < total/4-1) headers['Content-Range'] = `bytes ${start+1}-${end}/${total}`;
-  if (!['unknown', 'short'].includes(mode)) headers['Content-Length'] = end - start + 1;
-  if (mode === 'drop' && fail) headers.Connection = 'close';
+  if (!['unknown', 'short', 'overlong'].includes(mode)) headers['Content-Length'] = end - start + 1;
+  const dropPrimary = mode === 'handoff-drop-after-refusal' && !range;
+  if ((base === 'drop' && fail) || dropPrimary) headers.Connection = 'close';
   if (mode === 'compressed') headers['Content-Encoding'] = 'gzip';
   else headers.ETag = mode === 'changed' ? '\"v2\"' : ['trickle', 'validated-slow'].includes(mode) || mode.startsWith('mirror-tail') ? '\"v1\"' : '\"fixture\"';
   if (mode === 'mirror-tail-changed' && end < total/4-1) headers.ETag = '"changed-after-parent"';
   if (mode === 'handoff-range-changed' && range) headers.ETag = '"changed"';
   if (mode === 'handoff-no-validator') delete headers.ETag;
   if (mode === 'handoff-no-ranges') headers['Accept-Ranges'] = 'none';
-  if (mode === 'probe-filename-changed') { headers.ETag = '"changed"'; headers['Content-Disposition'] = 'attachment; filename="wrong.bin"'; }
-  if (mode === 'probe-filename-slow') { setTimeout(() => { if (!response.destroyed) response.writeHead(partial ? 206 : 200, headers).end(body.subarray(0, end-start+1)); }, 2500); return; }
+  if (mode.startsWith('lastmod')) {
+    // kernel.org's shape: known length, an old Last-Modified, no ETag and no Content-Disposition.
+    delete headers.ETag;
+    headers['Last-Modified'] = mode === 'lastmod-changed' && start > 0 ? 'Tue, 02 Jan 2024 00:00:00 GMT' : 'Mon, 01 Jan 2024 00:00:00 GMT';
+    // Fail loudly if a date-based If-Range is ever sent.
+    if (request.headers['if-range']) { response.writeHead(412).end(); return; }
+  }
   response.writeHead(partial ? 206 : 200, headers);
   response.flushHeaders();
   if (mode === 'weak' && fail) { response.write(body.subarray(0, 1024)); return; }
-  const count = ['drop', 'short'].includes(mode) && fail ? 123456 : end - start + 1;
+  const count = (['drop', 'short'].includes(base) && fail) || dropPrimary ? 123456 : end - start + 1;
   let remaining = count;
   let paused = false;
   const began = performance.now();
@@ -102,6 +126,7 @@ const handler = (request, response) => {
     // Elapsed-time budgets catch up after coarse Windows timers. A fixed 2 ms
     // delay per block can keep healthy peers occupied until ordinary recovery.
     : mode.startsWith('mirror-tail') ? 8*1024*1024
+    : mode === 'flaky-range-slow' ? 128*1024
     : ['queued-skew', 'queued-gated'].includes(mode) && start === 0 ? 2e6 : 0;
   function pump() {
     if (mode === 'host-pause' && !paused && remaining < count - 1024 * 1024) { paused = true; setTimeout(pump, 12000); return; }
@@ -117,13 +142,23 @@ const handler = (request, response) => {
       const blocked = !response.write(body.subarray(0, size));
       remaining -= size;
       if (remaining === 0) {
+        // A chunked body can run past the Content-Range it announced.
+        if (mode === 'overlong') response.write(body.subarray(0, 1024));
         // Give clients time to consume the final prefix before HTTP closes the
         // truncated response; an immediate Windows reset can discard that packet.
-        if (mode === 'drop' && fail) setTimeout(() => response.end(), 100);
+        if (dropPrimary) {
+          const disconnect = () => {
+            if (response.destroyed) return;
+            if (refusedPeer) setTimeout(() => response.end(), 100);
+            else setTimeout(disconnect, 10);
+          };
+          disconnect();
+        }
+        else if (base === 'drop' && fail) setTimeout(() => response.end(), 100);
         else response.end();
         return;
       }
-      const delay = mode === 'uneven-rates' ? (start === 0 ? 0 : 20) : trickling ? 50 : ['validated-slow', 'weak', 'host-pause'].includes(mode) ? 10 : ['slow', 'retry', 'drop', 'trickle'].includes(mode) ? 2 : 0;
+      const delay = mode === 'uneven-rates' ? (start === 0 ? 0 : 20) : trickling ? 50 : ['validated-slow', 'weak', 'host-pause'].includes(mode) ? 10 : ['slow', 'retry', 'drop', 'trickle'].includes(base) ? 2 : 0;
       const next = () => delay ? setTimeout(pump, delay) : pump();
       if (blocked) { response.once('drain', next); return; }
       if (delay) { setTimeout(pump, delay); return; }
@@ -902,20 +937,22 @@ async fn identical_mirror_metadata_cannot_publish_mixed_bytes_without_matching_s
     fs::remove_dir_all(dir).await.unwrap();
 }
 
-// A browser-owned full response is pinned before the downloader decides
-// whether it can safely split the file. A rejected or ambiguous probe must not
-// throw away that already-authorized response.
+// A browser-owned full response keeps streaming as worker 0 while range
+// workers ask for the rest. A valid 206 splits the file; any refusal, however
+// slow, leaves the original response to finish it, so a single-use URL is never
+// requested twice for the same bytes.
 #[tokio::test]
-async fn browser_handoff_qualifies_ranges_without_losing_the_original_stream() {
-    let total = 1024 * 1024;
-    for (mode, expected) in [
+async fn browser_handoff_grows_from_the_original_stream_and_never_loses_it() {
+    let total = 4 * 1024 * 1024;
+    for (mode, splits) in [
         ("normal", true),
-        ("ignore", false),
-        ("invalid", false),
-        ("handoff-range-denied", false),
-        ("handoff-range-changed", false),
-        ("handoff-range-slow", false),
-        ("handoff-range-throttled", false),
+        ("ignore", true),
+        ("invalid", true),
+        ("handoff-range-denied", true),
+        ("handoff-drop-after-refusal", true),
+        ("handoff-range-changed", true),
+        ("handoff-range-slow", true),
+        ("handoff-range-throttled", true),
         ("handoff-no-validator", false),
         ("handoff-no-ranges", false),
     ] {
@@ -942,45 +979,524 @@ async fn browser_handoff_qualifies_ranges_without_losing_the_original_stream() {
             validator: representation_validator(full.0.headers()),
             final_url: Some(full.0.url().clone()),
         };
-        *task.browser_verification.lock().unwrap() = Some(verified.clone());
-        *task.prefetched.lock().unwrap() = Some(full);
+        let primary = grow::Primary::new(full, false);
+        let planned = browser_ranges::plan(verified, &primary);
+        assert_eq!(planned.accepts_ranges, splits, "{mode}");
+        *task.prefetched.lock().unwrap() = Some(primary);
 
-        let qualified = browser_ranges::qualify(&client, &server.url, &task, &cancel, verified)
-            .await
-            .unwrap();
-        assert_eq!(qualified.accepts_ranges, expected, "{mode}");
-        let persisted = task.browser_verification.lock().unwrap().clone().unwrap();
-        assert_eq!(persisted.accepts_ranges, expected, "{mode}");
-        let prefetched = task.prefetched.lock().unwrap().take();
-        if expected {
-            assert!(
-                prefetched.is_none(),
-                "Release the full response before splitting"
+        let dir = std::env::temp_dir().join(format!("fetchrail-handoff-{}", Uuid::new_v4()));
+        let ranges = split_ranges(total, if splits { 4 } else { 1 });
+        prepare_parts(&dir, &planned, &ranges).await.unwrap();
+        let segments = segment_counters(&dir, &ranges).await.unwrap();
+        let started = Instant::now();
+        DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task,
+            &cancel,
+            &server.url,
+            &dir,
+            &segments,
+            &planned,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        verify_parts(&dir, &segments).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{mode}: a refusal must not wait for slow or throttled range workers"
+        );
+        assert!(task.prefetched.lock().unwrap().is_none(), "{mode}");
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|served| **served == (0, total - 1))
+                .count(),
+            1,
+            "{mode}: the original response is the only full-body request"
+        );
+        if mode == "normal" {
+            assert_eq!(
+                requests.len(),
+                4,
+                "worker 0 stops at its boundary: {requests:?}"
             );
-            let dir = std::env::temp_dir().join(format!("fetchrail-handoff-{}", Uuid::new_v4()));
-            let ranges = split_ranges(total, 4);
-            prepare_parts(&dir, &qualified, &ranges).await.unwrap();
-            let segments = segment_counters(&dir, &ranges).await.unwrap();
-            DownloadManager::download_ranges(
-                &client,
-                &RateLimiter::new(0),
-                &task,
-                &cancel,
-                &server.url,
-                &dir,
-                &segments,
-                &qualified,
-            )
+        }
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
+async fn waiting_capture(client: &Client, server: &TestServer) -> Arc<DownloadTask> {
+    let task = task();
+    task.record.write().await.status = DownloadStatus::Paused;
+    let response = send_admitted(
+        client,
+        client
+            .get(server.url.clone())
+            .header(ACCEPT_ENCODING, "identity"),
+        &CancellationToken::new(),
+        None,
+        #[cfg(feature = "test-tools")]
+        None,
+    )
+    .await
+    .unwrap();
+    *task.prefetched.lock().unwrap() = Some(grow::Primary::new(response, false));
+    task
+}
+
+// A manual start's first GET streams as worker 0. On a server slow to answer
+// GETs a HEAD describes the file after a moment, so range workers start without
+// waiting; worker 0 takes the GET when it answers, if it answers for the URL,
+// length and validator the HEAD gave, and otherwise requests its range itself.
+// A prompt GET sends no HEAD, and neither does a URL whose name only the GET
+// could give.
+#[tokio::test]
+async fn a_slow_first_get_lets_a_head_describe_the_file() {
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let health = Arc::new(crate::health::Health::default());
+    let cancel = CancellationToken::new();
+
+    let server = TestServer::new(64 * 1024, "probe-slow-get");
+    let started = Instant::now();
+    let (probe, primary) =
+        DownloadManager::first_or_head(&client, &server.url, None, health.clone())
             .await
             .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "the HEAD answered before the GET"
+    );
+    assert_eq!(probe.total_bytes, Some(64 * 1024));
+    assert!(probe.accepts_ranges && probe.validator.is_some());
+    let Some(grow::Primary {
+        response: grow::FirstResponse::Pending(first),
+        ..
+    }) = primary
+    else {
+        panic!("worker 0 waits for the GET");
+    };
+    let (response, _, proven) = first.arrive(&probe, &cancel).await.unwrap().unwrap();
+    assert_eq!(response.0.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(proven);
+
+    let (mut elsewhere, primary) =
+        DownloadManager::first_or_head(&client, &server.url, None, health.clone())
+            .await
+            .unwrap();
+    let Some(grow::Primary {
+        response: grow::FirstResponse::Pending(first),
+        ..
+    }) = primary
+    else {
+        panic!("worker 0 waits for the GET");
+    };
+    elsewhere.final_url = Some(server.url.join("elsewhere.bin").unwrap());
+    assert!(
+        first.arrive(&elsewhere, &cancel).await.unwrap().is_none(),
+        "a GET answered from another URL is not used"
+    );
+
+    let unnamed = server.url.join("download").unwrap();
+    let (_, primary) = DownloadManager::first_or_head(&client, &unnamed, None, health.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            primary,
+            Some(grow::Primary {
+                response: grow::FirstResponse::Ready(_),
+                ..
+            })
+        ),
+        "only the GET can name this file"
+    );
+
+    let server = TestServer::new(64 * 1024, "normal");
+    let (_, primary) = DownloadManager::first_or_head(&client, &server.url, None, health)
+        .await
+        .unwrap();
+    assert!(matches!(
+        primary,
+        Some(grow::Primary {
+            response: grow::FirstResponse::Ready(_),
+            ..
+        })
+    ));
+    tokio::time::sleep(HEAD_AFTER * 2).await;
+    assert_eq!(server.requests.lock().unwrap().len(), 1, "no HEAD");
+}
+
+// A capture waiting for its prompt keeps its verified response, and with it an
+// origin and a global permit. Waiting prompts hold at most a quarter of either
+// budget and never an origin's last permit. A prompt never gives its response
+// up: one beyond the caps is refused, so its download stays in the browser.
+// Page-batch items waiting to start release their oldest responses instead.
+#[tokio::test]
+async fn waiting_prompts_keep_their_responses_and_refuse_beyond_the_caps() {
+    let server = TestServer::new(64 * 1024, "normal");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let held = |task: &Arc<DownloadTask>| task.prefetched.lock().unwrap().is_some();
+    let pins = prompt_pins::PromptPins::default();
+
+    // An origin limit of 8 lets waiting prompts hold 2 of its permits.
+    let mut first = Vec::new();
+    for expected in [true, true, false] {
+        let task = waiting_capture(&client, &server).await;
+        assert_eq!(
+            pins.pin(&task, "https://one.test".into(), 8, true, None)
+                .await,
+            expected
+        );
+        first.push(task);
+    }
+    assert!(
+        held(&first[0]) && held(&first[1]),
+        "a waiting prompt keeps its response"
+    );
+
+    // A started download owns its response and no longer counts as waiting.
+    first[1].record.write().await.status = DownloadStatus::Downloading;
+    let next = waiting_capture(&client, &server).await;
+    assert!(
+        pins.pin(&next, "https://one.test".into(), 8, true, None)
+            .await
+    );
+    assert!(held(&first[0]) && held(&first[1]) && held(&next));
+
+    // With one request per origin, no prompt waits: it would stall the site.
+    let lone = waiting_capture(&client, &server).await;
+    assert!(
+        !pins
+            .pin(&lone, "https://two.test".into(), 1, true, None)
+            .await
+    );
+    assert!(!pins.reserve("lone", "https://two.test", 1, None).await);
+
+    // At most 16 across all origins.
+    let pins = prompt_pins::PromptPins::default();
+    let (mut tasks, mut many) = (Vec::new(), Vec::new());
+    for index in 0..17 {
+        let task = waiting_capture(&client, &server).await;
+        many.push(
+            pins.pin(&task, format!("https://site-{index}.test"), 32, true, None)
+                .await,
+        );
+        tasks.push(task);
+    }
+    assert_eq!(many.iter().filter(|&&admitted| admitted).count(), 16);
+    assert!(!many[16], "the newest prompt beyond the cap is refused");
+    assert!(tasks[..16].iter().all(held));
+
+    // Batch items release their oldest responses and never displace a prompt.
+    let pins = prompt_pins::PromptPins::default();
+    let prompt = waiting_capture(&client, &server).await;
+    assert!(
+        pins.pin(&prompt, "https://three.test".into(), 8, true, None)
+            .await
+    );
+    let mut batch = Vec::new();
+    for _ in 0..3 {
+        let task = waiting_capture(&client, &server).await;
+        assert!(
+            pins.pin(&task, "https://three.test".into(), 8, false, None)
+                .await
+        );
+        batch.push(task);
+    }
+    assert!(held(&prompt));
+    assert_eq!(
+        batch.iter().map(held).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    let second = waiting_capture(&client, &server).await;
+    assert!(
+        pins.pin(&second, "https://three.test".into(), 8, true, None)
+            .await
+    );
+    assert!(held(&prompt) && held(&second) && !held(&batch[2]));
+}
+
+// A caught download reserves its prompt's place before the browser pauses it
+// and before the verification GET, so a capture beyond the caps is refused
+// before either. A place counts like a waiting prompt, the capture's own pin
+// uses it, and the extension's place expires.
+#[tokio::test]
+async fn prompt_places_are_reserved_before_the_pause_and_the_get() {
+    let server = TestServer::new(64 * 1024, "normal");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let pins = prompt_pins::PromptPins::default();
+    let site = "https://one.test";
+    let later = Some(std::time::Instant::now() + Duration::from_secs(60));
+
+    // An origin limit of 8 leaves room for two prompts.
+    assert!(pins.reserve("a:0", site, 8, later).await);
+    assert!(pins.reserve("b:0", site, 8, None).await);
+    assert!(
+        !pins.reserve("c:0", site, 8, None).await,
+        "refused before any request"
+    );
+    assert!(
+        pins.reserve("a:0", site, 8, None).await,
+        "the app keeps the extension's place"
+    );
+
+    let unreserved = waiting_capture(&client, &server).await;
+    assert!(!pins.pin(&unreserved, site.into(), 8, true, None).await);
+    let a = waiting_capture(&client, &server).await;
+    assert!(pins.pin(&a, site.into(), 8, true, Some("a:0")).await);
+    assert!(
+        !pins.reserve("c:0", site, 8, None).await,
+        "a pinned prompt still counts"
+    );
+
+    // A released place, or an expired one, frees its room.
+    pins.release("b:0");
+    assert!(
+        pins.reserve("c:0", site, 8, Some(std::time::Instant::now()))
+            .await
+    );
+    assert!(
+        pins.reserve("d:0", site, 8, None).await,
+        "the expired place no longer counts"
+    );
+    assert!(!pins.reserve("e:0", site, 8, None).await);
+}
+
+// A place is reserved for the site the capture asked, but a redirect can hand
+// the verified response, and its permit, to another site. The pin counts
+// against the site that answered, so redirected prompts never hold all of its
+// permits.
+#[tokio::test]
+async fn a_redirected_capture_fits_the_caps_of_the_site_that_answered() {
+    let server = TestServer::new(64 * 1024, "normal");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let pins = prompt_pins::PromptPins::default();
+    let (asked, answered) = ("https://downloads.test", "https://cdn.test");
+
+    // An origin limit of 4 leaves room for one prompt per site.
+    let first = waiting_capture(&client, &server).await;
+    assert!(pins.reserve("a:0", asked, 4, None).await);
+    assert!(
+        pins.pin(&first, answered.into(), 4, true, Some("a:0"))
+            .await
+    );
+    let second = waiting_capture(&client, &server).await;
+    assert!(
+        pins.reserve("b:0", asked, 4, None).await,
+        "the asked site holds nothing"
+    );
+    assert!(
+        !pins
+            .pin(&second, answered.into(), 4, true, Some("b:0"))
+            .await,
+        "the answering site's share is full"
+    );
+}
+
+// 204 is a success status with no file. The first response must refuse it
+// instead of publishing an empty file.
+#[tokio::test]
+async fn a_no_content_first_response_is_rejected() {
+    let server = TestServer::new(1024, "no-content");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    for open in [true, false] {
+        let result = DownloadManager::first_response(&client, &server.url, None, None, open).await;
+        assert!(
+            matches!(result, Err(EngineError::Http(StatusCode::NO_CONTENT))),
+            "open: {open}"
+        );
+    }
+}
+
+// A manual start sends one GET. A 206 to `bytes=0-` both probes the file and
+// becomes worker 0's stream; a server that ignores ranges serves the whole file
+// on that same response.
+#[tokio::test]
+async fn a_fresh_start_streams_its_probe_response_as_the_first_range() {
+    let total = 4 * 1024 * 1024;
+    for (mode, splits) in [("normal", true), ("ignore", false)] {
+        let server = TestServer::new(total, mode);
+        let client = download_client_builder().no_proxy().build().unwrap();
+        let (probe, primary) =
+            DownloadManager::first_response(&client, &server.url, None, None, true)
+                .await
+                .unwrap();
+        assert_eq!(probe.accepts_ranges, splits, "{mode}");
+        assert_eq!(probe.total_bytes, Some(total), "{mode}");
+        let primary = primary.expect("the probe response is kept open");
+        assert_eq!(primary.proven, splits, "{mode}");
+        let task = task();
+        *task.prefetched.lock().unwrap() = Some(primary);
+        let dir = std::env::temp_dir().join(format!("fetchrail-first-{}", Uuid::new_v4()));
+        let ranges = split_ranges(total, if splits { 4 } else { 1 });
+        prepare_parts(&dir, &probe, &ranges).await.unwrap();
+        let segments = segment_counters(&dir, &ranges).await.unwrap();
+        DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task,
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &segments,
+            &probe,
+        )
+        .await
+        .unwrap();
+        verify_parts(&dir, &segments).await;
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests[0], (0, total - 1), "{mode}");
+        assert_eq!(
+            requests.len(),
+            if splits { 4 } else { 1 },
+            "{mode}: {requests:?}"
+        );
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
+// A chunked first response that runs past its Content-Range must not complete
+// the file with only the advertised prefix, even with one range and no hash.
+#[tokio::test]
+async fn an_overlong_first_response_fails_instead_of_completing() {
+    let total = 1024 * 1024;
+    let server = TestServer::new(total, "overlong");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let (probe, primary) = DownloadManager::first_response(&client, &server.url, None, None, true)
+        .await
+        .unwrap();
+    let task = task();
+    *task.prefetched.lock().unwrap() = primary;
+    let dir = std::env::temp_dir().join(format!("fetchrail-overlong-{}", Uuid::new_v4()));
+    let ranges = split_ranges(total, 1);
+    prepare_parts(&dir, &probe, &ranges).await.unwrap();
+    let segments = segment_counters(&dir, &ranges).await.unwrap();
+    let result = DownloadManager::download_ranges(
+        &client,
+        &RateLimiter::new(0),
+        &task,
+        &CancellationToken::new(),
+        &server.url,
+        &dir,
+        &segments,
+        &probe,
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "an overlong body must not complete: {result:?}"
+    );
+    let resume_probe = DownloadManager::probe_with_client(&client, &server.url, None, None)
+        .await
+        .unwrap();
+    prepare_parts(&dir, &resume_probe, &ranges).await.unwrap();
+    let resumed = segment_counters(&dir, &ranges).await.unwrap();
+    assert!(resumed[0].downloaded.load(Ordering::Relaxed) < total);
+    assert!(
+        DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task,
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &resumed,
+            &resume_probe,
+        )
+        .await
+        .is_err(),
+        "Resume must reject the same overlong response"
+    );
+    fs::remove_dir_all(dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_start_falls_back_to_bounded_ranges() {
+    let total = 1024 * 1024;
+    let server = TestServer::new(total, "bounded-only");
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let (probe, primary) = DownloadManager::first_or_head(
+        &client,
+        &server.url,
+        None,
+        Arc::new(crate::health::Health::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probe.total_bytes, Some(total));
+    assert!(probe.accepts_ranges);
+    assert!(primary.is_none());
+    let dir = std::env::temp_dir().join(format!("fetchrail-bounded-{}", Uuid::new_v4()));
+    let ranges = split_ranges(total, 1);
+    prepare_parts(&dir, &probe, &ranges).await.unwrap();
+    let segments = segment_counters(&dir, &ranges).await.unwrap();
+    DownloadManager::download_ranges(
+        &client,
+        &RateLimiter::new(0),
+        &task(),
+        &CancellationToken::new(),
+        &server.url,
+        &dir,
+        &segments,
+        &probe,
+    )
+    .await
+    .unwrap();
+    verify_parts(&dir, &segments).await;
+    fs::remove_dir_all(dir).await.unwrap();
+}
+
+// kernel.org's shape: a known length and an old Last-Modified, with no ETag and
+// no Content-Disposition. The date is a strong validator, so the file splits,
+// and every range repeats the date and exact Content-Range checks.
+#[tokio::test]
+async fn an_old_last_modified_date_splits_and_rejects_a_changed_range() {
+    let total = 4 * 1024 * 1024;
+    for (mode, intact) in [("lastmod", true), ("lastmod-changed", false)] {
+        let server = TestServer::new(total, mode);
+        let client = download_client_builder().no_proxy().build().unwrap();
+        let probe = DownloadManager::probe_with_client(&client, &server.url, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.validator,
+            Some("Mon, 01 Jan 2024 00:00:00 GMT".into())
+        );
+        assert!(probe.accepts_ranges, "{mode}");
+        assert_eq!(probe.total_bytes, Some(total));
+        let dir = std::env::temp_dir().join(format!("fetchrail-lastmod-{}", Uuid::new_v4()));
+        let ranges = split_ranges(total, 4);
+        prepare_parts(&dir, &probe, &ranges).await.unwrap();
+        let segments = segment_counters(&dir, &ranges).await.unwrap();
+        let result = DownloadManager::download_ranges(
+            &client,
+            &RateLimiter::new(0),
+            &task(),
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &segments,
+            &probe,
+        )
+        .await;
+        if intact {
+            result.unwrap();
             verify_parts(&dir, &segments).await;
-            fs::remove_dir_all(dir).await.unwrap();
         } else {
-            let (response, _origin, _global) = prefetched.expect(mode);
-            let bytes = response.bytes().await.unwrap();
-            assert_eq!(bytes.len() as u64, total, "{mode}");
-            assert!(bytes.iter().all(|&byte| byte == 0x5a), "{mode}");
+            assert!(
+                matches!(
+                    result,
+                    Err(EngineError::Observed(
+                        crate::health::Cause::SourceChanged,
+                        _
+                    ))
+                ),
+                "A range with a different Last-Modified is a different file"
+            );
         }
+        fs::remove_dir_all(dir).await.unwrap();
     }
 }
 
@@ -1027,26 +1543,6 @@ async fn changed_get_metadata_does_not_inherit_the_heads_length_or_name() {
     assert_eq!(probe.validator, Some("\"fixture\"".into()));
     assert!(probe.accepts_ranges);
     assert_eq!(probe.suggested_file_name, None);
-}
-
-#[tokio::test]
-async fn optional_filename_probe_is_bounded_and_cannot_mix_representations() {
-    for mode in ["probe-filename-slow", "probe-filename-changed"] {
-        let total = 1024 * 1024;
-        let server = TestServer::new(total, mode);
-        let client = download_client_builder().no_proxy().build().unwrap();
-        let probe = tokio::time::timeout(
-            Duration::from_secs(2),
-            DownloadManager::probe_with_client(&client, &server.url, None, None),
-        )
-        .await
-        .expect("An optional filename must not hold up the transfer")
-        .unwrap();
-        assert_eq!(probe.total_bytes, Some(total));
-        assert_eq!(probe.validator, Some("\"fixture\"".into()));
-        assert!(probe.accepts_ranges);
-        assert_eq!(probe.suggested_file_name, None);
-    }
 }
 
 #[tokio::test]
@@ -1183,8 +1679,13 @@ async fn rejected_cached_route_replays_the_original_route_with_the_same_range_id
 }
 
 #[tokio::test]
-async fn shared_http2_failures_keep_validated_prefixes_and_the_three_attempt_budget() {
-    for (mode, failures) in [("h2-reset-once", 1), ("h2-reset-always", 3)] {
+async fn shared_http2_failures_keep_validated_prefixes_and_the_range_attempt_budget() {
+    // In the "always" mode every range fails together and none completes, so
+    // nothing is requeued.
+    for (mode, failures) in [
+        ("h2-reset-once", 1),
+        ("h2-reset-always", RANGE_ATTEMPTS as u64),
+    ] {
         let total = 128 * 1024 * 1024;
         let server = TestServer::new(total, mode);
         let (dir, _, mut probe) = parts(total, 16).await;
@@ -1290,7 +1791,9 @@ async fn shared_http2_failures_keep_validated_prefixes_and_the_three_attempt_bud
             .iter()
             .all(|group| group["active"] == 16));
         let requests = server.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), if failures == 1 { 32 } else { 48 });
+        // Each range makes one request per failure, plus the one that completes.
+        let per_range = if failures == 1 { 2 } else { failures as usize };
+        assert_eq!(requests.len(), 16 * per_range);
         let data = fs::read(dir.join("0.part")).await.unwrap();
         assert_eq!(data.len() as u64, total);
         if failures == 1 {
@@ -1301,7 +1804,7 @@ async fn shared_http2_failures_keep_validated_prefixes_and_the_three_attempt_bud
                 .iter()
                 .filter(|(_, end)| *end == segment.range.end)
                 .collect();
-            assert_eq!(visits.len(), if failures == 1 { 2 } else { 3 });
+            assert_eq!(visits.len(), per_range);
             assert_eq!(visits[0].0, segment.range.start);
             for pair in visits.windows(2) {
                 assert!(pair[0].0 < pair[1].0 && pair[1].0 <= segment.range.end);
@@ -2126,6 +2629,138 @@ async fn weak_transport_recovers_while_healthy_ranges_continue() {
     fs::remove_dir_all(dir).await.unwrap();
 }
 
+// One range keeps failing while the others complete, or are still advancing
+// (slow). Instead of failing the whole file when its attempts run out, the
+// range goes back on the queue and resumes; a range that never recovers still
+// fails after a bounded number of requests.
+#[tokio::test]
+async fn an_exhausted_range_is_requeued_while_healthy_ranges_complete() {
+    let total = 4 * 1024 * 1024;
+    for (mode, requests) in [
+        ("flaky-range", 7),
+        ("flaky-range-slow", 7),
+        ("dead-range", RANGE_ATTEMPTS * (1 + MAX_REQUEUES as usize)),
+    ] {
+        let server = TestServer::new(total, mode);
+        let (dir, segments, probe) = parts(total, 4).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            DownloadManager::download_ranges(
+                &download_client_builder().no_proxy().build().unwrap(),
+                &RateLimiter::new(0),
+                &task(),
+                &CancellationToken::new(),
+                &server.url,
+                &dir,
+                &segments,
+                &probe,
+            ),
+        )
+        .await
+        .expect("A failing range must recover or fail within its bounded budget");
+        if mode.starts_with("flaky-range") {
+            result.unwrap();
+            verify_parts(&dir, &segments).await;
+        } else {
+            assert!(
+                matches!(result, Err(EngineError::RetryAfter { .. })),
+                "{result:?}"
+            );
+        }
+        let second = segments[1].range;
+        let attempts = server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(start, _)| (second.start..=second.end).contains(start))
+            .count();
+        assert_eq!(attempts, requests, "{mode}");
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
+// A connection that goes silent is replaced after BODY_STALL instead of
+// waiting for the 30-second read timeout, and resumes from its saved offset.
+#[tokio::test]
+async fn a_silent_connection_is_replaced_before_the_read_timeout() {
+    let total = 1024 * 1024;
+    let server = TestServer::new(total, "weak");
+    let (dir, segments, probe) = parts(total, 1).await;
+    let started = Instant::now();
+    DownloadManager::download_ranges(
+        &download_client_builder().no_proxy().build().unwrap(),
+        &RateLimiter::new(0),
+        &task(),
+        &CancellationToken::new(),
+        &server.url,
+        &dir,
+        &segments,
+        &probe,
+    )
+    .await
+    .unwrap();
+    verify_parts(&dir, &segments).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        *server.requests.lock().unwrap(),
+        [(0, total - 1), (1024, total - 1)]
+    );
+    fs::remove_dir_all(dir).await.unwrap();
+}
+
+// A single stream whose file has an identity continues an interrupted body
+// with a validated range instead of starting over. A server that then ignores
+// the range restarts the file on that same response.
+#[tokio::test]
+async fn an_interrupted_single_stream_continues_with_a_validated_range() {
+    let total = 1024 * 1024;
+    for (mode, validator) in [
+        ("drop", "\"fixture\""),
+        ("lastmod-drop", "Mon, 01 Jan 2024 00:00:00 GMT"),
+        ("drop-ignore", "\"fixture\""),
+    ] {
+        let server = TestServer::new(total, mode);
+        let (dir, segments, mut probe) = parts(total, 1).await;
+        probe.accepts_ranges = false;
+        probe.validator = Some(validator.into());
+        DownloadManager::download_ranges(
+            &download_client_builder().no_proxy().build().unwrap(),
+            &RateLimiter::new(0),
+            &task(),
+            &CancellationToken::new(),
+            &server.url,
+            &dir,
+            &segments,
+            &probe,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        verify_parts(&dir, &segments).await;
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{mode}: {requests:?}");
+        assert_eq!(requests[0], (0, total - 1), "{mode}");
+        assert!(requests[1].0 > 0, "{mode}: continue from the saved offset");
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
+#[test]
+fn retry_backoff_grows_with_jitter_and_stays_capped() {
+    let first = retry_backoff(0);
+    assert!(first >= Duration::from_millis(500) && first < Duration::from_millis(756));
+    let fourth = retry_backoff(3);
+    assert!(fourth >= Duration::from_secs(4) && fourth < Duration::from_millis(4256));
+    for attempt in [5, 7, 64, usize::MAX] {
+        let delay = retry_backoff(attempt);
+        assert!(delay >= Duration::from_secs(10) && delay < Duration::from_millis(10_256));
+    }
+}
+
 #[tokio::test]
 async fn shared_host_pause_does_not_renew_healthy_transports() {
     let total = 32 * 1024 * 1024;
@@ -2394,9 +3029,10 @@ async fn single_stream_retries_restart_and_unknown_lengths_complete() {
     let total = 512 * 1024;
     let client = Client::builder().no_proxy().build().unwrap();
     let limiter = RateLimiter::new(0);
+    // A validated, interrupted single stream continues instead; see
+    // an_interrupted_single_stream_continues_with_a_validated_range.
     for (mode, ranges, validated) in [
         ("retry", false, true),
-        ("drop", false, true),
         ("unknown", false, true),
         ("drop", true, false),
     ] {

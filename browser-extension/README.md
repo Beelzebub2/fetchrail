@@ -76,9 +76,11 @@ The companion needs one reload to pick up its new `webRequest` permission. Optio
 
 **Catch browser downloads** is enabled by default. Turn it off at the bottom of the companion when you want downloads to remain in the browser.
 
-To control which downloads are intercepted, open **Options → Automatic capture rules**. Add websites (one hostname per line), excluded file extensions, or a minimum file size in MiB. Excluding a website covers that hostname and its subdomains, and matches both the download server and the referring website when the browser provides it. Files with an unknown size stay in the browser when a minimum size is set. Leaving all fields empty retains the original automatic capture behavior.
+To control which downloads are intercepted, open **Options → Automatic capture rules**. Add websites (one hostname per line), excluded file extensions, or a minimum file size in MiB. Excluding a website covers that hostname and its subdomains, and matches the download server, any server it redirects to, and the referring website when the browser provides it. Files with an unknown size stay in the browser when a minimum size is set. Leaving all fields empty retains the original automatic capture behavior.
 
 These rules affect *automatic* interception only. Downloads you explicitly select in the companion's page picker or a browser batch still proceed as requested. Excluded downloads are not paused or cancelled by Fetchrail.
+
+**Browser capture** in the companion shows how many browser downloads Fetchrail tried to take over, how many it took, and why the others stayed in the browser: for example, capture turned off, a matching rule, a link created by the page, or a file that finished first. **Export diagnostics** includes these counts. They contain no URLs or filenames, and private-window downloads are not counted. Downloads still waiting for their first bytes, and downloads already left in the browser, are remembered across background-worker restarts for the rest of the browser session.
 
 For an eligible browser download, the companion:
 
@@ -87,7 +89,7 @@ For an eligible browser download, the companion:
 3. Stages a non-runnable app record, confirms terminal browser cancellation and durably commits ownership and the intended start/confirmation action.
 4. Opens **Download file info** so you can confirm the category, folder, and filename. Further captures join that window: select a file to review its details, then use **Start downloads**, **Download later**, or **Cancel all** for the group.
 
-Caught transfers wait paused for that confirmation. Closing the window cancels its pending files; files already started elsewhere are preserved. A new arrival while a group action is running stays pending for review.
+Caught transfers wait paused for that confirmation. Each keeps the connection Fetchrail verified, so a single-use link is not requested twice. To keep other downloads from the same website moving, waiting files use at most a quarter of **Maximum simultaneous HTTP requests per website** (rounded up, and never all of them, so at a limit of 1 caught files stay in the browser) and at most 16 requests in total. When that share is full, a newly caught file continues in the browser instead, and the companion shows why. Closing the window cancels its pending files; files already started elsewhere are preserved. A new arrival while a group action is running stays pending for review.
 
 You can click several download links without waiting for confirmation. Each file has its own handoff and recovery intent, so a slow app startup or verification does not leave subsequent browser transfers running. Chromium also defers its filename decision until that file's handoff resolves, preventing small files from completing between capture and cancellation; browser fallback releases the decision without changing the filename. Firefox waits for body readiness and polls more frequently during the first second; files that complete before capture stay in the browser.
 
@@ -103,7 +105,7 @@ The same HTTP(S) handoff works across sites; it does not require a site-specific
 
 Session support is off until explicitly enabled. POST bodies, blob/data files, protected streams and credentials hidden by the browser cannot be replayed. One-time links can fail verification or expire before a scheduled start; those transfers remain in the browser or require reopening their download page. The batch follows clear download controls; it cannot infer arbitrary site-specific buttons or bypass login/CAPTCHA steps.
 
-Verification compares available size, MIME and strong entity tags and retains the qualified response. Empty and unknown-length responses are supported with stable identity. Encoded responses or responses without sufficient identity remain in the browser with an explanation. Restarting or pausing a single-use response can still require a fresh link. Page scanning includes supported current media sources and permitted frames, preserves navigation fragments, and discloses truncation at 1,000 items; it does not support protected streaming formats.
+Verification compares available size, MIME and the file's identity (a strong entity tag, or a `Last-Modified` date at least a minute old) and keeps the qualified response streaming as the first connection. Empty and unknown-length responses are supported with stable identity. Encoded responses or responses without sufficient identity remain in the browser with an explanation. Restarting or pausing a single-use response can still require a fresh link. Page scanning includes supported current media sources and permitted frames, preserves navigation fragments, and discloses truncation at 1,000 items; it does not support protected streaming formats.
 
 ## Reliability qualification
 

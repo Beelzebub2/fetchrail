@@ -860,13 +860,22 @@ sourcePicker.addEventListener("change", () => { tabId = Number(sourcePicker.valu
 void refreshSourcePages().catch(() => {});
 const recovery = document.createElement("section"); recovery.className = "capture-recovery batch-card"; recovery.setAttribute("aria-label", "Browser capture recovery");
 $("#desktop-requests").after(recovery);
+const captureReasons = { BROWSER_COMPLETE: "File and history preserved", COMMITTED: "Handoff completed", STAGE_REJECTED: "The app could not verify this file", PROMPTS_FULL: "Too many files were waiting for confirmation", SESSION_PERMISSION_REQUIRED: "Browser session access needs permission", SESSION_UNAVAILABLE: "A matching signed-in request was unavailable", CANCEL_UNCONFIRMED: "Browser cancellation needs checking", BROWSER_CHANGED: "The browser download changed", UNSUPPORTED_METHOD: "This form download needs the browser", STORAGE_UNAVAILABLE: "Recovery storage is unavailable",
+  AUTOMATIC_OFF: "Catch browser downloads is off", EXCLUDED_SITE: "Website excluded by a capture rule", EXCLUDED_TYPE: "File type excluded by a capture rule", BELOW_MINIMUM: "Smaller than the minimum size", UNKNOWN_SIZE: "Unknown size while a minimum size is set", NOT_HTTP: "Created by the page (blob or data link)", PAUSED_IN_BROWSER: "Paused in the browser first", ENDED_IN_BROWSER: "Finished or stopped before capture", UNSAFE_IN_BROWSER: "Not marked safe by the browser", OTHER_EXTENSION: "Started by another extension", NO_DATA: "No data arrived within 5 minutes", ALREADY_PENDING: "Already has a pending handoff", TRANSPORT: "Fetchrail could not be reached", TRANSPORT_TIMEOUT: "Fetchrail did not reply", UPGRADE_REQUIRED: "Fetchrail needs an update" };
 function renderRecovery(state) {
   recovery.replaceChildren();
-  if (!state.handoffs.length && !state.outcomes.length) return;
+  const pickup = state.pickup, kept = Object.entries(pickup?.kept ?? {}).sort((a, b) => b[1] - a[1]);
+  if (!state.handoffs.length && !state.outcomes.length && !pickup?.attempted && !kept.length) return;
   const heading = document.createElement("h3"); heading.textContent = "Browser capture"; recovery.append(heading);
+  if (pickup?.attempted || kept.length) {
+    const summary = document.createElement("p");
+    summary.textContent = `Fetchrail took over ${pickup.accepted} of ${pickup.attempted} browser downloads it tried.`
+      + (kept.length ? " Left in the browser: " + kept.slice(0, 5).map(([code, count]) => `${captureReasons[code] ?? code} (${count})`).join(", ") + "." : "");
+    recovery.append(summary);
+  }
   const exportButton = document.createElement("button"); exportButton.textContent = "Export diagnostics";
   exportButton.addEventListener("click", () => {
-    const data = { version: 1, outcomes: state.outcomes.map(({state,code,time}) => ({state,code,time})), handoffs: state.handoffs.map(({phase,incognito}) => ({phase,private:!!incognito})) };
+    const data = { version: 1, outcomes: state.outcomes.map(({state,code,time}) => ({state,code,time})), handoffs: state.handoffs.map(({phase,incognito}) => ({phase,private:!!incognito})), pickup };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)], {type:"application/json"}));
     const link = document.createElement("a"); link.href = url; link.download = "fetchrail-browser-diagnostics.json"; link.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
   }); recovery.append(exportButton);
@@ -881,8 +890,7 @@ function renderRecovery(state) {
     recovery.append(row);
   }
   for (const outcome of state.outcomes.slice(0,8)) {
-    const reasons = { BROWSER_COMPLETE: "File and history preserved", COMMITTED: "Handoff completed", STAGE_REJECTED: "The app could not verify this file", SESSION_PERMISSION_REQUIRED: "Browser session access needs permission", SESSION_UNAVAILABLE: "A matching signed-in request was unavailable", CANCEL_UNCONFIRMED: "Browser cancellation needs checking", BROWSER_CHANGED: "The browser download changed", UNSUPPORTED_METHOD: "This form download needs the browser", STORAGE_UNAVAILABLE: "Recovery storage is unavailable" };
-    const row = document.createElement("p"); row.textContent = ({ accepted: "Accepted by Fetchrail", browser: "Continues in the browser", rejected: "Submission rejected", recovery: "Recovery required" }[outcome.state] ?? outcome.state) + " · " + (reasons[outcome.code] ?? (outcome.state === "accepted" ? "Handoff completed" : "Review this transfer in its browser window")) + " ";
+    const row = document.createElement("p"); row.textContent = ({ accepted: "Accepted by Fetchrail", browser: "Continues in the browser", rejected: "Submission rejected", recovery: "Recovery required" }[outcome.state] ?? outcome.state) + " · " + (captureReasons[outcome.code] ??(outcome.state === "accepted" ? "Handoff completed" : "Review this transfer in its browser window")) + " ";
     if (outcome.state !== "recovery") { const dismiss = document.createElement("button"); dismiss.textContent = "Dismiss"; dismiss.addEventListener("click", async () => { await request("dismissOutcome", { id: outcome.id }); await refresh(); }); row.append(dismiss); }
     recovery.append(row);
   }

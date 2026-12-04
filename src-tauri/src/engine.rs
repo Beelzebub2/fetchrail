@@ -30,7 +30,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 mod browser_ranges;
+mod grow;
 mod mirrors;
+mod prompt_pins;
 mod remote_download;
 mod remote_transport;
 #[cfg(feature = "test-tools")]
@@ -85,14 +87,41 @@ const DOWNLOAD_EVENT: &str = "fetchrail://download-updated";
 const SETTINGS_EVENT: &str = "fetchrail://settings-updated";
 const STATE_FILE: &str = "downloads.json";
 const SETTINGS_FILE: &str = "settings.json";
+
+pub(crate) fn closed_app_has_prompt_room(data_dir: &Path) -> bool {
+    let path = data_dir.join(SETTINGS_FILE);
+    match std::fs::read(path) {
+        Ok(bytes) => crate::state_store::decode(&bytes)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<DownloadSettings>(&bytes).ok())
+            .is_some_and(|settings| settings.normalized().max_requests_per_origin > 1),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
 const QUEUES_FILE: &str = "queues.json";
 const QUEUES_EVENT: &str = "fetchrail://queues-updated";
 const REMOVED_EVENT: &str = "fetchrail://download-removed";
 const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+/// The refusal of a capture whose prompt would exceed the waiting-prompt caps.
+pub(crate) const PROMPTS_FULL: &str =
+    "Too many files are waiting for confirmation. This one continues in the browser.";
+/// A body silent this long is replaced like a slow peer, well before the read timeout.
+const BODY_STALL: Duration = Duration::from_secs(15);
+
+/// Test builds can time transport alone: FETCHRAIL_TEST_RECEIVE_MODE=memory in a test root.
+fn transport_only_diagnostics() -> bool {
+    cfg!(feature = "test-tools")
+        && crate::platform::test_root().is_ok_and(|root| root.is_some())
+        && std::env::var("FETCHRAIL_TEST_RECEIVE_MODE").is_ok_and(|v| v == "memory")
+}
+
+/// Attempts per range before it goes back on the queue.
+const RANGE_ATTEMPTS: usize = 5;
+/// How often an exhausted range goes back on the queue while other ranges are healthy.
+const MAX_REQUEUES: u8 = 2;
 const QUEUED_RANGE_BYTES: u64 = 64 * 1024 * 1024;
-const FILENAME_PROBE_BUDGET: Duration = Duration::from_secs(1);
 
 fn initial_checkpoint_interval(index: usize, workers: usize, range_bytes: u64) -> Duration {
     if range_bytes < 64 * 1024 * 1024 {
@@ -166,9 +195,10 @@ fn validated_http_proxy(config: &NetworkProxy) -> Result<Option<reqwest::Proxy>,
         .transpose()
 }
 
+const GLOBAL_REQUESTS: usize = 64;
 fn global_budget() -> &'static tokio::sync::Semaphore {
     static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    BUDGET.get_or_init(|| tokio::sync::Semaphore::new(64))
+    BUDGET.get_or_init(|| tokio::sync::Semaphore::new(GLOBAL_REQUESTS))
 }
 
 type Origins = Mutex<HashMap<String, Arc<crate::network::OriginGate>>>;
@@ -219,6 +249,7 @@ async fn send_admitted(
         cancel,
         0,
         health,
+        None,
         #[cfg(feature = "test-tools")]
         trace,
     )
@@ -231,6 +262,7 @@ async fn send_admitted_with_pool(
     cancel: &CancellationToken,
     pool_index: usize,
     health: Option<&crate::health::Health>,
+    prompt: Option<(&DownloadManager, &str)>,
     #[cfg(feature = "test-tools")] trace: Option<&trace::Trace>,
 ) -> EngineResult<(
     reqwest::Response,
@@ -296,6 +328,15 @@ async fn send_admitted_with_pool(
             .ok_or_else(|| EngineError::Message("HTTP redirect has no valid Location.".into()))?;
         let next = url.join(next)?;
         request = replay;
+        if url.origin() != next.origin() {
+            if let Some((manager, key)) = prompt {
+                if matches!(next.scheme(), "http" | "https")
+                    && !manager.reserve_prompt_for_url(key, &next, true).await
+                {
+                    return Err(EngineError::Message(PROMPTS_FULL.into()));
+                }
+            }
+        }
         if url.origin() != next.origin() || (url.scheme() == "https" && next.scheme() == "http") {
             for name in [
                 header::COOKIE,
@@ -329,6 +370,15 @@ pub(crate) fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Dur
             .unwrap_or_default()
     };
     Some(duration.max(Duration::from_millis(250)))
+}
+
+/// Exponential delay before retry `attempt` (0-based), with up to 255 ms of
+/// jitter so connections that failed together do not retry together. Capped
+/// at 10 s so a long mirror budget never sleeps for minutes.
+fn retry_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(
+        (500u64 << attempt.min(5)).min(10_000) + u64::from(Uuid::new_v4().as_bytes()[0]),
+    )
 }
 
 fn validate_transfer_encoding(headers: &HeaderMap) -> EngineResult<()> {
@@ -488,9 +538,12 @@ pub(crate) struct ProbeResult {
     total_bytes: Option<u64>,
     accepts_ranges: bool,
     pub(crate) suggested_file_name: Option<String>,
-    validator: Option<StrongEtag>,
+    validator: Option<Validator>,
     final_url: Option<Url>,
 }
+
+/// How long a manual start's first GET may take before a HEAD asks too.
+const HEAD_AFTER: Duration = Duration::from_millis(250);
 
 type VerifiedResponse = (
     reqwest::Response,
@@ -566,16 +619,38 @@ impl SlowProgress {
     }
 }
 
-/// Dates are deliberately excluded: second-resolution timestamps cannot prove byte identity.
+/// A strong ETag (stored quoted) or, under RFC 9110 §8.8.2.2 and Chrome's
+/// `HasStrongValidators`, a Last-Modified date at least 60 s older than the
+/// response Date (stored as the HTTP-date, never quoted). A date proves less
+/// than an ETag, so every range response repeats the comparison and the exact
+/// Content-Range checks instead of trusting a date-based If-Range.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub(crate) struct StrongEtag(String);
-impl StrongEtag {
+pub(crate) struct Validator(String);
+impl Validator {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+    fn is_etag(&self) -> bool {
+        self.0.starts_with('"')
+    }
+    /// Only an entity tag is sent as If-Range; some servers mishandle date-based
+    /// If-Range by answering 200 and would silently disable ranges.
+    pub(crate) fn if_range(&self) -> Option<&str> {
+        self.is_etag().then_some(self.as_str())
+    }
+    /// Compare like with like, so one edge adding an ETag cannot hide or fake a change.
+    pub(crate) fn matches(&self, headers: &HeaderMap) -> bool {
+        if self.is_etag() {
+            strong_etag(headers).as_ref() == Some(self)
+        } else {
+            http_date(headers, header::LAST_MODIFIED).is_some_and(|value| {
+                DateTime::parse_from_rfc2822(&self.0).is_ok_and(|saved| saved == value)
+            })
+        }
+    }
 }
-impl From<&str> for StrongEtag {
+impl From<&str> for Validator {
     fn from(value: &str) -> Self {
         Self(value.into())
     }
@@ -591,7 +666,7 @@ struct ByteRange {
 struct PartManifest {
     total_bytes: Option<u64>,
     ranges: Vec<ByteRange>,
-    validator: Option<StrongEtag>,
+    validator: Option<Validator>,
     #[serde(default)]
     version: u8,
     #[serde(default)]
@@ -617,10 +692,19 @@ struct MergeCheckpoint {
     identity: Option<FileIdentity>,
 }
 
-fn private_assembly_suffix(name: &str) -> String {
+/// Longest file name kept, in bytes. The hidden assembly name adds up to 107
+/// bytes to it, and file systems refuse any name longer than 255.
+const MAX_FILE_NAME_BYTES: usize = 140;
+
+fn short_extension(name: &str) -> Option<&str> {
     Path::new(name)
-        .extension()
-        .and_then(|extension| extension.to_str())
+        .extension()?
+        .to_str()
+        .filter(|extension| extension.len() <= 16)
+}
+
+fn private_assembly_suffix(name: &str) -> String {
+    short_extension(name)
         .map(|extension| format!(".fetchrail-part.{extension}"))
         .unwrap_or_else(|| ".fetchrail-part".into())
 }
@@ -786,20 +870,7 @@ fn remove_prepared_output(part_dir: &Path, record: &DownloadRecord) -> std::io::
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| std::io::Error::other("Prepared-output filename is invalid"))?;
-    let prefix = format!(".{}.{}.", safe_file_name(name), record.id);
-    let suffix = private_assembly_suffix(name);
-    let nonce = checkpoint
-        .file_name
-        .strip_prefix(&prefix)
-        .and_then(|value| {
-            value
-                .strip_suffix(&suffix)
-                .or_else(|| value.strip_suffix(".fetchrail-part"))
-        });
-    let owned_name = Path::new(&checkpoint.file_name).components().count() == 1
-        && nonce
-            .is_some_and(|value| Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value));
-    if !owned_name
+    if !owned_assembly_name(&checkpoint.file_name, name, record.id)
         || checkpoint.total != record.total_bytes.unwrap_or(record.downloaded_bytes)
         || checkpoint.expected_sha256 != record.expected_sha256
     {
@@ -861,6 +932,8 @@ fn remove_prepared_output(part_dir: &Path, record: &DownloadRecord) -> std::io::
 }
 
 async fn cleanup_prepared_output(part_dir: PathBuf, record: DownloadRecord) -> Result<(), String> {
+    // Without hard links the prepared output is the staging file itself: put it back first.
+    restore_moved_stage(&part_dir, record.id).await.map_err(|error| format!("Could not return the prepared output to staging: {error}. The download and recovery checkpoints were kept; resolve the error and retry."))?;
     tokio::task::spawn_blocking(move || remove_prepared_output(&part_dir, &record))
         .await
         .map_err(|_| "Prepared-output cleanup did not finish. The download and recovery checkpoints were kept; retry the operation.".to_string())?
@@ -1284,13 +1357,7 @@ async fn recover_verified_publication(
                 "Unpublished assembly checkpoint is damaged; staging was preserved.".into(),
             )
         })?;
-        let prefix = format!(".{}.{}.", safe_file_name(&record.file_name), record.id);
-        if !checkpoint.file_name.starts_with(&prefix)
-            || !(checkpoint.file_name.ends_with(".fetchrail-part")
-                || checkpoint
-                    .file_name
-                    .ends_with(&private_assembly_suffix(&record.file_name)))
-            || Path::new(&checkpoint.file_name).components().count() != 1
+        if !owned_assembly_name(&checkpoint.file_name, &record.file_name, record.id)
             || checkpoint.total != journal.total
             || checkpoint.fingerprint != journal.manifest_sha256
             || checkpoint.expected_sha256 != record.expected_sha256
@@ -1345,7 +1412,7 @@ async fn recover_verified_publication(
             .map_err(|e| EngineError::Message(e.to_string()))??,
         );
         journal.published = true;
-        write_json_atomic(&part_dir.join("publication.json"), &journal).await?;
+        write_staging_json(&part_dir.join("publication.json"), &journal).await?;
         // Recover the already-verified assembly without contacting an expired source URL.
     }
     if verified_file.is_none() {
@@ -1438,7 +1505,7 @@ struct DownloadTask {
     running: AtomicBool,
     request_context: Option<BrowserRequestContext>,
     browser_verification: Mutex<Option<ProbeResult>>,
-    prefetched: Mutex<Option<VerifiedResponse>>,
+    prefetched: Mutex<Option<grow::Primary>>,
     limiter: RateLimiter,
     performance: Mutex<Option<Arc<crate::performance::LivePolicy>>>,
     received_sha256: Mutex<Option<String>>,
@@ -1446,6 +1513,9 @@ struct DownloadTask {
     mirror_urls: Mutex<Vec<Url>>,
     qualified_mirrors: Mutex<Vec<mirrors::QualifiedMirror>>,
     tail_progress: tail::Progress,
+    /// Where this transfer's parts live. None: the app data folder, where
+    /// transfers started by older builds keep their parts.
+    staging_dir: Mutex<Option<PathBuf>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1461,6 +1531,8 @@ pub(crate) struct StoredDownload {
     browser_verification: Option<ProbeResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mirror_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging_dir: Option<PathBuf>,
 }
 
 impl DownloadTask {
@@ -1485,6 +1557,7 @@ impl DownloadTask {
             mirror_urls: Mutex::new(Vec::new()),
             qualified_mirrors: Mutex::new(Vec::new()),
             tail_progress: tail::Progress::default(),
+            staging_dir: Mutex::new(None),
             request_context,
             browser_verification: Mutex::new(None),
             prefetched: Mutex::new(None),
@@ -1554,7 +1627,10 @@ pub struct DownloadManager {
     minimize_to_tray: AtomicBool,
     limiter: RateLimiter,
     dispatch_lock: tokio::sync::Mutex<()>,
+    /// Wakes the scheduler when a download is added or resumed, or a slot frees.
+    dispatch_wake: tokio::sync::Notify,
     dispatch_suspended: AtomicBool,
+    prompt_pins: prompt_pins::PromptPins,
 }
 
 #[derive(Default)]
@@ -1690,7 +1766,7 @@ impl DownloadManager {
                 "Pause this download and wait for it to stop before updating its link.".into(),
             );
         }
-        let part_dir = self.part_dir(id);
+        let part_dir = self.part_dir(&task, id);
         if fs::try_exists(part_dir.join("publication.json"))
             .await
             .map_err(|e| e.to_string())?
@@ -1703,7 +1779,11 @@ impl DownloadManager {
         // A same ETag on a new URL proves nothing. Only a trusted end-to-end
         // checksum can authorize cross-URL reuse; rebind individual checkpointed
         // ranges after the replacement source has been probed on the next run.
-        let preserved = part_dir.with_file_name(format!("{id}.previous-source-{}", Uuid::new_v4()));
+        let preserved = part_dir.with_file_name(format!(
+            "{}.previous-source-{}",
+            part_dir.file_name().unwrap_or_default().to_string_lossy(),
+            Uuid::new_v4()
+        ));
         let moved = if reuse_verified_parts {
             false
         } else {
@@ -1738,6 +1818,7 @@ impl DownloadManager {
             id,
             Arc::new(DownloadTask {
                 health: task.health.clone(),
+                staging_dir: Mutex::new(task.staging_dir.lock().unwrap().clone()),
                 ..DownloadTask::new(record.clone(), None, self.analytics.prepare(), None)
             }),
         );
@@ -1763,6 +1844,7 @@ impl DownloadManager {
                 .cause(crate::health::Cause::SourceChanged);
         }
         self.emit_record(&record);
+        self.dispatch_wake.notify_one();
         Ok(record)
     }
 
@@ -1848,6 +1930,7 @@ impl DownloadManager {
 
         let mut task_map = HashMap::new();
         let mut recovered_publications = Vec::new();
+        let mut finished_stages = Vec::new();
         let state_path = data_dir.join(STATE_FILE);
         if let Some(records) = read_saved_json::<Vec<StoredDownload>>(&state_path)
             .await
@@ -1855,6 +1938,10 @@ impl DownloadManager {
         {
             for stored in records {
                 let mut record = stored.record;
+                let part_dir = stored
+                    .staging_dir
+                    .clone()
+                    .unwrap_or_else(|| parts_dir.join(record.id.to_string()));
                 if let (Some(torrent), Some(priorities)) =
                     (&mut record.torrent, stored.torrent_priorities)
                 {
@@ -1896,14 +1983,13 @@ impl DownloadManager {
                             .into(),
                     );
                 }
-                if record.torrent.is_none() {
-                    match recover_verified_publication(
-                        &parts_dir.join(record.id.to_string()),
-                        &mut record,
-                    )
-                    .await
-                    {
-                        Ok(Some(file)) => recovered_publications.push((record.id, file)),
+                if record.status == DownloadStatus::Completed {
+                    if record.torrent.is_none() && fs::symlink_metadata(&part_dir).await.is_ok() {
+                        finished_stages.push((record.clone(), part_dir.clone()));
+                    }
+                } else if record.torrent.is_none() {
+                    match recover_verified_publication(&part_dir, &mut record).await {
+                        Ok(Some(file)) => recovered_publications.push((part_dir.clone(), file)),
                         Ok(None) => (),
                         Err(error) => {
                             record.status = DownloadStatus::Failed;
@@ -1937,6 +2023,7 @@ impl DownloadManager {
                         .collect();
                 }
                 *task.browser_verification.lock().unwrap() = stored.browser_verification;
+                *task.staging_dir.lock().unwrap() = stored.staging_dir;
                 task_map.insert(id, Arc::new(task));
             }
         }
@@ -1978,8 +2065,10 @@ impl DownloadManager {
             minimize_to_tray: AtomicBool::new(settings.minimize_to_tray),
             limiter: RateLimiter::new(settings.speed_limit_bps),
             dispatch_lock: tokio::sync::Mutex::new(()),
+            dispatch_wake: tokio::sync::Notify::new(),
             bandwidth_broker: Mutex::new((Instant::now(), 0, (false, false), (0, 0))),
             dispatch_suspended: AtomicBool::new(false),
+            prompt_pins: Default::default(),
             settings: RwLock::new(settings),
             queues: RwLock::new(queues),
             data_dir,
@@ -2004,14 +2093,18 @@ impl DownloadManager {
             .persist_records()
             .await
             .map_err(|error| error.to_string())?;
-        if !recovered_publications.is_empty() {
+        if !recovered_publications.is_empty() || !finished_stages.is_empty() {
             manager
                 .acknowledge_catalog()
                 .await
                 .map_err(|e| e.to_string())?;
-            for (id, file) in recovered_publications {
+            for (part_dir, file) in recovered_publications {
                 drop(file);
-                let _ = fs::remove_dir_all(manager.part_dir(id)).await;
+                let _ = fs::remove_dir_all(&part_dir).await;
+                crate::staging::remove_leftovers(&part_dir).await;
+            }
+            for (record, part_dir) in finished_stages {
+                remove_finished_stage(&record, &part_dir).await;
             }
         }
         manager
@@ -3018,6 +3111,7 @@ impl DownloadManager {
         }
         self.register_analytics(&record).await;
         self.torrent_imports.write().await.remove(&id);
+        self.dispatch_wake.notify_one();
         let _ = self.acknowledge_torrent_offer(&offered_source, "imported");
         // The durable row is committed. Configuration failure must not turn success into a ghost job.
         if let Err(error) = self.apply_torrent_budget().await {
@@ -3917,6 +4011,7 @@ impl DownloadManager {
             }
             self.register_analytics(&record).await;
             self.emit_record(&record);
+            self.dispatch_wake.notify_one();
         }
         Ok(record)
     }
@@ -3964,6 +4059,7 @@ impl DownloadManager {
             self.register_analytics(record).await;
             self.emit_record(record);
         }
+        self.dispatch_wake.notify_one();
         Ok(result)
     }
 
@@ -4005,6 +4101,7 @@ impl DownloadManager {
         expected_mime: Option<&str>,
         expected_etag: Option<&str>,
         context: Option<&BrowserRequestContext>,
+        reservation: Option<&str>,
     ) -> Result<BrowserVerification, String> {
         let operation = self
             .operation_health
@@ -4019,6 +4116,7 @@ impl DownloadManager {
                     expected_etag,
                     context,
                     &operation.health,
+                    reservation,
                 )
                 .await;
             span.observe(&result);
@@ -4027,6 +4125,7 @@ impl DownloadManager {
         self.operation_health.finish(operation, result.is_err());
         result
     }
+    #[allow(clippy::too_many_arguments)]
     async fn validate_browser_download_observed(
         &self,
         url: &str,
@@ -4035,6 +4134,7 @@ impl DownloadManager {
         expected_etag: Option<&str>,
         context: Option<&BrowserRequestContext>,
         health: &crate::health::Health,
+        reservation: Option<&str>,
     ) -> Result<BrowserVerification, String> {
         // Verify a replayable GET before the extension gives up its browser transfer.
         let _headers = health.guard(crate::health::Phase::Headers);
@@ -4043,14 +4143,16 @@ impl DownloadManager {
         // Never probe and discard a single-use response body.
         let response = tokio::time::timeout(
             Duration::from_secs(15),
-            send_admitted(
+            send_admitted_with_pool(
                 &self.client,
                 self.client
                     .get(url)
                     .headers(context_headers(context).map_err(|e| e.to_string())?)
                     .header(ACCEPT_ENCODING, "identity"),
                 &cancel,
+                0,
                 Some(health),
+                reservation.map(|key| (self, key)),
                 #[cfg(feature = "test-tools")]
                 None,
             ),
@@ -4129,15 +4231,64 @@ impl DownloadManager {
         })
     }
 
+    /// Keeps a place for a browser capture's prompt under `key`, before the
+    /// browser pauses its download (`hold` false: the place expires) or before
+    /// the app's verification GET (`hold` true: until its pin). False when
+    /// waiting prompts already fill the caps for the URL's site.
+    pub(crate) async fn reserve_prompt(
+        &self,
+        key: &str,
+        url: &str,
+        hold: bool,
+    ) -> Result<bool, String> {
+        let url = Url::parse(url).map_err(|_| "Invalid download URL.".to_string())?;
+        Ok(self.reserve_prompt_for_url(key, &url, hold).await)
+    }
+
+    async fn reserve_prompt_for_url(&self, key: &str, url: &Url, hold: bool) -> bool {
+        let origin = url.origin().ascii_serialization();
+        let expires = (!hold).then(|| std::time::Instant::now() + prompt_pins::RESERVATION_TTL);
+        self.prompt_pins
+            .reserve(
+                key,
+                &origin,
+                ORIGIN_REQUEST_LIMIT.load(Ordering::Acquire),
+                expires,
+            )
+            .await
+    }
+
+    pub(crate) fn release_prompt(&self, key: &str) {
+        self.prompt_pins.release(key);
+    }
+
     pub(crate) async fn pin_browser_verification(
         &self,
         id: Uuid,
         verification: Option<BrowserVerification>,
+        prompt: bool,
+        reservation: Option<&str>,
     ) -> Result<(), String> {
         let task = self.task(id).await?;
         if let Some(verification) = verification {
+            let origin = verification.response.0.url().origin().ascii_serialization();
             *task.browser_verification.lock().unwrap() = Some(verification.probe);
-            *task.prefetched.lock().unwrap() = Some(verification.response);
+            *task.prefetched.lock().unwrap() =
+                Some(grow::Primary::new(verification.response, false));
+            let admitted = self
+                .prompt_pins
+                .pin(
+                    &task,
+                    origin,
+                    ORIGIN_REQUEST_LIMIT.load(Ordering::Acquire),
+                    prompt,
+                    reservation,
+                )
+                .await;
+            if !admitted {
+                drop(task.prefetched.lock().unwrap().take());
+                return Err(PROMPTS_FULL.into());
+            }
         }
         task.record
             .write()
@@ -4377,6 +4528,7 @@ impl DownloadManager {
         drop(persist);
         self.analytics.feature("resume");
         self.emit_record(&snapshot);
+        self.dispatch_wake.notify_one();
         Ok(snapshot)
     }
 
@@ -4453,7 +4605,7 @@ impl DownloadManager {
             if renamed || Path::new(&record.destination).parent() != Some(directory.as_path()) {
                 let destination = unique_destination(&directory, &name).await;
                 self.check_torrent_path(&destination).await?;
-                let part_dir = self.part_dir(id);
+                let part_dir = self.part_dir(&task, id);
                 if fs::try_exists(part_dir.join("publication.json"))
                     .await
                     .map_err(|error| {
@@ -4469,6 +4621,11 @@ impl DownloadManager {
                     if error.kind() != std::io::ErrorKind::NotFound {
                         return Err(format!("Could not retire the prepared-output checkpoint: {error}. The destination was kept; resolve the error and retry."));
                     }
+                }
+                crate::staging::remove_leftovers(&part_dir).await;
+                if let Some(folder) = Path::new(&record.destination).parent() {
+                    crate::staging::remove_leftovers(&folder.join(format!(".fetchrail-{id}")))
+                        .await;
                 }
                 record.file_name = destination
                     .file_name()
@@ -4513,7 +4670,7 @@ impl DownloadManager {
             return Err("Pause or cancel the download before removing it.".into());
         }
         let record = task.record.read().await.clone();
-        let part_dir = self.part_dir(id);
+        let part_dir = self.part_dir(&task, id);
         // Do this before discarding the only ownership proof. A failed cleanup
         // leaves both the history entry and checkpoints available for retry.
         cleanup_prepared_output(part_dir.clone(), record.clone()).await?;
@@ -4522,6 +4679,16 @@ impl DownloadManager {
                 return Err(format!("Could not remove staging files at {}: {error}. Retry removal after resolving the error.", part_dir.display()));
             }
         }
+        // Parts moved beside the file before the catalog recorded the move.
+        if let Some(beside) = Path::new(&record.destination)
+            .parent()
+            .map(|folder| folder.join(format!(".fetchrail-{id}")))
+            .filter(|beside| *beside != part_dir && record.torrent.is_none())
+        {
+            let _ = fs::remove_dir_all(&beside).await;
+            crate::staging::remove_leftovers(&beside).await;
+        }
+        crate::staging::remove_leftovers(&part_dir).await;
         if delete_file && record.status == DownloadStatus::Completed {
             if let Err(error) = fs::remove_file(&record.destination).await {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -5342,6 +5509,7 @@ impl DownloadManager {
             }
             // Shutdown/removal wait for terminal accounting as well as writers.
             task.running.store(false, Ordering::Release);
+            manager.dispatch_wake.notify_one();
         });
     }
 
@@ -5497,9 +5665,13 @@ impl DownloadManager {
         });
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
+            // The tick still catches schedules, retries and queue windows.
             let mut ticker = interval(Duration::from_millis(400));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = manager.dispatch_wake.notified() => {}
+                }
                 manager.dispatch_ready_downloads().await;
             }
         });
@@ -5778,10 +5950,13 @@ impl DownloadManager {
         cancel: CancellationToken,
     ) -> EngineResult<()> {
         let run_started = Instant::now();
+        // Own the captured body through preparation. Any early return drops
+        // it, and cancellation no longer races a second read of this slot.
+        let captured = task.prefetched.lock().unwrap().take();
         task.check_stopped(&cancel)?;
         {
             let mut record = task.record.read().await.clone();
-            let part_dir = self.part_dir(record.id);
+            let part_dir = self.part_dir(&task, record.id);
             if let Some(verified_file) =
                 recover_verified_publication(&part_dir, &mut record).await?
             {
@@ -5793,10 +5968,12 @@ impl DownloadManager {
                 self.observe_quality(&task, &completed);
                 drop(verified_file);
                 let _ = fs::remove_dir_all(&part_dir).await;
+                crate::staging::remove_leftovers(&part_dir).await;
                 self.emit_record(&completed);
                 return Ok(());
             }
         }
+        self.stage_beside_file(&task, &cancel).await?;
         self.set_status(&task, &cancel, DownloadStatus::Connecting, None)
             .await?;
 
@@ -5808,7 +5985,13 @@ impl DownloadManager {
         if let Some(trace) = &task.trace {
             trace.phase(trace::Phase::Probe);
         }
+        // Transport-only diagnostics time fresh range requests and never write,
+        // so they keep no first stream, whose range would go to disk.
+        let transport_only = transport_only_diagnostics();
         let verified = task.browser_verification.lock().unwrap().clone();
+        // Held locally until the transfer starts, so an early exit releases its permits.
+        let mut first_stream = captured.filter(|_| !transport_only && verified.is_some());
+        task.check_stopped(&cancel)?;
         let probe = if remote_transport::is_remote_url(&url) {
             let expected_sha256 = task.record.read().await.expected_sha256.clone();
             let info = tokio::select! {
@@ -5826,23 +6009,50 @@ impl DownloadManager {
                 accepts_ranges: validated_resume,
                 suggested_file_name: None,
                 validator: if validated_resume {
-                    expected_sha256.map(|hash| StrongEtag(format!("\"sha256:{hash}\"")))
+                    expected_sha256.map(|hash| Validator(format!("\"sha256:{hash}\"")))
                 } else {
                     None
                 },
                 final_url: Some(url.clone()),
             }
-        } else if let Some(verified) = verified {
-            browser_ranges::qualify(&self.client, &url, &task, &cancel, verified).await?
+        } else if let (Some(verified), Some(primary)) = (verified.clone(), first_stream.as_ref()) {
+            browser_ranges::plan(verified, primary)
         } else {
-            transfer_span!(
+            // A fresh start streams its probe response; saved parts need only metadata.
+            // So do mirrors: a held first stream keeps the origin permit that a
+            // same-origin mirror check needs, which starves it at one request per site.
+            let mirrored = !task.mirror_urls.lock().unwrap().is_empty();
+            let fresh = !transport_only
+                && !mirrored
+                && !fs::try_exists(
+                    self.part_dir(&task, task.record.read().await.id)
+                        .join("transfer.json"),
+                )
+                .await
+                .unwrap_or(false);
+            let (probe, primary) = transfer_span!(
                 task.trace.as_deref(),
                 Probe,
                 tokio::select! {
-                    result = self.probe(&url, task.request_context.as_ref(), Some(&task.health)) => result,
+                    result = async {
+                        if fresh {
+                            Self::first_or_head(&self.client, &url, task.request_context.clone(), task.health.clone()).await
+                        } else {
+                            Self::first_response(&self.client, &url, task.request_context.as_ref(), Some(&task.health), false).await
+                        }
+                    } => result,
                     _ = cancel.cancelled() => Err(EngineError::Cancelled),
                 }
-            )?
+            )?;
+            if verified.is_some_and(|verified| !browser_ranges::same_file(&verified, &probe)) {
+                return Err(EngineError::Message(
+                    "The server now returns a different file than the browser handed over. Finish it in the browser.".into(),
+                ));
+            }
+            // Transport-only diagnostics never write, so they keep no stream, not even
+            // a 200 that ignored the metadata range.
+            first_stream = primary.filter(|_| !transport_only);
+            probe
         };
 
         if let Some(size) = task
@@ -5879,7 +6089,7 @@ impl DownloadManager {
             // Rebind only checkpointed bytes verified against the local staged
             // content. Mismatched size, missing range support, or an invalid
             // checkpoint leaves the old attempt quarantined by prepare_parts.
-            let part_dir = self.part_dir(snapshot.id);
+            let part_dir = self.part_dir(&task, snapshot.id);
             let recovered =
                 rebind_trusted_source_parts(&part_dir, &probe, snapshot.expected_sha256.as_deref())
                     .await?;
@@ -5962,10 +6172,13 @@ impl DownloadManager {
         self.persist_records().await?;
 
         task.check_stopped(&cancel)?;
+        // A server name can sort the file into another folder, perhaps on
+        // another drive, before any byte is staged.
+        self.stage_beside_file(&task, &cancel).await?;
 
         let total = probe.total_bytes;
         self.emit_record(&*task.record.read().await);
-        let part_dir = self.part_dir(task.record.read().await.id);
+        let part_dir = self.part_dir(&task, task.record.read().await.id);
         let planned_count = if remote_transport::is_remote_url(&url) && probe.accepts_ranges {
             // FTP/SFTP starts a new authenticated session for every segment.
             // Excess HTTP-style micro-ranges would waste SSH/TLS handshakes.
@@ -6136,6 +6349,11 @@ impl DownloadManager {
             total,
         );
 
+        *task.prefetched.lock().unwrap() = first_stream.filter(|_| {
+            current_segments(&segments)
+                .first()
+                .is_some_and(|first| first.downloaded.load(Ordering::Relaxed) == 0)
+        });
         let transfer_result = async {
             let first_result = if remote_transport::is_remote_url(&url) {
                 remote_download::download_ranges(
@@ -6182,6 +6400,13 @@ impl DownloadManager {
                     accepts_ranges: false,
                     ..probe.clone()
                 };
+                // An untouched first response still starts at byte 0 and serves the fallback.
+                drop(
+                    task.prefetched
+                        .lock()
+                        .unwrap()
+                        .take_if(|primary| primary.offset != 0),
+                );
                 prepare_parts(&part_dir, &fallback, &ranges).await?;
                 let single = segment_counters(&part_dir, &ranges).await?;
                 *segments.lock().expect("segments mutex poisoned") = single.clone();
@@ -6215,6 +6440,8 @@ impl DownloadManager {
             Ok::<(), EngineError>(())
         }
         .await;
+        // A first stream left mid-file cannot serve a later run; release its permits.
+        drop(task.prefetched.lock().unwrap().take());
 
         progress_stop.cancel();
         let _ = progress_handle.await;
@@ -6322,6 +6549,7 @@ impl DownloadManager {
             }
         }
         let _ = fs::remove_dir_all(&part_dir).await;
+        crate::staging::remove_leftovers(&part_dir).await;
         #[cfg(feature = "test-tools")]
         self.save_test_trace(&task).await;
         self.emit_record(&snapshot);
@@ -6386,7 +6614,42 @@ impl DownloadManager {
         // Each original worker owns one slot until its canonical queue is
         // exhausted. Tail helpers can reserve only slots already released.
         let worker_slots = Arc::new(tokio::sync::Semaphore::new(workers));
+        let (has_primary, proven) = {
+            let primary = task.prefetched.lock().unwrap();
+            (primary.is_some(), primary.as_ref().is_none_or(|p| p.proven))
+        };
+        let growth = grow::Growth::new(proven, &batch_cancel);
+        let policy = task.performance.lock().unwrap().clone();
+        // Account for the retained stream before any peers can use up the target.
+        let mut primary_permit = match policy.as_ref().filter(|_| has_primary) {
+            Some(policy) => Some(
+                policy
+                    .acquire(&batch_cancel)
+                    .await
+                    .ok_or(EngineError::Cancelled)?,
+            ),
+            None => None,
+        };
+        // Ranges that exhausted their attempts while others are healthy, and how
+        // often each went back on the queue.
+        let requeued = Mutex::new(std::collections::VecDeque::<usize>::new());
+        let requeues = (0..segments.len())
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect::<Vec<_>>();
+        let completed = AtomicUsize::new(0);
+        // Failed attempts across all ranges: when every range fails, the source does.
+        let failures = AtomicUsize::new(0);
+        let other_bytes = |index: usize| {
+            segments
+                .iter()
+                .enumerate()
+                .filter(|&(other, _)| other != index)
+                .map(|(_, segment)| segment.downloaded.load(Ordering::Relaxed))
+                .sum::<u64>()
+        };
         let futures = (0..workers).map(|worker_index| {
+            let policy = policy.clone();
+            let mut range_permit = if worker_index == 0 { primary_permit.take() } else { None };
             let worker_client = clients[worker_index % clients.len()].clone();
             let mut pool_index = worker_index % clients.len();
             let batch_cancel = &batch_cancel;
@@ -6395,37 +6658,65 @@ impl DownloadManager {
             let next_range = &next_range;
             let next_pool_index = &next_pool_index;
             let worker_slots = worker_slots.clone();
+            let growth = &growth;
+            let (requeued, requeues, completed, failures, other_bytes) =
+                (&requeued, &requeues, &completed, &failures, &other_bytes);
             async move {
                 let _worker_slot = tokio::select! {
                     permit = worker_slots.clone().acquire_owned() => permit.map_err(|_| EngineError::Cancelled)?,
                     _ = batch_cancel.cancelled() => return Err(EngineError::Cancelled),
                 };
                 let mut client = worker_client;
-                let policy = task
-                    .performance
-                    .lock()
-                    .expect("task performance poisoned")
-                    .clone();
-                let mut range_permit = None;
+                let mut forced = None;
+                let mut gave_up = false;
                 loop {
                     task.check_stopped(batch_cancel)?;
-                    let index = next_range.fetch_add(1, Ordering::Relaxed);
-                    let Some(segment) = segments.get(index) else {
-                        return Ok(());
+                    let fresh = || {
+                        Some(next_range.fetch_add(1, Ordering::Relaxed))
+                            .filter(|&index| index < segments.len())
                     };
+                    let retry = || requeued.lock().unwrap().pop_front();
+                    let continuing_alone = forced.is_some() && growth.refused();
+                    let index = match forced.take() {
+                        Some(index) => index,
+                        // After a refusal the first stream finishes every range in order.
+                        None if growth.refused() => return Ok(()),
+                        // A worker that just gave up a range tries other work first.
+                        None if std::mem::take(&mut gave_up) => match fresh().or_else(retry) {
+                            Some(index) => index,
+                            None => return Ok(()),
+                        },
+                        None => match retry().or_else(fresh) {
+                            Some(index) => index,
+                            None => return Ok(()),
+                        },
+                    };
+                    let segment = &segments[index];
+                    let others_before = (other_bytes(index), failures.load(Ordering::Relaxed));
+                    let mut own_failures = 0;
+                    // This worker continues the run's first response (see `grow`).
+                    let primary_turn = continuing_alone || task
+                        .prefetched
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|primary| primary.offset == segment.range.start);
+                    let unproven_primary = primary_turn && !growth.proven();
                     let handoff = tail::Handoff::new(
                         worker_slots.clone(), next_range, segments.len(),
                         shared && probe.accepts_ranges && probe.validator.is_some() && probe.final_url.is_some(),
                     );
                     // Retry only this range so healthy connections keep their throughput.
                     let result = async {
+                        // Range workers stand down unsent when ranges are refused.
+                        let batch_cancel = growth.cancel_for(primary_turn, batch_cancel);
                         #[cfg(feature = "test-tools")]
                         let mut previous_retry_cause = None;
                         let mut recovery = PeerRecovery::Peers;
                         let mut before_bps = 0;
                         // Try enough sources to reach every qualified mirror,
                         // still bounded to eight attempts per range.
-                        let budget = 3usize.max(mirror_pool.len()).min(8);
+                        let budget = RANGE_ATTEMPTS.max(mirror_pool.len()).min(8);
                         for attempt in 0..budget {
                             #[cfg(feature = "test-tools")]
                             if attempt > 0 {
@@ -6444,7 +6735,8 @@ impl DownloadManager {
                                 }
                             }
                             task.check_stopped(batch_cancel)?;
-                            if let Some(policy) = &policy {
+                            // The open first stream never queues behind range workers.
+                            if let Some(policy) = policy.as_ref().filter(|_| !primary_turn) {
                                 if range_permit.is_none() || policy.should_drain() {
                                     drop(range_permit.take());
                                     segment.waiting.store(true, Ordering::Relaxed);
@@ -6483,7 +6775,10 @@ impl DownloadManager {
                                 workers,
                                 shared,
                                 live_peer_rate,
-                                if source_probe.accepts_ranges && source_probe.validator.is_some() {
+                                // Until ranges are proven, the first stream is never replaced.
+                                if unproven_primary {
+                                    PeerRecovery::Disabled
+                                } else if source_probe.accepts_ranges && source_probe.validator.is_some() {
                                     if attempt < 2 {
                                         recovery
                                     } else {
@@ -6494,7 +6789,8 @@ impl DownloadManager {
                                 },
                                 &rehashed_bytes,
                                 None,
-                                Some(&handoff),
+                                (!unproven_primary).then_some(&handoff),
+                                (!primary_turn).then_some(growth),
                             )
                             .await;
                             // Yielded acknowledges that the original writer and
@@ -6550,7 +6846,7 @@ impl DownloadManager {
                                         let result = Self::download_segment(&client, pool, limiter, task, batch_cancel,
                                             source_url, part_dir, index, segment, source_probe, peer_rate, segments, workers,
                                             shared, live_peer_rate, PeerRecovery::ObserveOnly(yielded_bps.unwrap_or(before_bps)),
-                                            &fallback_rehashed, None, None).await.map(|_| ());
+                                            &fallback_rehashed, None, None, None).await.map(|_| ());
                                         if result.is_err() {
                                             if let Some(source) = selected {
                                                 source.failures.fetch_add(1, Ordering::Relaxed);
@@ -6596,6 +6892,8 @@ impl DownloadManager {
                             let Err(error) = result else {
                                 return Ok(());
                             };
+                            own_failures += 1;
+                            failures.fetch_add(1, Ordering::Relaxed);
                             #[cfg(test)]
                             eprintln!("Range {index}, attempt {attempt}: {:?}", error.health_cause(task.health.failed_phase()));
                             let transient = tail::transient(&error)
@@ -6620,16 +6918,15 @@ impl DownloadManager {
                             };
                             let delay = match &error {
                                 EngineError::RetryAfter { delay, .. } => *delay,
-                                _ => Duration::from_millis(
-                                    (500u64 << attempt) + u64::from(Uuid::new_v4().as_bytes()[0]),
-                                ),
+                                _ => retry_backoff(attempt),
                             };
                             transfer_span!(task.trace.as_deref(),Retry,tokio::select! {
                                 _ = tokio::time::sleep(delay) => {},
                                 _ = batch_cancel.cancelled() => return Err(EngineError::Cancelled),
                             });
-                            // Appending requires both range support and an unchanged representation.
-                            if !probe.accepts_ranges || probe.validator.is_none() {
+                            // Appending requires a file identity: a single stream with one
+                            // continues with a validated range (see download_segment).
+                            if probe.validator.is_none() || probe.total_bytes.is_none() {
                                 match fs::remove_file(part_dir.join(format!("{index}.part"))).await
                                 {
                                     Ok(()) => {}
@@ -6642,9 +6939,61 @@ impl DownloadManager {
                         unreachable!()
                     }
                     .await;
+                    let result = match result {
+                        // Ranges failed before a 206 proved them; nothing was
+                        // written, and the first stream finishes the file alone.
+                        Err(_) if !primary_turn
+                            && !batch_cancel.is_cancelled()
+                            && (growth.refused() || growth.refuse()) => return Ok(()),
+                        // Other ranges are completing, or advancing while failing less
+                        // often than this one, so the source is healthy: another worker
+                        // resumes this range from its saved offset.
+                        Err(error) if !batch_cancel.is_cancelled()
+                            && !growth.refused()
+                            && (completed.load(Ordering::Acquire) > 0
+                                || (other_bytes(index) > others_before.0
+                                    && failures.load(Ordering::Relaxed).saturating_sub(others_before.1 + own_failures) < own_failures))
+                            && (tail::transient(&error)
+                                || (mirror_pool.len() > 1 && tail::mirror_failover(&error)))
+                            && requeues[index].fetch_add(1, Ordering::AcqRel) < MAX_REQUEUES =>
+                        {
+                            task.health.cause(error.health_cause(task.health.failed_phase()));
+                            requeued.lock().unwrap().push_back(index);
+                            gave_up = true;
+                            continue;
+                        }
+                        result => result,
+                    };
                     if result.is_err() {
                         batch_cancel.cancel();
                         return result;
+                    }
+                    completed.fetch_add(1, Ordering::Release);
+                    let boundary = segment.range.end.saturating_add(1);
+                    if primary_turn
+                        && task
+                            .prefetched
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|primary| primary.offset == boundary)
+                    {
+                        if policy.as_ref().is_some_and(|policy| policy.target.load(Ordering::Acquire) == 1) {
+                            // No peer can prove ranges while this stream owns
+                            // the only slot. Continue without a boundary wait.
+                            growth.refuse();
+                        }
+                        forced = growth
+                            .continue_after(index, next_range, segments.len(), batch_cancel)
+                            .await;
+                        if forced.is_none() {
+                            // A range worker owns the next range; release this stream.
+                            drop(task.prefetched.lock().unwrap().take_if(|primary| primary.offset == boundary));
+                        }
+                    } else if primary_turn && growth.refused() && index + 1 < segments.len() {
+                        // A bounded retry recovered this range after the retained
+                        // response disconnected. Its peers already stood down.
+                        forced = Some(index + 1);
                     }
                 }
             }
@@ -6707,6 +7056,12 @@ impl DownloadManager {
             }
         };
         let results = tokio::select! { results = join_all(futures) => results, _ = receiving_rates => unreachable!() };
+        if growth.refused() {
+            // The source refused ranges; the first stream did all the work.
+            let mut record = task.record.write().await;
+            record.connections = 1;
+            record.resume_supported = Some(false);
+        }
         let errors = results
             .into_iter()
             .filter_map(Result::err)
@@ -6781,6 +7136,85 @@ impl DownloadManager {
         result
     }
 
+    /// Status, identity and exact Content-Range checks for a response a range
+    /// worker opened. Worker 0's first response passed them when it arrived.
+    async fn check_range_response(
+        response: &reqwest::Response,
+        probe: &ProbeResult,
+        requested_range: bool,
+        absolute_start: u64,
+        range: ByteRange,
+        policy: Option<&Arc<crate::performance::LivePolicy>>,
+    ) -> EngineResult<()> {
+        if !response.status().is_success() || response.status() == StatusCode::NO_CONTENT {
+            if response.status() == StatusCode::TOO_MANY_REQUESTS
+                || response.status() == StatusCode::SERVICE_UNAVAILABLE
+            {
+                if let Some(policy) = policy {
+                    policy.throttled();
+                }
+                let delay =
+                    retry_after(response.headers(), Utc::now()).unwrap_or(Duration::from_secs(2));
+                origin_budget(response.url()).cool_down(delay).await;
+                return Err(EngineError::RetryAfter {
+                    status: response.status(),
+                    delay,
+                });
+            }
+            return Err(EngineError::Http(response.status()));
+        }
+        reject_html_page(response.headers())?;
+        if probe
+            .final_url
+            .as_ref()
+            .is_some_and(|expected| expected != response.url())
+        {
+            return Err(EngineError::Message(
+                "Download redirect changed. Restart using the new source.".into(),
+            ));
+        }
+        if let Some(expected) = &probe.validator {
+            if !expected.matches(response.headers()) {
+                return Err(EngineError::Observed(
+                    crate::health::Cause::SourceChanged,
+                    "File changed while downloading. Refresh the link and restart safely.",
+                ));
+            }
+        }
+        if requested_range && response.status() != StatusCode::PARTIAL_CONTENT {
+            return Err(EngineError::RangeUnsupported);
+        }
+        if response.status() == StatusCode::PARTIAL_CONTENT {
+            if !requested_range {
+                return Err(EngineError::Message(
+                    "Server sent an unsolicited partial representation.".into(),
+                ));
+            }
+            let (actual_start, actual_end, actual_total) = parse_content_range(response.headers())
+                .ok_or_else(|| {
+                    EngineError::Observed(
+                        crate::health::Cause::RangeInvalid,
+                        "Server returned an invalid Content-Range.",
+                    )
+                })?;
+            let expected_end = if range.end == u64::MAX {
+                actual_end
+            } else {
+                range.end
+            };
+            if actual_start != absolute_start
+                || actual_end != expected_end
+                || actual_total != probe.total_bytes
+            {
+                return Err(EngineError::Observed(
+                    crate::health::Cause::RangeInvalid,
+                    "Server returned bytes outside the requested range.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn download_segment(
         client: &Client,
@@ -6802,6 +7236,7 @@ impl DownloadManager {
         rehashed_bytes: &AtomicU64,
         ephemeral: Option<&tail::Ephemeral>,
         handoff: Option<&tail::Handoff<'_>>,
+        growth: Option<&grow::Growth>,
     ) -> EngineResult<tail::SegmentEnd> {
         let recover_peer = !matches!(recovery, PeerRecovery::Disabled);
         let may_retry = !matches!(
@@ -6899,20 +7334,27 @@ impl DownloadManager {
             .clone();
         segment.waiting.store(false, Ordering::Relaxed);
         let absolute_start = range.start.saturating_add(existing);
-        let requested_range = probe.accepts_ranges && (range.end != u64::MAX || existing > 0);
+        // A single stream with a file identity continues with a validated range
+        // instead of starting over; a 200 answer restarts it on that response.
+        let continue_range = !probe.accepts_ranges
+            && existing > 0
+            && probe.validator.is_some()
+            && probe.total_bytes.is_some();
+        let requested_range =
+            continue_range || (probe.accepts_ranges && (range.end != u64::MAX || existing > 0));
         let request_for = |target: &Url| -> EngineResult<reqwest::RequestBuilder> {
             let mut request = client
                 .get(target.clone())
                 .headers(context_headers(task.request_context.as_ref())?)
                 .header(ACCEPT_ENCODING, "identity");
-            if probe.accepts_ranges && range.end != u64::MAX {
+            if requested_range && range.end != u64::MAX {
                 request = request.header(RANGE, format!("bytes={absolute_start}-{}", range.end));
-            } else if probe.accepts_ranges && existing > 0 {
+            } else if requested_range {
                 request = request.header(RANGE, format!("bytes={absolute_start}-"));
             }
             if requested_range {
-                if let Some(validator) = &probe.validator {
-                    request = request.header(IF_RANGE, &validator.0);
+                if let Some(tag) = probe.validator.as_ref().and_then(Validator::if_range) {
+                    request = request.header(IF_RANGE, tag);
                 }
             }
             Ok(request)
@@ -6923,26 +7365,66 @@ impl DownloadManager {
         if let Some(trace) = &task.trace {
             trace.requests.fetch_add(1, Ordering::Relaxed);
         }
-        let prefetched = if existing == 0 && !requested_range {
-            task.prefetched.lock().unwrap().take()
-        } else {
-            None
+        // Worker 0 keeps the run's first response; it was checked when it arrived.
+        let primary = ephemeral
+            .is_none()
+            .then(|| {
+                task.prefetched
+                    .lock()
+                    .unwrap()
+                    .take_if(|primary| primary.offset == absolute_start)
+            })
+            .flatten();
+        let (response, mut leftover, carried) = match primary {
+            Some(grow::Primary {
+                response: grow::FirstResponse::Ready(response),
+                leftover,
+                proven,
+                ..
+            }) => (response, leftover, Some(proven)),
+            Some(grow::Primary {
+                response: grow::FirstResponse::Pending(first),
+                ..
+            }) => match first.arrive(probe, cancel).await? {
+                Some((response, leftover, proven)) => (response, leftover, Some(proven)),
+                // The GET did not answer for the file the HEAD described: ask
+                // for this range like any other worker.
+                None => (
+                    send_admitted_with_pool(
+                        client,
+                        request_for(request_url)?,
+                        cancel,
+                        pool_index,
+                        Some(&task.health),
+                        None,
+                        #[cfg(feature = "test-tools")]
+                        task.trace.as_deref(),
+                    )
+                    .await?,
+                    Vec::new(),
+                    None,
+                ),
+            },
+            None => (
+                send_admitted_with_pool(
+                    client,
+                    request_for(request_url)?,
+                    cancel,
+                    pool_index,
+                    Some(&task.health),
+                    None,
+                    #[cfg(feature = "test-tools")]
+                    task.trace.as_deref(),
+                )
+                .await?,
+                Vec::new(),
+                None,
+            ),
         };
-        let mut response = if let Some(response) = prefetched {
-            response
-        } else {
-            send_admitted_with_pool(
-                client,
-                request_for(request_url)?,
-                cancel,
-                pool_index,
-                Some(&task.health),
-                #[cfg(feature = "test-tools")]
-                task.trace.as_deref(),
-            )
-            .await?
-        };
-        if request_url != url && matches!(response.0.status().as_u16(), 400 | 401 | 403 | 404 | 410)
+        let mut response = response;
+        if carried.is_none()
+            && request_url != url
+            && matches!(response.0.status().as_u16(), 400 | 401 | 403 | 404 | 410)
         {
             // The ephemeral route may have expired. Replay the original route
             // once, with ordinary redirect stripping and exact representation
@@ -6958,13 +7440,14 @@ impl DownloadManager {
                 cancel,
                 pool_index,
                 Some(&task.health),
+                None,
                 #[cfg(feature = "test-tools")]
                 task.trace.as_deref(),
             )
             .await?;
         }
         segment.waiting.store(true, Ordering::Relaxed);
-        let (response, _origin_permit, _global_permit) = response;
+        let (mut response, origin_permit, global_permit) = response;
         #[cfg(feature = "test-tools")]
         if let Some(trace) = &task.trace {
             trace.protocol(response.version());
@@ -6975,80 +7458,37 @@ impl DownloadManager {
                 trace.refusals.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let origin = origin_budget(response.url());
-
-        if !response.status().is_success() || response.status() == StatusCode::NO_CONTENT {
-            if response.status() == StatusCode::TOO_MANY_REQUESTS
-                || response.status() == StatusCode::SERVICE_UNAVAILABLE
-            {
-                if let Some(policy) = &policy {
-                    policy.throttled();
-                }
-                let delay =
-                    retry_after(response.headers(), Utc::now()).unwrap_or(Duration::from_secs(2));
-                origin.cool_down(delay).await;
-                return Err(EngineError::RetryAfter {
-                    status: response.status(),
-                    delay,
-                });
-            }
-            return Err(EngineError::Http(response.status()));
-        }
-        reject_html_page(response.headers())?;
-        if probe
-            .final_url
-            .as_ref()
-            .is_some_and(|expected| expected != response.url())
-        {
-            return Err(EngineError::Message(
-                "Download redirect changed. Restart using the new source.".into(),
-            ));
-        }
-        if let Some(expected) = &probe.validator {
-            if representation_validator(response.headers()).as_ref() != Some(expected) {
-                return Err(EngineError::Observed(
-                    crate::health::Cause::SourceChanged,
-                    "File changed while downloading. Refresh the link and restart safely.",
-                ));
-            }
-        }
-        if requested_range && response.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(EngineError::RangeUnsupported);
-        }
-        if response.status() == StatusCode::PARTIAL_CONTENT {
-            if !requested_range {
-                return Err(EngineError::Message(
-                    "Server sent an unsolicited partial representation.".into(),
-                ));
-            }
-            let (actual_start, actual_end, actual_total) = parse_content_range(response.headers())
-                .ok_or_else(|| {
-                    EngineError::Observed(
-                        crate::health::Cause::RangeInvalid,
-                        "Server returned an invalid Content-Range.",
-                    )
-                })?;
-            let expected_end = if range.end == u64::MAX {
-                actual_end
-            } else {
-                range.end
-            };
-            if actual_start != absolute_start
-                || actual_end != expected_end
-                || actual_total != probe.total_bytes
-            {
-                return Err(EngineError::Observed(
-                    crate::health::Cause::RangeInvalid,
-                    "Server returned bytes outside the requested range.",
-                ));
+        let restart = continue_range && carried.is_none() && response.status() == StatusCode::OK;
+        let (requested_range, absolute_start) = if restart {
+            existing = 0;
+            part_hash = Some(Sha256::new());
+            segment.downloaded.store(0, Ordering::Relaxed);
+            (false, range.start)
+        } else {
+            (requested_range, absolute_start)
+        };
+        if carried.is_none() {
+            Self::check_range_response(
+                &response,
+                probe,
+                requested_range,
+                absolute_start,
+                range,
+                policy.as_ref(),
+            )
+            .await?;
+            // Any valid 206 proves ranges; once worker 0 took the rest, stand down unwritten.
+            if requested_range && growth.is_some_and(|growth| !growth.prove()) {
+                return Ok(tail::SegmentEnd::StoodDown);
             }
         }
 
         #[cfg(feature = "test-tools")]
-        if let Some(trace) = task.trace.as_deref().filter(|_| {
-            crate::platform::test_root().is_ok_and(|root| root.is_some())
-                && std::env::var("FETCHRAIL_TEST_RECEIVE_MODE").is_ok_and(|v| v == "memory")
-        }) {
+        if let Some(trace) = task
+            .trace
+            .as_deref()
+            .filter(|_| carried.is_none() && transport_only_diagnostics())
+        {
             if existing != 0
                 || expected_len.is_none()
                 || limiter.quantum() != usize::MAX
@@ -7084,7 +7524,6 @@ impl DownloadManager {
                 .map_or(TRANSFER_BUFFER_SIZE, |p| p.buffer_bytes),
             output,
         );
-        let mut stream = response.bytes_stream();
         segment.active.store(true, Ordering::Relaxed);
         let started = Instant::now();
         let mut progress_at = started;
@@ -7114,19 +7553,32 @@ impl DownloadManager {
         // keeps task.running true until every checkpoint is drained; restart,
         // replan, removal and final publication must retain this invariant.
         let mut checkpoint_job: Option<tokio::task::JoinHandle<EngineResult<u64>>> = None;
+        let mut stalled = Duration::ZERO;
         let transfer = async {
             let mut written = existing;
             loop {
                 task.check_stopped(cancel)?;
                 let waiting_at = Instant::now();
-                let item = transfer_span!(task.trace.as_deref(),Body,tokio::select! {
-                    item = stream.next() => Some(item),
-                    _ = cancel.cancelled() => return Err(EngineError::Cancelled),
-                    _ = tokio::time::sleep(Duration::from_secs(5).saturating_sub(response_wait)), if recover_peer => None,
-                });
+                let item = if leftover.is_empty() {
+                    transfer_span!(task.trace.as_deref(),Body,tokio::select! {
+                        item = response.chunk() => Some(item.transpose()),
+                        _ = cancel.cancelled() => return Err(EngineError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_secs(5).saturating_sub(response_wait)), if recover_peer => None,
+                        _ = tokio::time::sleep(BODY_STALL.saturating_sub(stalled)) => None,
+                    })
+                } else {
+                    // Bytes worker 0 read past its previous boundary.
+                    Some(Some(Ok(std::mem::take(&mut leftover).into())))
+                };
                 let waited = waiting_at.elapsed();
                 response_wait += waited;
                 progress_body_wait += waited;
+                stalled += waited;
+                if stalled >= BODY_STALL {
+                    // A silent connection is replaced like a slow peer, before the read timeout.
+                    task.health.failure(crate::health::Phase::Body);
+                    return Err(EngineError::Slow(0));
+                }
                 if recover_peer && response_wait >= Duration::from_secs(5) {
                     let peer = if limiter.quantum() == usize::MAX && task.limiter.quantum() == usize::MAX { live_peer_rate.load(Ordering::Relaxed) } else { 0 };
                     let waiting_rate = (written.saturating_sub(watched_bytes) as f64 / response_wait.as_secs_f64().max(0.001)) as u64;
@@ -7192,21 +7644,53 @@ impl DownloadManager {
                 }
                 let Some(item) = item else { continue; };
                 let Some(chunk) = item else { break; };
-                let chunk = chunk.map_err(|error| {
+                let mut chunk = chunk.map_err(|error| {
                     task.health.failure(crate::health::Phase::Body);
                     EngineError::from(error)
                 })?;
+                stalled = Duration::ZERO;
+                let excess = expected_len.map_or(0, |expected| {
+                    written.saturating_add(chunk.len() as u64).saturating_sub(expected)
+                });
+                if excess > 0 {
+                    if carried.is_none() {
+                        return Err(EngineError::Message(
+                            "Server sent more bytes than requested.".into(),
+                        ));
+                    }
+                    // Worker 0's stream continues past this range; keep the rest for the next.
+                    leftover = chunk.split_off(chunk.len() - excess as usize).to_vec();
+                }
+                let at_boundary = expected_len == Some(written + chunk.len() as u64);
+                let must_end = carried.is_none()
+                    || probe.total_bytes == range.end.checked_add(1);
+                if at_boundary && must_end {
+                    // A legacy part can be recovered by file length alone. Keep
+                    // the last chunk off disk until the body proves that length.
+                    if !leftover.is_empty() {
+                        return Err(EngineError::Message("Server sent more bytes than requested.".into()));
+                    }
+                    let check_end = async {
+                        while let Some(chunk) = response.chunk().await? {
+                            // HTTP/2 can end a stream with an empty DATA frame.
+                            if !chunk.is_empty() {
+                                return Err(EngineError::Message("Server sent more bytes than requested.".into()));
+                            }
+                        }
+                        Ok(())
+                    };
+                    transfer_span!(task.trace.as_deref(), Body, tokio::select! {
+                        result = tokio::time::timeout(BODY_STALL, check_end) =>
+                            result.map_err(|_| EngineError::Slow(0))?,
+                        _ = cancel.cancelled() => return Err(EngineError::Cancelled),
+                    })?;
+                }
                 #[cfg(feature = "test-tools")]
                 let _processing = task.trace.as_deref().map(|trace| trace.guard(trace::Phase::BodyProcessing));
                 #[cfg(feature = "test-tools")]
                 if let Some(trace) = &task.trace {trace.received(chunk.len() as u64);}
                 task.health.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 written = written.saturating_add(chunk.len() as u64);
-                if expected_len.is_some_and(|expected| written > expected) {
-                    return Err(EngineError::Message(
-                        "Server sent more bytes than requested.".into(),
-                    ));
-                }
                 let mut offset = 0;
                 while offset < chunk.len() {
                     let size = limiter
@@ -7259,7 +7743,7 @@ impl DownloadManager {
                             }
                             file.sync_data().await
                         }.await)?;
-                        transfer_span!(health = Some(health.as_ref()), trace.as_deref(), Checkpoint, write_json_atomic(&path, &checkpoint).await)?;
+                        transfer_span!(health = Some(health.as_ref()), trace.as_deref(), Checkpoint, write_staging_json(&path, &checkpoint).await)?;
                         Ok(checkpoint.bytes)
                     }));
                     if let Some(policy) = &policy {
@@ -7302,6 +7786,9 @@ impl DownloadManager {
                     progress_bytes = written;
                     progress_body_wait = Duration::ZERO;
                     progress_at = Instant::now();
+                }
+                if at_boundary {
+                    break;
                 }
             }
             Ok::<(), EngineError>(())
@@ -7349,7 +7836,7 @@ impl DownloadManager {
                 transfer_span!(
                     task.trace.as_deref(),
                     Checkpoint,
-                    write_json_atomic(
+                    write_staging_json(
                         &part_dir.join(format!("{index}.progress.json")),
                         &PartCheckpoint {
                             bytes: durable,
@@ -7410,6 +7897,17 @@ impl DownloadManager {
         }
         if !shared && peers.len() == 1 {
             *task.received_sha256.lock().expect("received hash poisoned") = received_digest;
+        }
+        if let Some(proven) = carried.filter(|_| range.end != u64::MAX) {
+            // Park the still-open first stream at the boundary for whoever continues.
+            if probe.total_bytes.is_some_and(|total| range.end + 1 < total) {
+                *task.prefetched.lock().unwrap() = Some(grow::Primary {
+                    response: grow::FirstResponse::Ready((response, origin_permit, global_permit)),
+                    offset: range.end + 1,
+                    leftover,
+                    proven,
+                });
+            }
         }
         Ok(tail::SegmentEnd::Complete)
     }
@@ -7615,122 +8113,151 @@ impl DownloadManager {
         context: Option<&BrowserRequestContext>,
         health: Option<&crate::health::Health>,
     ) -> EngineResult<ProbeResult> {
-        let mut total_bytes = None;
-        let mut accepts_ranges = false;
-        let mut suggested_file_name = None;
-        let mut validator = None;
-        let mut final_url = None;
+        Ok(Self::first_response(client, url, context, health, false)
+            .await?
+            .0)
+    }
 
-        let head = Self::metadata_request(
-            client,
-            client
-                .head(url.clone())
-                .headers(context_headers(context)?)
-                .header(ACCEPT_ENCODING, "identity"),
-            url,
-            health,
-        )
-        .await;
-        if matches!(&head, Err(EngineError::RetryAfter { .. })) {
-            return Err(head.unwrap_err());
-        }
-        if let Ok(response) = head {
-            if response.status().is_success() {
-                reject_html_page(response.headers())?;
-                total_bytes = content_length_from_headers(response.headers());
-                accepts_ranges = header_has_bytes(response.headers());
-                suggested_file_name = file_name_from_headers(response.headers());
-                validator = representation_validator(response.headers());
-                final_url = Some(response.url().clone());
+    /// A manual start's first GET streams as worker 0. If it has not answered
+    /// after `HEAD_AFTER`, a HEAD asks for the file's description as well: on
+    /// a server slow to answer GETs the range workers then start without
+    /// waiting for it, and worker 0 takes the GET when it answers (see `grow`).
+    /// The HEAD goes out after the GET, so a single-use link is spent by the GET.
+    async fn first_or_head(
+        client: &Client,
+        url: &Url,
+        context: Option<BrowserRequestContext>,
+        health: Arc<crate::health::Health>,
+    ) -> EngineResult<(ProbeResult, Option<grow::Primary>)> {
+        let mut first = grow::FirstGet::spawn({
+            let (client, url, context) = (client.clone(), url.clone(), context.clone());
+            async move {
+                Self::first_response(&client, &url, context.as_ref(), Some(&health), true).await
             }
+        });
+        let head = async {
+            tokio::time::sleep(HEAD_AFTER).await;
+            Self::head_probe(client, url, context.as_ref()).await
+        };
+        let described = tokio::select! {
+            answer = &mut first => return answer,
+            described = head => described,
+        };
+        match described {
+            Some(probe) => Ok((probe, Some(grow::Primary::pending(first)))),
+            None => first.await,
         }
+    }
 
-        if total_bytes.is_none() || total_bytes == Some(0) || !accepts_ranges || validator.is_none()
-        {
-            let mut request = client
+    /// A HEAD that fully describes a file the engine can split, or None.
+    async fn head_probe(
+        client: &Client,
+        url: &Url,
+        context: Option<&BrowserRequestContext>,
+    ) -> Option<ProbeResult> {
+        let request = client
+            .head(url.clone())
+            .headers(context_headers(context).ok()?)
+            .header(ACCEPT_ENCODING, "identity");
+        let response = Self::metadata_request(client, request, url, None)
+            .await
+            .ok()?;
+        let headers = response.0.headers();
+        let suggested_file_name = file_name_from_headers(headers);
+        // The ranges must come from the resource the GET answers for, and its
+        // name must not wait for the GET: no redirect, and a name from the
+        // HEAD or the URL itself.
+        if response.0.url() != url || (suggested_file_name.is_none() && !names_a_file(url)) {
+            return None;
+        }
+        let splits = response.0.status() == StatusCode::OK
+            && reject_html_page(headers).is_ok()
+            && headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("bytes"));
+        let total = content_length_from_headers(headers).filter(|total| splits && *total > 1)?;
+        Some(ProbeResult {
+            total_bytes: Some(total),
+            accepts_ranges: true,
+            suggested_file_name,
+            validator: Some(representation_validator(headers)?),
+            final_url: Some(response.0.url().clone()),
+        })
+    }
+
+    /// One GET supplies status, length, validator and filename. A fresh start
+    /// asks for `bytes=0-` and keeps that response open as worker 0's stream;
+    /// otherwise a one-byte range is enough. A server that ignores Range
+    /// answers 200 with the whole file, which is kept for the same reason.
+    async fn first_response(
+        client: &Client,
+        url: &Url,
+        context: Option<&BrowserRequestContext>,
+        health: Option<&crate::health::Health>,
+        open: bool,
+    ) -> EngineResult<(ProbeResult, Option<grow::Primary>)> {
+        let request = |range: Option<&str>| -> EngineResult<reqwest::RequestBuilder> {
+            let request = client
                 .get(url.clone())
                 .headers(context_headers(context)?)
                 .header(ACCEPT_ENCODING, "identity");
-            // A zero-length HEAD can describe a generated export; a range is invalid for a truly empty file.
-            if total_bytes != Some(0) {
-                request = request.header(RANGE, "bytes=0-0");
-            }
-            let response = Self::metadata_request(client, request, url, health).await?;
-            let head_total = total_bytes;
-            let head_validator = validator.clone();
-            let head_url = final_url.clone();
-            if response.status() == StatusCode::PARTIAL_CONTENT {
-                let (start, end, total) =
-                    parse_content_range(response.headers()).ok_or_else(|| {
-                        EngineError::Message("Server returned an invalid Content-Range.".into())
-                    })?;
-                if start != 0 || end != 0 {
-                    return Err(EngineError::Message(
-                        "Server returned an invalid probe range.".into(),
-                    ));
-                }
-                accepts_ranges = true;
-                // The GET representation must supply its own length and identity.
-                // Mixing a changed GET validator with a HEAD length can authorize
-                // the wrong ranges, even when both responses are individually valid.
-                total_bytes = total;
-            } else if response.status().is_success() {
-                accepts_ranges = false;
-                total_bytes = content_length_from_headers(response.headers());
-            }
-            if !response.status().is_success() {
-                return Err(EngineError::Http(response.status()));
-            }
-            reject_html_page(response.headers())?;
-            // Never inherit HEAD identity into a different GET representation.
-            validator = representation_validator(response.headers());
-            final_url = Some(response.url().clone());
-            suggested_file_name = file_name_from_headers(response.headers()).or_else(|| {
-                (head_total == total_bytes && head_validator == validator && head_url == final_url)
-                    .then_some(suggested_file_name)
-                    .flatten()
-            });
-        } else if suggested_file_name.is_none() {
-            // Filename enrichment is optional. It must not inherit the full
-            // metadata retry/cooldown budget or replace an established identity.
-            if let Ok(Ok(response)) = tokio::time::timeout(
-                FILENAME_PROBE_BUDGET,
-                Self::metadata_request(
-                    client,
-                    client
-                        .get(url.clone())
-                        .headers(context_headers(context)?)
-                        .header(RANGE, "bytes=0-0")
-                        .header(ACCEPT_ENCODING, "identity"),
-                    url,
-                    health,
-                ),
-            )
-            .await
-            {
-                let coherent_range =
-                    parse_content_range(response.headers()).is_some_and(|(start, end, total)| {
-                        start == 0 && end == 0 && total == total_bytes
-                    });
-                if response.status() == StatusCode::PARTIAL_CONTENT
-                    && coherent_range
-                    && representation_validator(response.headers()) == validator
-                    && final_url.as_ref() == Some(response.url())
-                    && reject_html_page(response.headers()).is_ok()
-                {
-                    suggested_file_name = file_name_from_headers(response.headers());
-                }
-            }
+            Ok(match range {
+                Some(range) => request.header(RANGE, range),
+                None => request,
+            })
+        };
+        let range = if open { "bytes=0-" } else { "bytes=0-0" };
+        let mut response =
+            Self::metadata_request(client, request(Some(range))?, url, health).await?;
+        let bounded = open
+            && matches!(
+                response.0.status(),
+                StatusCode::BAD_REQUEST | StatusCode::RANGE_NOT_SATISFIABLE
+            );
+        if bounded {
+            drop(response);
+            response =
+                Self::metadata_request(client, request(Some("bytes=0-0"))?, url, health).await?;
         }
-
-        Ok(ProbeResult {
+        if response.0.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            // An empty file has no satisfiable byte range.
+            drop(response);
+            response = Self::metadata_request(client, request(None)?, url, health).await?;
+        }
+        let status = response.0.status();
+        // 204 succeeds without a file; range responses get the same check.
+        if !status.is_success() || status == StatusCode::NO_CONTENT {
+            return Err(EngineError::Http(status));
+        }
+        let headers = response.0.headers();
+        reject_html_page(headers)?;
+        let validator = representation_validator(headers);
+        let (total, ranged, to_end) = if status == StatusCode::PARTIAL_CONTENT {
+            let (start, end, total) = parse_content_range(headers).ok_or_else(|| {
+                EngineError::Message("Server returned an invalid Content-Range.".into())
+            })?;
+            if start != 0 || ((!open || bounded) && end != 0) {
+                return Err(EngineError::Message(
+                    "Server returned an invalid probe range.".into(),
+                ));
+            }
+            // Some servers cap a range; only a body that runs to the end can be worker 0.
+            (total, true, total.is_some_and(|total| end + 1 == total))
+        } else {
+            (content_length_from_headers(headers), false, true)
+        };
+        let probe = ProbeResult {
             // Even a zero-length GET probe must not bypass the actual full-body transfer.
-            total_bytes: total_bytes.filter(|bytes| *bytes > 0),
-            accepts_ranges: accepts_ranges && total_bytes != Some(0) && validator.is_some(),
-            suggested_file_name,
+            total_bytes: total.filter(|bytes| *bytes > 0),
+            accepts_ranges: ranged && total.is_some_and(|total| total > 0) && validator.is_some(),
+            suggested_file_name: file_name_from_headers(headers),
             validator,
-            final_url,
-        })
+            final_url: Some(response.0.url().clone()),
+        };
+        // An empty answer to a range request is metadata, never the file's body.
+        let keep = to_end && ((open && !bounded) || !ranged) && total != Some(0);
+        Ok((probe, keep.then(|| grow::Primary::new(response, ranged))))
     }
 
     async fn metadata_request(
@@ -7738,7 +8265,7 @@ impl DownloadManager {
         request: reqwest::RequestBuilder,
         _url: &Url,
         health: Option<&crate::health::Health>,
-    ) -> EngineResult<reqwest::Response> {
+    ) -> EngineResult<VerifiedResponse> {
         for attempt in 0..3 {
             let (response, origin_permit, global_permit) = send_admitted(
                 client,
@@ -7757,11 +8284,10 @@ impl DownloadManager {
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
             ) {
-                return Ok(response);
+                return Ok((response, origin_permit, global_permit));
             }
-            let delay = retry_after(response.headers(), Utc::now()).unwrap_or_else(|| {
-                Duration::from_millis((500u64 << attempt) + u64::from(Uuid::new_v4().as_bytes()[0]))
-            });
+            let delay = retry_after(response.headers(), Utc::now())
+                .unwrap_or_else(|| retry_backoff(attempt));
             if attempt < 2 && delay <= Duration::from_secs(3600) {
                 if let Some(health) = health {
                     health.cause(if status == StatusCode::TOO_MANY_REQUESTS {
@@ -7840,12 +8366,7 @@ impl DownloadManager {
                 saved.total == total
                     && saved.fingerprint == fingerprint
                     && saved.expected_sha256 == record.expected_sha256
-                    && saved.file_name.starts_with(&prefix)
-                    && (saved.file_name.ends_with(".fetchrail-part")
-                        || saved
-                            .file_name
-                            .ends_with(&private_assembly_suffix(desired_name)))
-                    && Path::new(&saved.file_name).components().count() == 1
+                    && owned_assembly_name(&saved.file_name, desired_name, record.id)
             });
         let temp_name = checkpoint
             .as_ref()
@@ -7919,12 +8440,21 @@ impl DownloadManager {
             let (identity, length) = match result {
                 Ok(assembled) => assembled,
                 Err(error) => {
-                    let _ = fs::remove_file(&temp_path).await;
+                    // A renamed staging file that could not go back stays for the resume.
+                    if fs::try_exists(part_dir.join("0.part"))
+                        .await
+                        .unwrap_or(false)
+                        || ranges.len() > 1
+                    {
+                        let _ = fs::remove_file(&temp_path).await;
+                    }
                     return Err(error);
                 }
             };
-            let linked =
-                open_publication_file(&part_dir.join("0.part")).is_ok_and(|v| v.0 == identity);
+            // A rename (no hard links on this drive) copies nothing either.
+            let linked = ranges.len() == 1
+                && open_publication_file(&part_dir.join("0.part"))
+                    .map_or(true, |v| v.0 == identity);
             task.health.assembly(
                 if linked {
                     crate::health::AssemblyMode::HardLink
@@ -7945,7 +8475,7 @@ impl DownloadManager {
                     "Assembled file changed size; staging preserved.".into(),
                 ));
             }
-            write_json_atomic(
+            write_staging_json(
                 &checkpoint_path,
                 &MergeCheckpoint {
                     file_name: temp_path.file_name().unwrap().to_str().unwrap().into(),
@@ -8225,7 +8755,7 @@ impl DownloadManager {
             transfer_span!(
                 task.trace.as_deref(),
                 Journal,
-                write_json_atomic(&part_dir.join("publication.json"), &journal).await
+                write_staging_json(&part_dir.join("publication.json"), &journal).await
             )?;
             let from = temp_path.clone();
             let to = destination.clone();
@@ -8259,7 +8789,7 @@ impl DownloadManager {
                     transfer_span!(
                         task.trace.as_deref(),
                         Journal,
-                        write_json_atomic(&part_dir.join("publication.json"), &journal).await
+                        write_staging_json(&part_dir.join("publication.json"), &journal).await
                     )?;
                     return Ok((destination, verified.file));
                 }
@@ -8443,6 +8973,7 @@ impl DownloadManager {
                     .iter()
                     .map(Url::to_string)
                     .collect(),
+                staging_dir: task.staging_dir.lock().unwrap().clone(),
             });
         }
         records.sort_by_key(|task| task.record.created_at);
@@ -8598,8 +9129,59 @@ impl DownloadManager {
         let _ = self.app.emit(REMOVED_EVENT, id);
     }
 
-    fn part_dir(&self, id: Uuid) -> PathBuf {
-        self.parts_dir.join(id.to_string())
+    /// Parts stage beside the file, so its drive holds the bytes and the
+    /// finished file is a link or a rename, never a copy. Parts saved elsewhere
+    /// (an older build's app data folder, or the folder a paused download was
+    /// moved from) follow the file first.
+    async fn stage_beside_file(
+        &self,
+        task: &DownloadTask,
+        cancel: &CancellationToken,
+    ) -> EngineResult<()> {
+        let (id, destination) = {
+            let record = task.record.read().await;
+            if record.torrent.is_some() {
+                return Ok(());
+            }
+            (record.id, PathBuf::from(&record.destination))
+        };
+        let Some(folder) = destination.parent() else {
+            return Ok(());
+        };
+        let part_dir = self.part_dir(task, id);
+        let wanted = folder.join(format!(".fetchrail-{id}"));
+        if part_dir != wanted
+            && !fs::try_exists(part_dir.join("publication.json"))
+                .await
+                .unwrap_or(true)
+        {
+            let moved = crate::staging::relocate(&part_dir, &wanted, cancel)
+                .await
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        EngineError::Cancelled
+                    } else {
+                        EngineError::Message(format!(
+                            "Could not move this download's saved parts beside its file: {error}"
+                        ))
+                    }
+                })?;
+            *task.staging_dir.lock().unwrap() = Some(wanted.clone());
+            if moved {
+                self.persist_records().await?;
+                self.acknowledge_catalog().await?;
+                let _ = fs::remove_dir_all(&part_dir).await;
+            }
+        }
+        Ok(restore_moved_stage(&self.part_dir(task, id), id).await?)
+    }
+
+    fn part_dir(&self, task: &DownloadTask, id: Uuid) -> PathBuf {
+        task.staging_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.parts_dir.join(id.to_string()))
     }
 }
 
@@ -9130,10 +9712,22 @@ async fn write_catalog_atomic<
 }
 
 async fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> EngineResult<()> {
+    write_json_with(path, value, crate::platform::write_private_atomic).await
+}
+
+async fn write_staging_json<T: serde::Serialize>(path: &Path, value: &T) -> EngineResult<()> {
+    write_json_with(path, value, crate::platform::write_staging_atomic).await
+}
+
+async fn write_json_with<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+    write: fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> EngineResult<()> {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| EngineError::Message(format!("Could not serialize state: {error}")))?;
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || crate::platform::write_private_atomic(&path, &bytes))
+    tokio::task::spawn_blocking(move || write(&path, &bytes))
         .await
         .map_err(|e| EngineError::Message(e.to_string()))??;
     Ok(())
@@ -9150,12 +9744,71 @@ async fn write_settings_atomic(path: &Path, value: &DownloadSettings) -> EngineR
 
 fn safe_file_name(value: &str) -> String {
     let trimmed = value.trim().trim_matches('.');
-    let sanitized = sanitize_filename::sanitize(trimmed);
+    let mut sanitized = sanitize_filename::sanitize_with_options(
+        trimmed,
+        sanitize_filename::Options {
+            truncate: false,
+            ..Default::default()
+        },
+    );
+    if sanitized.len() > MAX_FILE_NAME_BYTES {
+        let extension = short_extension(&sanitized)
+            .map(|extension| format!(".{extension}"))
+            .unwrap_or_default();
+        let mut end = MAX_FILE_NAME_BYTES - extension.len();
+        while !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitized = format!(
+            "{}{extension}",
+            sanitized[..end].trim_end_matches(['.', ' '])
+        );
+    }
     if sanitized.is_empty() {
         "download".to_string()
     } else {
         sanitized
     }
+}
+
+fn owned_assembly_name(candidate: &str, destination: &str, id: Uuid) -> bool {
+    if Path::new(candidate).components().count() != 1 {
+        return false;
+    }
+    let suffix = private_assembly_suffix(destination);
+    // Older builds used the sanitizer's filename limit without reserving
+    // room for the assembly suffix. Recover their exact generated names.
+    let legacy = sanitize_filename::sanitize(destination.trim().trim_matches('.'));
+    [safe_file_name(destination), legacy]
+        .into_iter()
+        .any(|name| {
+            !name.is_empty()
+                && candidate
+                    .strip_prefix(&format!(".{name}.{id}."))
+                    .and_then(|value| {
+                        value
+                            .strip_suffix(suffix.as_str())
+                            .or_else(|| value.strip_suffix(".fetchrail-part"))
+                    })
+                    .is_some_and(|nonce| {
+                        Uuid::parse_str(nonce).is_ok_and(|id| id.to_string() == nonce)
+                    })
+        })
+}
+
+/// True when the URL ends in a file name with an extension that is not a
+/// server script, so a GET-only `Content-Disposition` is unlikely to rename it.
+fn names_a_file(url: &Url) -> bool {
+    let name = name_from_url(url);
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (1..=8).contains(&extension.len())
+            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && ![
+                "php", "asp", "aspx", "jsp", "cgi", "pl", "py", "do", "action", "htm", "html",
+            ]
+            .contains(&extension.to_ascii_lowercase().as_str())
+    })
 }
 
 fn name_from_url(url: &Url) -> String {
@@ -9223,13 +9876,6 @@ fn file_name_from_headers(headers: &HeaderMap) -> Option<String> {
     plain_name
 }
 
-fn header_has_bytes(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT_RANGES)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("bytes"))
-}
-
 fn content_length_from_headers(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(CONTENT_LENGTH)?
@@ -9240,7 +9886,25 @@ fn content_length_from_headers(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-pub(crate) fn representation_validator(headers: &HeaderMap) -> Option<StrongEtag> {
+pub(crate) fn representation_validator(headers: &HeaderMap) -> Option<Validator> {
+    strong_etag(headers).or_else(|| {
+        let modified = http_date(headers, header::LAST_MODIFIED)?;
+        let date = http_date(headers, header::DATE)?;
+        if date.signed_duration_since(modified).num_seconds() < 60 {
+            return None;
+        }
+        Some(Validator(
+            headers
+                .get(header::LAST_MODIFIED)?
+                .to_str()
+                .ok()?
+                .trim()
+                .into(),
+        ))
+    })
+}
+
+fn strong_etag(headers: &HeaderMap) -> Option<Validator> {
     headers
         .get(header::ETAG)
         .and_then(|value| value.to_str().ok())
@@ -9252,7 +9916,14 @@ pub(crate) fn representation_validator(headers: &HeaderMap) -> Option<StrongEtag
                     .iter()
                     .all(|b| *b == 0x21 || (0x23..=0x7e).contains(b) || *b >= 0x80)
         })
-        .map(StrongEtag::from)
+        .map(Validator::from)
+}
+
+fn http_date(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+) -> Option<DateTime<chrono::FixedOffset>> {
+    DateTime::parse_from_rfc2822(headers.get(name)?.to_str().ok()?.trim()).ok()
 }
 
 async fn shared_staging(part_dir: &Path) -> EngineResult<bool> {
@@ -9394,7 +10065,7 @@ async fn rebind_trusted_source_parts(
         .map(|url| format!("{:x}", Sha256::digest(url.as_str().as_bytes())));
     // The atomic manifest update precedes readmission. After a crash, normal
     // resume accepts only this exact new URL and its probed representation.
-    write_json_atomic(&part_dir.join("transfer.json"), &saved).await?;
+    write_staging_json(&part_dir.join("transfer.json"), &saved).await?;
     Ok(Some(recovered))
 }
 
@@ -9437,7 +10108,8 @@ async fn prepare_parts(
         && probe.total_bytes.is_some()
         && stored.as_ref() == Some(&manifest);
     if !reusable {
-        // Preserve incompatible bytes for manual recovery; never stitch different identities.
+        // Set incompatible bytes aside until the download finishes or is removed;
+        // never stitch different identities.
         let quarantine = part_dir.with_file_name(format!(
             "{}.incompatible-{}",
             part_dir.file_name().unwrap_or_default().to_string_lossy(),
@@ -9456,10 +10128,10 @@ async fn prepare_parts(
                 .total_bytes
                 .is_some_and(|total| total >= 8 * 1024 * 1024);
     }
-    fs::create_dir_all(part_dir).await?;
+    crate::platform::staging_dir(part_dir)?;
     // Merge checkpoints fingerprint the original bytes, including legacy JSON layouts.
     if !reusable {
-        write_json_atomic(&part_dir.join("transfer.json"), &manifest).await?;
+        write_staging_json(&part_dir.join("transfer.json"), &manifest).await?;
     }
     if let Some(total) = probe.total_bytes {
         let available = crate::platform::available_space(part_dir)?;
@@ -9665,6 +10337,66 @@ fn unique_destination_blocking(directory: &Path, file_name: &str) -> PathBuf {
     directory.join(format!("{}-{}", stem, Uuid::new_v4()))
 }
 
+/// A finished download's staging folder outlives it when another program held
+/// the published file open. Its hidden hard link would keep the data alive
+/// after the user deletes the file, so the next start removes it. `Completed`
+/// is saved only after publication, so nothing in it is needed.
+async fn remove_finished_stage(record: &DownloadRecord, part_dir: &Path) {
+    let ours = part_dir
+        .file_name()
+        .is_some_and(|name| *name == *format!(".fetchrail-{}", record.id));
+    // Leftovers sit beside a folder that outlived its download; listing the
+    // destination for every finished download would slow each start.
+    if ours
+        && record.status == DownloadStatus::Completed
+        && record.torrent.is_none()
+        && fs::remove_dir_all(part_dir).await.is_ok()
+    {
+        crate::staging::remove_leftovers(part_dir).await;
+    }
+}
+
+/// Names the file a staging file was renamed to for publication, so a resume
+/// can put it back if publication did not finish.
+const MOVED_STAGE: &str = "moved";
+
+/// On a drive without hard links the finished staging file is renamed into
+/// place. If publication did not finish, put it back, so the saved ranges are
+/// checked and the download resumes instead of starting over.
+async fn restore_moved_stage(part_dir: &Path, id: Uuid) -> std::io::Result<()> {
+    let stage = part_dir.join("0.part");
+    if fs::try_exists(&stage).await? || fs::try_exists(part_dir.join("publication.json")).await? {
+        return Ok(());
+    }
+    let Ok(moved) = fs::read_to_string(part_dir.join(MOVED_STAGE)).await else {
+        return Ok(());
+    };
+    let moved = PathBuf::from(moved);
+    // Only this download's own hidden assembly file beside its staging folder.
+    let ours = moved.parent() == part_dir.parent()
+        && moved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.') && name.contains(&id.to_string()));
+    if ours
+        && fs::symlink_metadata(&moved)
+            .await
+            .is_ok_and(|m| m.is_file())
+    {
+        crate::platform::publish_noreplace(&moved, &stage)?;
+    }
+    Ok(())
+}
+
+fn hard_link(source: &Path, target: &Path) -> std::io::Result<()> {
+    // Tests stand in for a FAT drive, which has no hard links.
+    #[cfg(test)]
+    if source.with_file_name("no-hard-links").exists() {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    std::fs::hard_link(source, target)
+}
+
 #[cfg(test)]
 fn join_parts(
     part_dir: &Path,
@@ -9729,20 +10461,40 @@ fn join_parts_cancellable(
         }
         // Keep the original resume file until publication. On the same filesystem
         // a hard link avoids reading and writing the entire payload a second time.
-        // Other filesystems and destinations keep the checked copy path below.
-        if std::fs::hard_link(&source, temp_path).is_ok() {
-            let output = std::fs::OpenOptions::new().write(true).open(temp_path)?;
-            if let Some(expected) = expected_sha256 {
-                verify_file_hash(temp_path, expected, cancel)?;
+        // A file system without hard links (FAT, exFAT) renames it instead, after
+        // noting where it went so a resume can put it back. Other cases copy below.
+        let linked = hard_link(&source, temp_path);
+        let moved = match &linked {
+            // Never replace a file already at the assembly name.
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                let mut note = std::fs::File::create(part_dir.join(MOVED_STAGE))?;
+                note.write_all(temp_path.to_string_lossy().as_bytes())?;
+                note.sync_all()?;
+                crate::platform::publish_noreplace(&source, temp_path).is_ok()
             }
-            if output.metadata()?.len() != total {
-                return Err(EngineError::Message(
-                    "Part size changed while joining.".into(),
-                ));
+            _ => false,
+        };
+        let linked = linked.is_ok();
+        if linked || moved {
+            let checked = (|| -> EngineResult<()> {
+                let output = std::fs::OpenOptions::new().write(true).open(temp_path)?;
+                if let Some(expected) = expected_sha256 {
+                    verify_file_hash(temp_path, expected, cancel)?;
+                }
+                if output.metadata()?.len() != total {
+                    return Err(EngineError::Message(
+                        "Part size changed while joining.".into(),
+                    ));
+                }
+                merged.store(total, Ordering::Relaxed);
+                output.sync_all()?;
+                Ok(())
+            })();
+            if checked.is_err() && moved {
+                // Put the only copy back where a resume looks for it.
+                let _ = crate::platform::publish_noreplace(temp_path, &source);
             }
-            merged.store(total, Ordering::Relaxed);
-            output.sync_all()?;
-            return Ok(());
+            return checked;
         }
     }
     let parent = temp_path
@@ -9851,7 +10603,10 @@ mod transfer_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{context_headers, default_settings, reject_html_page, StoredDownload};
+    use super::{
+        context_headers, default_settings, private_assembly_suffix, reject_html_page,
+        unique_destination_blocking, StoredDownload,
+    };
     use crate::model::{BrowserRequestContext, DownloadSettings};
     use chrono::{DateTime, Duration as ChronoDuration, Utc};
     use reqwest::header::{
@@ -10374,6 +11129,7 @@ mod tests {
             request_context: Some(context),
             browser_verification: None,
             mirror_urls: vec!["https://mirror.example.com/file?token=private-source-secret".into()],
+            staging_dir: Some("D:/Downloads/.fetchrail-staged".into()),
         };
         let disk = serde_json::to_string(&stored).unwrap();
         assert!(disk.contains("session=secret"));
@@ -10388,6 +11144,11 @@ mod tests {
         assert_eq!(
             loaded.request_context.unwrap().cookie.as_deref(),
             Some("session=secret")
+        );
+        // A restart must find parts staged next to the destination.
+        assert_eq!(
+            loaded.staging_dir.as_deref(),
+            Some(Path::new("D:/Downloads/.fetchrail-staged"))
         );
         assert!(context_headers(Some(&BrowserRequestContext {
             origin: None,
@@ -10454,6 +11215,34 @@ mod tests {
     fn unsafe_file_names_are_sanitized() {
         assert_eq!(safe_file_name("  report?.zip  "), "report.zip");
         assert_eq!(safe_file_name("..."), "download");
+    }
+
+    #[test]
+    fn long_file_names_leave_room_for_assembly_and_duplicate_names() {
+        let dir = std::env::temp_dir().join(format!("fetchrail-long-name-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let long_extension = format!("report.{}", "x".repeat(200));
+        for raw in [
+            format!("{}.pdf", "é".repeat(150)),
+            "a".repeat(300),
+            long_extension,
+        ] {
+            let name = safe_file_name(&raw);
+            assert!(name.len() <= 140, "{} bytes", name.len());
+            // The hidden assembly file, named as merge_parts names it.
+            let assembly = format!(
+                ".{}.{}.{}{}",
+                safe_file_name(&name),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                private_assembly_suffix(&name)
+            );
+            std::fs::write(dir.join(&assembly), b"x").unwrap();
+            std::fs::write(dir.join(&name), b"x").unwrap();
+            std::fs::write(unique_destination_blocking(&dir, &name), b"x").unwrap();
+        }
+        assert!(safe_file_name(&format!("{}.pdf", "é".repeat(150))).ends_with("é.pdf"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -10807,6 +11596,154 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"existing destination");
         assert_eq!(std::fs::read(&part).unwrap(), payload);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // A drive without hard links (FAT, exFAT) renames the finished staging file
+    // into place instead of copying it, so it needs no room for a second copy.
+    // A failed check puts it back, and a resume undoes an unfinished publication.
+    #[tokio::test]
+    async fn without_hard_links_the_stage_is_moved_and_put_back_for_a_resume() {
+        let root = std::env::temp_dir().join(format!("fetchrail-no-links-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let dir = root.join(format!(".fetchrail-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("no-hard-links"), b"").unwrap();
+        let payload = b"finished bytes".to_vec();
+        let total = payload.len() as u64;
+        std::fs::write(dir.join("0.part"), &payload).unwrap();
+        let ranges = split_ranges(total, 1);
+        let merged = std::sync::atomic::AtomicU64::new(0);
+
+        let rejected = root.join(format!(".file.{id}.rejected.fetchrail-part"));
+        let wrong = "0".repeat(64);
+        assert!(super::join_parts(&dir, &rejected, &ranges, total, &merged, Some(&wrong)).is_err());
+        assert!(!rejected.exists());
+        assert_eq!(std::fs::read(dir.join("0.part")).unwrap(), payload);
+
+        let output = root.join(format!(".file.{id}.moved.fetchrail-part"));
+        super::join_parts(&dir, &output, &ranges, total, &merged, None).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), payload);
+        assert!(!dir.join("0.part").exists(), "moved, not copied");
+
+        super::restore_moved_stage(&dir, id).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("0.part")).unwrap(), payload);
+        assert!(!output.exists());
+
+        // Only this download's own assembly file comes back.
+        std::fs::remove_file(dir.join("0.part")).unwrap();
+        let foreign = root.join("someone-else.bin");
+        std::fs::write(&foreign, b"x").unwrap();
+        std::fs::write(
+            dir.join(super::MOVED_STAGE),
+            foreign.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        super::restore_moved_stage(&dir, id).await.unwrap();
+        assert!(foreign.exists() && !dir.join("0.part").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A finished download's staging folder left behind is removed on the next
+    // start, with its leftovers; an unfinished download's is kept, and so is a
+    // folder not named for the download.
+    #[tokio::test]
+    async fn a_finished_downloads_leftover_stage_is_removed_on_start() {
+        let root = std::env::temp_dir().join(format!("fetchrail-finished-{}", Uuid::new_v4()));
+        let record = |id: Uuid, status: &str| -> DownloadRecord {
+            serde_json::from_value(json!({
+                "id": id, "url": "http://127.0.0.1/file.bin", "fileName": "file.bin",
+                "destination": root.join("file.bin"), "status": status, "totalBytes": 1,
+                "downloadedBytes": 1, "speedBps": 0, "etaSeconds": null,
+                "connections": 1, "error": null, "createdAt": Utc::now(), "finishedAt": null,
+            }))
+            .unwrap()
+        };
+        for (status, kept) in [
+            ("completed", false),
+            ("paused", true),
+            ("downloading", true),
+        ] {
+            let id = Uuid::new_v4();
+            let stage = root.join(format!(".fetchrail-{id}"));
+            let moving = root.join(format!(".fetchrail-{id}.moving"));
+            for folder in [&stage, &moving] {
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::write(folder.join("0.part"), b"x").unwrap();
+            }
+            super::remove_finished_stage(&record(id, status), &stage).await;
+            assert_eq!(stage.exists(), kept, "{status}");
+            assert_eq!(moving.exists(), kept, "{status}");
+        }
+        let id = Uuid::new_v4();
+        let foreign = root.join("Downloads");
+        std::fs::create_dir_all(&foreign).unwrap();
+        super::remove_finished_stage(&record(id, "completed"), &foreign).await;
+        assert!(foreign.exists(), "not named for this download");
+        // Every finished download runs this at start: without its staging
+        // folder the user's folder is not listed, so its leftovers stay.
+        let id = Uuid::new_v4();
+        let moving = root.join(format!(".fetchrail-{id}.moving"));
+        std::fs::create_dir_all(&moving).unwrap();
+        let stage = root.join(format!(".fetchrail-{id}"));
+        super::remove_finished_stage(&record(id, "completed"), &stage).await;
+        assert!(
+            moving.exists(),
+            "listed although its staging folder was gone"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Without hard links the prepared output is the only copy of the staged
+    // bytes. Retiring it, as a change of folder or name does, puts it back.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retiring_a_moved_stage_keeps_the_only_copy() {
+        use super::{open_publication_file, MergeCheckpoint};
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!("fetchrail-retire-moved-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let dir = root.join(format!(".fetchrail-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("no-hard-links"), b"").unwrap();
+        let payload = b"finished bytes".to_vec();
+        let total = payload.len() as u64;
+        std::fs::write(dir.join("0.part"), &payload).unwrap();
+        let manifest = b"{}".to_vec();
+        std::fs::write(dir.join("transfer.json"), &manifest).unwrap();
+        let output = root.join(format!(
+            ".file.bin.{id}.{}{}",
+            Uuid::new_v4(),
+            private_assembly_suffix("file.bin")
+        ));
+        let merged = std::sync::atomic::AtomicU64::new(0);
+        super::join_parts(&dir, &output, &split_ranges(total, 1), total, &merged, None).unwrap();
+        assert!(!dir.join("0.part").exists(), "moved, not copied");
+        std::fs::write(
+            dir.join("merge.json"),
+            serde_json::to_vec(&MergeCheckpoint {
+                file_name: output.file_name().unwrap().to_str().unwrap().into(),
+                total,
+                fingerprint: format!("{:x}", Sha256::digest(&manifest)),
+                expected_sha256: None,
+                identity: Some(open_publication_file(&output).unwrap().0),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let record: DownloadRecord = serde_json::from_value(json!({
+            "id": id, "url": "http://127.0.0.1/file.bin", "fileName": "file.bin",
+            "destination": root.join("file.bin"), "status": "failed", "totalBytes": total,
+            "downloadedBytes": total, "speedBps": 0, "etaSeconds": null,
+            "connections": 1, "error": null, "createdAt": Utc::now(), "finishedAt": null,
+        }))
+        .unwrap();
+
+        super::cleanup_prepared_output(dir.clone(), record)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dir.join("0.part")).unwrap(), payload);
+        assert!(!output.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

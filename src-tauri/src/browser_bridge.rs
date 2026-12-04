@@ -123,6 +123,15 @@ async fn handle_connection(
     Ok(())
 }
 
+/// Gives back a capture's prompt place unless its pin used it.
+struct PromptPlace<'a>(&'a DownloadManager, &'a str);
+
+impl Drop for PromptPlace<'_> {
+    fn drop(&mut self) {
+        self.0.release_prompt(self.1);
+    }
+}
+
 async fn process_request(
     app: &AppHandle,
     manager: &Arc<DownloadManager>,
@@ -146,7 +155,7 @@ async fn process_request(
                     "appVersion": env!("CARGO_PKG_VERSION"),
                     "frontendReady": frontend_ready,
                     "frontendUrl": frontend_url,
-                    "capabilities": ["addDownloads", "addTorrents", "getDownloads", "controlDownload", "showApp", "queues", "scheduling", "connections", "speedLimits", "browserSessions", "getHandoff", "commitHandoff", "abortHandoff", "handoffReceipts", "stableItems", "browserRequestClaims", "torrentOfferReceipts", "sessionHeaders", "sha256", "browserSessionRequests"],
+                    "capabilities": ["addDownloads", "addTorrents", "getDownloads", "controlDownload", "showApp", "queues", "scheduling", "connections", "speedLimits", "browserSessions", "getHandoff", "commitHandoff", "abortHandoff", "handoffReceipts", "stableItems", "browserRequestClaims", "torrentOfferReceipts", "sessionHeaders", "sha256", "browserSessionRequests", "reservePrompt"],
                     "speedLimitBps": settings.speed_limit_bps,
                     "connectionsPerDownload": settings.connections_per_download,
                     "maxConcurrentDownloads": settings.max_concurrent_downloads,
@@ -224,8 +233,23 @@ async fn process_request(
                 Err(error) => NativeResponse::failure(request.id, "CONTROL_FAILED", error),
             }
         }
+        NativeMethod::ReservePrompt => {
+            // The extension asks before it pauses a caught download, so a capture
+            // beyond the prompt caps stays in the browser untouched.
+            let key = format!("{}:0", request.params.handoff_id.as_deref().unwrap());
+            match manager
+                .reserve_prompt(&key, &request.params.items[0].url, false)
+                .await
+            {
+                Ok(room) => NativeResponse::success(request.id, json!({ "room": room })),
+                Err(error) => NativeResponse::failure(request.id, "BAD_REQUEST", error),
+            }
+        }
         NativeMethod::GetHandoff | NativeMethod::AbortHandoff => {
             let key = request.params.handoff_id.as_deref().unwrap();
+            if request.method == NativeMethod::AbortHandoff {
+                manager.release_prompt(&format!("{key}:0"));
+            }
             let state = app.state::<crate::browser_handoff::Handoffs>();
             let mut journal = state.0.lock().await;
             if let Some(offer) = manager.torrent_offer_receipt(key) {
@@ -496,6 +520,15 @@ async fn process_request(
                     }
                 }
                 let result = async {
+                    // A caught download keeps a prompt place before the verification
+                    // GET, so one beyond the caps spends no request.
+                    let reservation = caught.then(|| format!("{request_id}:{index}"));
+                    let _place = reservation.as_deref().map(|key| PromptPlace(manager, key));
+                    if let Some(key) = &reservation {
+                        if !manager.reserve_prompt(key, &item.url, true).await? {
+                            return Err(crate::engine::PROMPTS_FULL.into());
+                        }
+                    }
                     let verification = if captured {
                         Some(
                             manager
@@ -505,6 +538,7 @@ async fn process_request(
                                     item.expected_mime.as_deref(),
                                     item.expected_etag.as_deref(),
                                     item.request_context.as_ref(),
+                                    reservation.as_deref(),
                                 )
                                 .await?,
                         )
@@ -556,7 +590,12 @@ async fn process_request(
                         .await;
                     if let Ok(record) = &result {
                         if let Err(error) = manager
-                            .pin_browser_verification(record.id, verification)
+                            .pin_browser_verification(
+                                record.id,
+                                verification,
+                                caught,
+                                reservation.as_deref(),
+                            )
                             .await
                         {
                             let _ = manager.cancel(record.id).await;
@@ -577,7 +616,7 @@ async fn process_request(
                     }
                     Err(message) => errors.push(json!({
                         "index": index,
-                        "code": "ADD_FAILED",
+                        "code": if message == crate::engine::PROMPTS_FULL { "PROMPTS_FULL" } else { "ADD_FAILED" },
                         "message": message
                     })),
                 }

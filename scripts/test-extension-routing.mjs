@@ -44,22 +44,33 @@ for (const family of ["chromium", "firefox"]) {
   }
   // The before-redirect hop and the final GET may share one webRequest ID.
   // Replay only the final request's own credentials, even when it changes site.
-  for (const mode of ["finalHeaders", "finalUnobserved"]) {
+  // Firefox download items have no finalUrl: they keep the URL the chain began at.
+  for (const mode of ["finalHeaders", "originalItemUrl", "excludedDestination", "finalUnobserved"]) {
     const f = await browserFixture(family);
     f.saved.useBrowserSession = true; await f.boot();
+    // An allowed site may redirect to one the user excluded from automatic capture.
+    if (mode === "excludedDestination") f.saved.captureRules = { excludedHosts: ["other.test"] };
     const original = f.item.url, destination = "https://cdn.other.test/final.zip";
     const start = { requestId: "redirecting", url: original, tabId: 1, incognito: false, method: "GET" };
     f.events.get("headers")({ ...start, requestHeaders: [{ name: "Cookie", value: "source-session" }, { name: "Authorization", value: "source-authorization" }] });
     f.events.get("redirect")({ ...start, redirectUrl: destination, statusCode: 302 });
-    if (mode === "finalHeaders") {
-      f.item.finalUrl = destination;
+    if (mode !== "finalUnobserved") {
+      if (mode === "finalHeaders") f.item.finalUrl = destination;
+      // Firefox ends the paused channel, which removes the observation.
+      else f.faults.afterPause = () => f.events.get("requestError")({ requestId: "redirecting", incognito: false });
       const final = { ...start, url: destination };
       f.events.get("before")(final);
       f.events.get("headers")({ ...final, requestHeaders: [{ name: "Cookie", value: "cdn-session" }] });
     }
     await new Promise(setImmediate);
     f.create();
-    if (mode === "finalHeaders") {
+    if (mode === "excludedDestination") {
+      await f.settle();
+      for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+      assert.deepEqual(f.actions, [], "A redirect to an excluded site never pauses the browser download");
+      assert.equal(f.calls.some(call => call.method === "addDownloads"), false);
+      assert.deepEqual({ ...f.saved.pickupStats.kept }, { EXCLUDED_SITE: 1 });
+    } else if (mode !== "finalUnobserved") {
       await f.settle();
       assert.deepEqual(f.actions, ["pause", "cancel", "erase"]);
       const request = f.calls.find(call => call.method === "addDownloads").params.items[0];
@@ -74,6 +85,29 @@ for (const family of ["chromium", "firefox"]) {
       assert.equal(f.stages.size, 0);
       assert.equal(f.saved.recentOutcomes[0].code, "SESSION_UNAVAILABLE");
     }
+  }
+  // A request first matched after the pause still answers to the exclusions.
+  {
+    const f = await browserFixture(family);
+    f.saved.useBrowserSession = true; await f.boot();
+    f.saved.captureRules = { excludedHosts: ["other.test"] };
+    const chain = (requestId, destination) => {
+      const start = { requestId, url: f.item.url, tabId: 1, incognito: false, method: "GET" };
+      f.events.get("headers")({ ...start, requestHeaders: [{ name: "Cookie", value: "source-session" }] });
+      f.events.get("redirect")({ ...start, redirectUrl: destination, statusCode: 302 });
+      f.events.get("headers")({ ...start, url: destination, requestHeaders: [{ name: "Cookie", value: "destination-session" }] });
+    };
+    chain("first", "https://cdn.allowed.test/final.zip");
+    f.faults.afterPause = () => {
+      f.events.get("requestError")({ requestId: "first", incognito: false });
+      chain("second", "https://cdn.other.test/final.zip");
+    };
+    await new Promise(setImmediate);
+    f.create(); await f.settle();
+    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    assert.deepEqual(f.actions, ["pause", "resume"], "An exclusion found after the pause returns the file to the browser");
+    assert.equal(f.calls.some(call => call.method === "addDownloads"), false);
+    assert.deepEqual({ ...f.saved.pickupStats.kept }, { EXCLUDED_SITE: 1 });
   }
   // Real Firefox can deliver the download before its private/container headers.
   for (const cookieStoreId of ["firefox-private", "firefox-container-1"]) {

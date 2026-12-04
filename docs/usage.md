@@ -10,6 +10,8 @@
 
 Pause a transfer to free a download slot, then resume it when you are ready. If Fetchrail closes during a transfer, the download returns paused on the next launch.
 
+While a download is unfinished, its received data is kept in a hidden `.fetchrail-<id>` folder next to the file, on the drive you chose. Fetchrail removes the folder when the download finishes or you remove it; if another program still has the finished file open, it removes the folder the next time it starts. If you move a paused download to another folder, its data moves with it when you resume. In a synced folder (OneDrive, Dropbox) or on a network share, that unfinished data is synced or written over the network too, so choose a local folder for large downloads.
+
 ### Clipboard link suggestions (opt-in)
 
 Enable **Settings → General → Suggest links copied to clipboard** if you want Fetchrail to recognize newly copied HTTP, HTTPS, FTP, SFTP or magnet links while the app is running. It is off by default. After enabling it, newly copied links appear in a small suggestion bar; select **Review links** to open the normal download confirmation window, or dismiss them. No transfer starts automatically. The existing clipboard contents are ignored when the setting is first enabled.
@@ -18,7 +20,7 @@ Only local clipboard text is examined. Raw clipboard contents and link history a
 
 ### Browser-captured download connections
 
-For a browser-captured HTTP(S) file, Fetchrail preserves the verified full response while checking whether the same file can be requested in byte ranges. A short conditional range check must return the same strong ETag, final URL and total length before parallel downloads and resume are enabled. If the check is refused, unavailable, or inconsistent, the original single connection is preserved. Servers that do not provide a strong identity validator cannot safely resume partial HTTP files; interrupted transfers may restart from the beginning.
+For a browser-captured HTTP(S) file, the verified response starts downloading immediately as the first connection. When the server identifies the file (a strong ETag, or a `Last-Modified` date at least a minute old), Fetchrail also requests the rest of the file in byte ranges. Each range response must repeat the same identity, final URL and exact `Content-Range`. The first valid range response splits the work, and the first connection stops where the next range begins. If range requests are refused, fail, or are too slow to answer, the extra connections stop without writing anything and the original connection finishes the file. A single-use link is therefore never needed twice. Servers that do not identify the file cannot safely resume partial HTTP files; interrupted transfers may restart from the beginning.
 
 ### Replace an expired download link
 
@@ -34,7 +36,7 @@ Paste a direct `ftp://`, `ftps://`, `ftpes://` or `sftp://` file URL in **New do
 
 **FTP** is unencrypted; choose **FTPS** (FTP with TLS) or **SFTP** (SSH file transfer) when connecting with credentials or transferring sensitive content. FTPS requires valid TLS server certificates; `ftps://` and `ftpes://` use explicit TLS on port 21 by default, while port 990 uses implicit TLS. SFTP requires a trusted server SSH host key in `~/.ssh/known_hosts`. When possible, prefer SSH agent authentication because passwords embedded in links may be retained in local download state; Linux stores private state with restricted file permissions, while Windows protects application state with DPAPI.
 
-HTTP servers can supply a strong ETag. FTP and SFTP file length and modification time are weaker signals, so Fetchrail normally uses one connection and starts over after an interruption. To enable parallel ranges and verified restart on a capable remote server, enter an independently trusted **Expected SHA-256** for that one file. The result is verified end-to-end before publication; a mismatched file cannot become a completed download.
+HTTP servers can identify a file with a strong ETag, or with a `Last-Modified` date at least a minute older than the response; either allows parallel ranges and resume. FTP and SFTP file length and modification time are weaker signals, so Fetchrail normally uses one connection and starts over after an interruption. To enable parallel ranges and verified restart on a capable remote server, enter an independently trusted **Expected SHA-256** for that one file. The result is verified end-to-end before publication; a mismatched file cannot become a completed download.
 
 FTP/FTPS and SFTP reuse file-size information from the initial probe instead of repeatedly querying it for every transfer segment. SFTP automatically pipelines reads for higher throughput on high-latency connections, while keeping its total read-ahead memory bounded across parallel connections. These optimizations do not change your download speed limits or the expected-hash requirement for safe resume.
 
@@ -68,7 +70,7 @@ Metalink's declared size is checked against the primary server's HTTP probe befo
 
 ### Desktop HTTP proxy and per-website request limits
 
-In **Settings → Downloads → Network routing**, set the maximum number of simultaneous HTTP requests to a single website (1–32, default 32). This applies across all downloads, including redirect destinations, and does not bypass server `Retry-After` cooldowns. Reducing the limit causes new requests to wait until the currently active ones finish; transfers are not restarted.
+In **Settings → Downloads → Network routing**, set the maximum number of simultaneous HTTP requests to a single website (1–32, default 32). This applies across all downloads, including redirect destinations, and does not bypass server `Retry-After` cooldowns. Reducing the limit causes new requests to wait until the currently active ones finish; transfers are not restarted. At a limit of 1, a caught browser download that needs your confirmation continues in the browser, because waiting for your answer would hold the website's only request.
 
 Choose **HTTP proxy** or **SOCKS5 (remote DNS)** and enter a proxy host and port for the desktop's HTTP/HTTPS download engine. An explicit proxy applies to probes, each segmented connection, retries and browser download handoffs after the next full Fetchrail restart. If the proxy is unreachable, the request fails instead of falling back to a direct connection. Changes are **saved immediately but require restarting the application**; until then both new and active transfers continue using the previous route. **System/default routing** retains the app's existing environment/system proxy behavior. No proxy credentials or proxy URLs are stored in download history or logs.
 

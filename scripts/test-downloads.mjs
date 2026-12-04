@@ -33,7 +33,9 @@ try {
   });
 } catch {}
 assert.equal(running, false, "Close Fetchrail before running the isolated download check.");
-const out = await mkdtemp(join(tmpdir(), "fetchrail-download-check-"));
+// FETCHRAIL_TEST_DOWNLOADS can put downloads on another drive than the app data.
+const downloadsRoot = process.env.FETCHRAIL_TEST_DOWNLOADS ?? tmpdir();
+const out = await mkdtemp(join(downloadsRoot, "fetchrail-download-check-"));
 let app;
 let host;
 const ids = [];
@@ -45,10 +47,16 @@ const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const expectedHash = digest(data);
 let retryFailed = false;
 let probeCooldown = 0;
+let changeReplayTarget = false;
 const probeTimes = [];
 const server = createServer((request, response) => {
   const name = request.url.slice(1);
-  if (name === "probe-cooldown.bin" && request.method === "HEAD") {
+  if (["replay-stable.bin", "replay-changed.bin"].includes(name)) {
+    const target = changeReplayTarget && name === "replay-changed.bin" ? "replacement.bin" : "original.bin";
+    response.writeHead(302, { Location: `/${name}/${target}` }).end();
+    return;
+  }
+  if (name === "probe-cooldown.bin" && request.method !== "HEAD") {
     probeTimes.push(Date.now());
     if (probeCooldown++ === 0) { response.writeHead(429, { "Retry-After": "1" }).end(); return; }
   }
@@ -62,7 +70,10 @@ const server = createServer((request, response) => {
   // File hosts can expose a URL ID and send the real filename only on GET.
   if (request.method !== "HEAD" && name.startsWith("opaque-")) response.setHeader("Content-Disposition",
     `attachment; filename="fallback.bin"; filename*=UTF-8''${name}.rar`);
+  if (request.method !== "HEAD" && name === "late-sorted") response.setHeader("Content-Disposition", 'attachment; filename="late-sorted.zip"');
   response.setHeader("ETag", '"fetchrail-test-v1"');
+  // kernel.org's shape: an old Last-Modified date and no ETag or filename.
+  if (name === "lastmod.bin") { response.removeHeader("ETag"); response.setHeader("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"); }
   const unknown = ["unknown.bin", "zero-head-unknown.bin", "zero-probe.bin"].includes(name);
   if (!unknown && name !== "head-only-size.bin") response.setHeader("Accept-Ranges", "bytes");
   if (request.method === "HEAD") {
@@ -71,6 +82,10 @@ const server = createServer((request, response) => {
     response.end(); return;
   }
   entry.gets = (entry.gets ?? 0) + 1;
+  if (name === "bounded-only.bin" && request.headers.range === "bytes=0-") {
+    response.writeHead(400).end();
+    return;
+  }
   if (name === "no-content.bin") { response.writeHead(204).end(); return; }
   if (request.headers.range && ["zero-probe.bin", "head-only-size.bin"].includes(name)) {
     response.setHeader("Content-Length", 0); response.end(); return;
@@ -89,13 +104,18 @@ const server = createServer((request, response) => {
     response.setHeader("Content-Range", `bytes ${name === "invalid.bin" ? start + 1 : start}-${end}/${data.length}`);
     response.statusCode = 206;
   }
-  if (!unknown) response.setHeader("Content-Length", end - start + 1);
+  if (!unknown && name !== "overlong.bin") response.setHeader("Content-Length", end - start + 1);
   response.flushHeaders();
   entry.active++; entry.peak = Math.max(entry.peak, entry.active);
   const timer = setInterval(() => {
     const next = Math.min(start + 65536, end + 1);
-    response.write(data.subarray(start, next)); start = next;
-    if (start > end) { clearInterval(timer); response.end(); }
+    const chunk = data.subarray(start, next);
+    response.write(name.endsWith("/replacement.bin") ? Buffer.alloc(chunk.length, 7) : chunk);
+    start = next;
+    if (start > end) {
+      clearInterval(timer);
+      response.end(name === "overlong.bin" && end === data.length - 1 ? Buffer.of(7) : undefined);
+    }
   }, 15);
   response.once("close", () => { clearInterval(timer); entry.active--; });
 });
@@ -156,6 +176,7 @@ async function complete(id, connections) {
   assert.equal(item.connections, connections);
   const full = parseStateSnapshot(await read("downloads.json")).find((item) => item.id === id);
   assert.equal(digest(await readFile(full.destination)), expectedHash, "Downloaded bytes must match the original.");
+  await waitFor(() => access(join(dirname(full.destination), `.fetchrail-${id}`)).then(() => false, () => true), "staging folder cleanup");
   assert.equal(item.downloadedBytes, data.length);
   if (process.env.FETCHRAIL_VERIFY_HEALTH === "1") {
     const health = await waitFor(async () => {
@@ -217,7 +238,8 @@ try {
   console.log("PASS: queue start/stop windows gate active transfers and retain partial bytes");
   for (let index = 0; index < 100; index++) await native("ping");
   console.log("PASS: 100 rapid native bridge requests");
-  for (const name of ["zero-head.bin", "zero-head-unknown.bin", "zero-probe.bin", "head-only-size.bin"]) await complete(await add(name), 1);
+  // Metadata comes from the GET, so a HEAD that lies about the size cannot block splitting.
+  for (const [name, connections] of [["zero-head.bin", 4], ["zero-head-unknown.bin", 1], ["zero-probe.bin", 1], ["head-only-size.bin", 1]]) await complete(await add(name), connections);
   const empty = await add("empty.bin");
   const emptyRecord = await waitFor(async () => {
     const item = await record(empty);
@@ -266,8 +288,8 @@ try {
   await native("controlDownload", { downloadId: session.ids[0], action: "resume" });
   if (process.platform === "win32") {
     // Only Windows encrypts the saved credential envelope using the user's DPAPI identity.
-    // Browser verification retains a complete GET and deliberately uses one connection.
-    await complete(session.ids[0], 1);
+    // The restored cookie authorizes every range request, so the file splits.
+    await complete(session.ids[0], 4);
     await waitFor(async () => !parseStateSnapshot(await read("downloads.json")).find((item) => item.id === session.ids[0]).requestContext, "completed session headers are removed from disk");
     console.log("PASS: Windows DPAPI retains browser credentials across a restart, then removes them on completion");
   } else {
@@ -287,7 +309,7 @@ try {
     }] });
     assert.equal(renewed.accepted, 1, "A fresh browser handoff can reauthorize a failed Linux session");
     ids.push(renewed.ids[0]);
-    await complete(renewed.ids[0], 1);
+    await complete(renewed.ids[0], 4);
     console.log("PASS: Linux drops browser credentials on restart, fails closed and accepts a fresh authenticated browser handoff");
   }
   const landing = await add("landing.html");
@@ -347,13 +369,15 @@ try {
     vm.runInContext(await readFile(join(root, "browser-extension", "dist", browser, "background.js"), "utf8"), context);
     listener({ ...item });
     await waitFor(() => vm.runInContext("activeActions", context) === 0, `${browser} extension capture`);
-    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
+    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["reservePrompt", "pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
     assert.equal((await record(captured)).fileName, detectedName);
     assert.equal(observed.get(name)?.gets, 1, "Capture must verify a full GET before accepting the browser handoff.");
     assert.equal(observed.get(name).ranges.length, 0, "Browser verification must retain its full response without a separate range probe.");
     await native("controlDownload", { downloadId: captured, action: "resume" });
-    await complete(captured, 1);
-    assert.equal(observed.get(name).gets, 1, "The transfer must consume its verified GET without fetching the file again.");
+    await complete(captured, 4);
+    const { gets, ranges } = observed.get(name);
+    assert.equal(gets, 1 + ranges.length, "The verified GET is the only request without a byte range.");
+    assert.ok(ranges.length > 0 && ranges.every((range) => range.start > 0), "Range workers fetch only what the verified GET has not covered.");
     events.length = 0;
     Object.assign(item, { id: 43, state: "in_progress", paused: false, error: undefined, startTime: new Date().toISOString(), url: base + "auth.bin" });
     listener({ ...item });
@@ -373,10 +397,10 @@ try {
     webRequest({ url: base + detectedName, tabId: 11, incognito: false, method: "GET", requestHeaders: [{ name: "Cookie", value: "wrong-regular-session" }] });
     listener({ ...item });
     await waitFor(() => vm.runInContext("activeActions", context) === 0, `${browser} private session capture`);
-    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
+    assert.deepEqual(events.filter(event => !["search", "ping"].includes(event)), ["reservePrompt", "pause", "addDownloads", "cancel", "commitHandoff", "erase"]);
     assert.equal((await record(captured)).requestContext, undefined);
     await native("controlDownload", { downloadId: captured, action: "resume" });
-    await complete(captured, 1);
+    await complete(captured, 4);
     console.log(`PASS: ${browser} regular/private extension capture through the real native host and engine, exact SHA-256, browser fallback`);
   }
   for (const item of [{ url: base + "auth.bin" }, { url: base + "range.bin", expectedBytes: data.length + 1 },
@@ -389,17 +413,37 @@ try {
   ids.push(verifiedFullGet.ids[0]);
   assert.equal((await record(verifiedFullGet.ids[0])).status, "paused", "A captured click-monitor download waits for the user's prompt before transferring.");
   await native("controlDownload", { downloadId: verifiedFullGet.ids[0], action: "resume" });
+  // Every range response is off by one byte, so the range workers stand down and
+  // the verified GET finishes the file alone.
   await complete(verifiedFullGet.ids[0], 1);
-  assert.equal(observed.get("invalid.bin").gets, 1, "The browser handoff must consume its verified GET.");
-  assert.equal(observed.get("invalid.bin").ranges.length, 0, "A verified full GET does not need a byte-range response.");
-  console.log("PASS: browser capture rejects authentication and size/type mismatches, and consumes a valid full GET without relying on broken range responses");
+  const brokenRanges = observed.get("invalid.bin");
+  assert.equal(brokenRanges.gets, 1 + brokenRanges.ranges.length, "The browser handoff must consume its verified GET.");
+  assert.ok(brokenRanges.ranges.every((range) => range.start > 0), "Refused ranges never refetch the file from the start.");
+  // The extension asks for a prompt place before it pauses a caught download.
+  assert.equal((await native("reservePrompt", { handoffId: randomUUID(), items: [{ url: base + "lastmod.bin" }] })).room, true);
+  const dated = await native("addDownloads", { source: "clickMonitor", items: [{ url: base + "lastmod.bin" }] });
+  assert.equal(dated.accepted, 1, "An old Last-Modified date identifies a file that has no ETag or filename.");
+  ids.push(dated.ids[0]);
+  await native("controlDownload", { downloadId: dated.ids[0], action: "resume" });
+  await complete(dated.ids[0], 4);
+  console.log("PASS: browser capture rejects authentication and size/type mismatches, finishes on its verified GET when ranges are broken, and splits a Last-Modified-only file");
   const opaque = await add("opaque-manual");
   assert.equal((await complete(opaque, 4)).fileName, "opaque-manual.rar", "GET filename must also be detected when HEAD advertises ranges without a name.");
   console.log("PASS: server filenames replace URL IDs before capture prompts and for manually added downloads");
   const sorted = await add("sorted.zip");
   await complete(sorted, 4);
   await waitFor(async () => parseStateSnapshot(await read("downloads.json")).find((item) => item.id === sorted).destination === join(out, "Sorted", "sorted.zip"), "category folder", 5000);
-  console.log("PASS: a file ending sorts the download into its category's folder");
+  // A name only the GET gives sorts the file before any byte is staged; its parts follow it.
+  const late = await add("late-sorted");
+  await waitFor(async () => (await record(late))?.downloadedBytes > 0, "late-sorted progress");
+  await native("controlDownload", { downloadId: late, action: "pause" });
+  await waitFor(async () => (await record(late))?.status === "paused", "late-sorted pause");
+  await access(join(out, "Sorted", `.fetchrail-${late}`, "transfer.json"));
+  await assert.rejects(access(join(out, `.fetchrail-${late}`)), "Parts follow the file into its category's folder.");
+  await native("controlDownload", { downloadId: late, action: "resume" });
+  await complete(late, 4);
+  await waitFor(async () => parseStateSnapshot(await read("downloads.json")).find((item) => item.id === late).destination === join(out, "Sorted", "late-sorted.zip"), "late category folder", 5000);
+  console.log("PASS: a file ending sorts the download into its category's folder, and its parts follow");
   const collisionA = await add("collision-a.bin");
   const collisionB = await add("collision-b.bin");
   await complete(collisionA, 4); await complete(collisionB, 4);
@@ -417,11 +461,14 @@ try {
   await delay(250);
   const snapshot = await record(paused);
   assert.equal(snapshot.status, "paused");
+  const pausedRecord = parseStateSnapshot(await read("downloads.json")).find((item) => item.id === paused);
+  await access(join(dirname(pausedRecord.destination), `.fetchrail-${paused}`, "transfer.json"));
+  await assert.rejects(access(join(stateDir, "parts", paused)), "Parts stage on the destination's drive, not in the app data folder.");
   await delay(300); assert.equal((await record(paused)).downloadedBytes, snapshot.downloadedBytes);
   await native("controlDownload", { downloadId: paused, action: "resume" });
   await complete(paused, 4);
   assert.ok(observed.get("pause.bin").ranges.some((range) => range.start % (data.length / 4) !== 0));
-  console.log("PASS: pause stops traffic, resume continues saved segments");
+  console.log("PASS: pause stops traffic, resume continues saved segments staged beside the file");
   const recovery = await add("restart.bin");
   await waitFor(async () => (await record(recovery))?.downloadedBytes > 0, "restart progress");
   app.kill(); await new Promise((done) => app.once("exit", done));
@@ -453,6 +500,83 @@ try {
   assert.equal((await record(invalid)).speedBps, 0);
   assert.equal((await record(invalid)).downloadedBytes, invalidSnapshot.downloadedBytes);
   console.log("PASS: scheduling, cancellation, invalid ranges, failed-progress cleanup");
+
+  await complete(await add("bounded-only.bin"), 4);
+  console.log("PASS: manual downloads fall back to bounded ranges after open-ended rejection");
+  const overlong = await add("overlong.bin", { connections: 1 });
+  for (const attempt of ["start", "resume"]) {
+    if (attempt === "resume") await native("controlDownload", { downloadId: overlong, action: "resume" });
+    const item = await waitFor(async () => {
+      const current = await record(overlong);
+      assert.notEqual(current?.status, "completed", "A rejected response must never publish");
+      return current?.status === "failed" && current;
+    }, `overlong response ${attempt}`);
+    assert.match(item.error, /more bytes than requested/);
+    await assert.rejects(access(join(out, "overlong.bin")), { code: "ENOENT" });
+  }
+  console.log("PASS: start and resume reject overlong bodies without publishing");
+
+  async function capturePaused(name) {
+    const handoffId = randomUUID();
+    const source = "browserBatch";
+    const added = await native("addDownloads", { source, handoffProtocol: 2, startPaused: true,
+      items: [{ url: base + name, expectedBytes: data.length }] }, handoffId);
+    assert.equal(added.accepted, 1);
+    const id = added.ids[0]; ids.push(id);
+    await native("commitHandoff", { handoffId, autoStart: false, source });
+    return id;
+  }
+  for (let count = 0; count < 10; count++) {
+    const id = await capturePaused(`cancel-capture-${count}.bin`);
+    await native("controlDownload", { downloadId: id, action: "resume" });
+    await native("controlDownload", { downloadId: id, action: "cancel" });
+    assert.equal((await record(id)).status, "cancelled");
+  }
+  assert.ok((await native("ping")).capabilities.includes("controlDownload"));
+  console.log("PASS: release app survives repeated cancellation during capture startup");
+
+  if (process.platform === "win32") {
+    const stable = await capturePaused("replay-stable.bin");
+    const changed = await capturePaused("replay-changed.bin");
+    app.kill(); await new Promise((done) => app.once("exit", done));
+    changeReplayTarget = true;
+    await launch();
+    await native("controlDownload", { downloadId: stable, action: "resume" });
+    await complete(stable, 4);
+    await native("controlDownload", { downloadId: changed, action: "resume" });
+    const refused = await waitFor(async () => {
+      const item = await record(changed);
+      assert.notEqual(item?.status, "completed", "Matching ETags cannot bind different resources");
+      return item?.status === "failed" && item;
+    }, "changed redirect refusal after restart");
+    assert.match(refused.error, /different file/);
+    const saved = parseStateSnapshot(await read("downloads.json")).find(item => item.id === changed);
+    await assert.rejects(access(saved.destination), { code: "ENOENT" });
+    console.log("PASS: restart resumes the original redirected resource and rejects a different one with the same ETag");
+  }
+
+  const reserve = url => native("reservePrompt", { handoffId: randomUUID(), items: [{ url }] });
+  let room = true;
+  for (let count = 0; room && count <= 32; count++) room = (await reserve(base + "overflow.bin")).room;
+  assert.equal(room, false, "Fill the destination origin's prompt quota");
+  const redirect = createServer((_, response) => response.writeHead(302, { Location: base + "overflow.bin" }).end());
+  await new Promise(done => redirect.listen(0, "127.0.0.1", done));
+  try {
+    const url = `http://127.0.0.1:${redirect.address().port}/redirect`;
+    const result = await native("addDownloads", { source: "clickMonitor", items: [{ url }] });
+    assert.equal(result.accepted, 0);
+    assert.equal(observed.get("overflow.bin")?.gets ?? 0, 0, "Do not verify at a redirected origin whose prompt quota is full");
+  } finally {
+    redirect.closeAllConnections(); await new Promise(done => redirect.close(done));
+  }
+  console.log("PASS: a redirect into a full prompt origin sends zero GETs to the destination");
+
+  app.kill(); await new Promise((done) => app.once("exit", done));
+  await writeFile(join(stateDir, "settings.json"), JSON.stringify({ ...settings, maxRequestsPerOrigin: 1 }));
+  assert.equal((await reserve(base + "limit.bin")).room, false);
+  await launch();
+  assert.equal((await reserve(base + "limit.bin")).room, false);
+  console.log("PASS: open and closed desktop both decline waiting prompts at an origin limit of one");
 } catch (error) {
   console.error("Test app state:", { exitCode: app?.exitCode, signalCode: app?.signalCode });
   // Keep only fixture counters/statuses; never copy stored browser credentials.
@@ -474,6 +598,6 @@ try {
   if (app?.pid && app.exitCode == null && app.signalCode == null) { app.kill(); await new Promise((done) => app.once("exit", done)); }
   server.closeAllConnections(); await new Promise((done) => server.close(done));
   await fixture.cleanup();
-  assert.ok(resolve(out).startsWith(resolve(tmpdir()) + sep + "fetchrail-download-check-"));
+  assert.ok(resolve(out).startsWith(resolve(downloadsRoot) + sep + "fetchrail-download-check-"));
   await rm(out, { recursive: true, force: true });
 }

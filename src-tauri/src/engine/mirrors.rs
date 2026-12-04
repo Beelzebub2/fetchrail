@@ -149,7 +149,7 @@ mod tests {
         let probe = ProbeResult {
             total_bytes: Some(512),
             accepts_ranges: true,
-            validator: Some(StrongEtag("\"v1\"".into())),
+            validator: Some(Validator("\"v1\"".into())),
             final_url: Some(Url::parse("https://a.example.com/file").unwrap()),
             suggested_file_name: None,
         };
@@ -171,7 +171,7 @@ mod tests {
         let probe = ProbeResult {
             total_bytes: Some(512),
             accepts_ranges: true,
-            validator: Some(StrongEtag("\"ok\"".into())),
+            validator: Some(Validator("\"ok\"".into())),
             final_url: Some(source.clone()),
             suggested_file_name: None,
         };

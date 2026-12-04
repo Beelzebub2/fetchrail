@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { browserFixture } from "./fixtures/extension-browser.mjs";
+
+// Every browser download that stays in the browser leaves a countable reason,
+// and the pickup state survives a background-worker restart.
+const kept = f => f.saved.pickupStats?.kept ?? {};
+
+for (const family of ["chromium", "firefox"]) {
+  for (const [code, setup] of [
+    ["AUTOMATIC_OFF", f => { f.saved.automaticDownloads = false; }],
+    ["EXCLUDED_SITE", f => { f.saved.captureRules = { excludedHosts: ["files.test"] }; }],
+    ["EXCLUDED_TYPE", f => { f.saved.captureRules = { excludedExtensions: ["zip"] }; }],
+    ["BELOW_MINIMUM", f => { f.saved.captureRules = { minimumBytes: 16384 }; }],
+    ["UNKNOWN_SIZE", f => { f.saved.captureRules = { minimumBytes: 1 }; f.item.totalBytes = -1; }],
+    ["NOT_HTTP", f => { f.item.url = f.item.finalUrl = "blob:https://files.test/generated"; }],
+    ["PAUSED_IN_BROWSER", f => { f.item.paused = true; }],
+    ["ENDED_IN_BROWSER", f => { f.item.state = "complete"; }],
+    ["UNSUPPORTED_METHOD", f => { f.events.get("before")({ requestId: "form", url: f.item.url, tabId: 1, incognito: false, method: "POST" }); }],
+    ["STAGE_REJECTED", f => { f.item.url = f.item.finalUrl = "https://files.test/reject.zip"; }],
+    // The app refuses a capture whose prompt would exceed the waiting-prompt caps.
+    ["PROMPTS_FULL", f => { f.faults.native = request => request.method === "addDownloads"
+      ? { accepted: 0, ids: [], errors: [{ index: 0, code: "PROMPTS_FULL", message: "Too many files are waiting for confirmation." }] } : undefined; }],
+    ["TRANSPORT", f => { f.faults.offline = true; }],
+  ]) {
+    const f = await browserFixture(family);
+    setup(f);
+    await new Promise(setImmediate);
+    f.create(); f.create(); await f.settle();
+    if (family === "chromium") f.events.get("filename")({ ...f.item }, () => {});
+    await f.settle();
+    assert.deepEqual(kept(f), { [code]: 1 }, `${family} ${code}: one reason per download, never double-counted`);
+    assert.equal(f.saved.pickupStats.recent[0].code, code);
+    assert.equal(f.saved.pickupStats.accepted, 0);
+    assert.ok(!JSON.stringify(f.saved.pickupStats).includes("files.test"), "Pickup stats hold no URLs");
+    const state = await f.send({ type: "recoveryState" });
+    assert.deepEqual({ ...state.result.pickup.kept }, { [code]: 1 },"The companion can show why the file stayed in the browser");
+  }
+
+  // A prompt beyond the app's caps is refused before the browser pauses its
+  // download and before any verification request.
+  const full = await browserFixture(family);
+  full.faults.native = request => request.method === "reservePrompt" ? { room: false } : undefined;
+  full.create(); await full.settle();
+  if (family === "chromium") full.events.get("filename")({ ...full.item }, () => {});
+  await full.settle();
+  assert.deepEqual(full.saved.pickupStats.kept, { PROMPTS_FULL: 1 });
+  assert.deepEqual(full.actions, [], `${family}: the browser download is never paused`);
+  assert.deepEqual(full.calls.map(call => call.method), ["reservePrompt"], `${family}: no verification request`);
+
+  // Attempts and acceptances make the pickup rate measurable.
+  const counted = await browserFixture(family);
+  const fresh = { ...counted.item };
+  counted.create(); await counted.settle();
+  counted.create({ ...fresh, id: 43, url: "https://files.test/reject.zip", finalUrl: "https://files.test/reject.zip" });
+  await counted.settle();
+  assert.equal(counted.saved.pickupStats.attempted, 2);
+  assert.equal(counted.saved.pickupStats.accepted, 1);
+  assert.deepEqual(counted.saved.pickupStats.kept, { STAGE_REJECTED: 1 });
+  await counted.boot();
+  counted.create({ ...fresh, id: 44, url: "https://files.test/third.zip", finalUrl: "https://files.test/third.zip" });
+  await counted.settle();
+  assert.equal(counted.saved.pickupStats.attempted, 3, "Counts survive a worker restart");
+  assert.equal(counted.saved.pickupStats.accepted, 2);
+
+  // Private-window downloads are never recorded in ordinary storage.
+  const hidden = await browserFixture(family);
+  Object.assign(hidden.item, { incognito: true, url: "blob:https://files.test/private", finalUrl: "blob:https://files.test/private" });
+  hidden.create(); await hidden.settle();
+  assert.equal(hidden.saved.pickupStats, undefined);
+
+  // A download still waiting for its first bytes resumes that wait after a restart.
+  const waiting = await browserFixture(family);
+  waiting.item.bytesReceived = 0;
+  waiting.create(); await waiting.settle();
+  assert.equal(waiting.stages.size, 0);
+  waiting.timers.length = 0; // The worker's timers die with it.
+  await waiting.boot();
+  await waiting.settle();
+  waiting.item.bytesReceived = 1; // Byte progress has no change event: only the poll can see it.
+  for (let i = 0; i < 10 && !waiting.stages.size; i++) await waiting.tick();
+  await waiting.settle();
+  assert.equal([...waiting.stages.values()][0]?.committed, true, `${family}: the restarted worker must still take the waiting download`);
+  assert.deepEqual(waiting.actions, ["pause", "cancel", "erase"]);
+
+  // A download returned to the browser is never taken again after a restart.
+  const returned = await browserFixture(family, { offline: true });
+  returned.create(); await returned.settle();
+  assert.deepEqual(returned.actions, ["pause", "resume"]);
+  returned.faults.offline = false;
+  await returned.boot(); await returned.settle();
+  returned.events.get("changed")({ id: returned.item.id, paused: { current: false } });
+  if (family === "chromium") {
+    let released = 0;
+    returned.events.get("filename")({ ...returned.item }, () => released++);
+    assert.equal(released, 1, "A processed download's filename is released at once");
+  }
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  await returned.settle();
+  assert.deepEqual(returned.actions, ["pause", "resume"], "Restart must not capture a file already left in the browser");
+
+  // The event that wakes a worker can arrive before its pickup state is restored.
+  if (family === "chromium") {
+    const woken = await browserFixture(family, { offline: true });
+    woken.create(); await woken.settle();
+    woken.faults.offline = false;
+    const session = woken.api.storage.session, get = session.get;
+    let restore;
+    session.get = key => key === "pickupState" ? new Promise(done => { restore = () => done(get.call(session, key)); }) : get.call(session, key);
+    await woken.boot();
+    let released = 0;
+    woken.events.get("filename")({ ...woken.item }, () => released++);
+    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    assert.equal(woken.evaluate("activeActions"), 1, "A decision waiting for the restore blocks an extension reload");
+    restore();
+    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    await woken.settle();
+    assert.equal(released, 1, "The held filename is released once the state shows the file was processed");
+    assert.deepEqual(woken.actions, ["pause", "resume"], "A woken worker must restore pickup state before deciding");
+  }
+
+  // A wait that never sees data ends with a reason instead of polling forever.
+  const stalled = await browserFixture(family);
+  stalled.item.bytesReceived = 0;
+  stalled.create(); await stalled.settle();
+  stalled.evaluate(`eligibility.get(${stalled.item.id}).started -= 6 * 60 * 1000`);
+  await stalled.tick();
+  assert.deepEqual(kept(stalled), { NO_DATA: 1 });
+  assert.equal(stalled.timers.length, 0, "An expired wait stops polling");
+  assert.equal(stalled.evaluate("eligibility.size"), 0);
+
+  console.log(`PASS ${family}: explainable pickup reasons, pickup counts and restart-safe pickup state`);
+}
