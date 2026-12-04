@@ -1979,6 +1979,7 @@ impl DownloadManager {
                             .into(),
                     );
                 }
+                remove_finished_stage(&record, &part_dir).await;
                 if record.torrent.is_none() {
                     match recover_verified_publication(&part_dir, &mut record).await {
                         Ok(Some(file)) => recovered_publications.push((part_dir.clone(), file)),
@@ -10245,6 +10246,20 @@ fn unique_destination_blocking(directory: &Path, file_name: &str) -> PathBuf {
     directory.join(format!("{}-{}", stem, Uuid::new_v4()))
 }
 
+/// A finished download's staging folder outlives it when another program held
+/// the published file open. Its hidden hard link would keep the data alive
+/// after the user deletes the file, so the next start removes it. `Completed`
+/// is saved only after publication, so nothing in it is needed.
+async fn remove_finished_stage(record: &DownloadRecord, part_dir: &Path) {
+    let ours = part_dir
+        .file_name()
+        .is_some_and(|name| *name == *format!(".fetchrail-{}", record.id));
+    if ours && record.status == DownloadStatus::Completed && record.torrent.is_none() {
+        let _ = fs::remove_dir_all(part_dir).await;
+        crate::staging::remove_leftovers(part_dir).await;
+    }
+}
+
 /// Names the file a staging file was renamed to for publication, so a resume
 /// can put it back if publication did not finish.
 const MOVED_STAGE: &str = "moved";
@@ -11529,6 +11544,45 @@ mod tests {
         .unwrap();
         super::restore_moved_stage(&dir, id).await.unwrap();
         assert!(foreign.exists() && !dir.join("0.part").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A finished download's staging folder left behind is removed on the next
+    // start, with its leftovers; an unfinished download's is kept, and so is a
+    // folder not named for the download.
+    #[tokio::test]
+    async fn a_finished_downloads_leftover_stage_is_removed_on_start() {
+        let root = std::env::temp_dir().join(format!("fetchrail-finished-{}", Uuid::new_v4()));
+        let record = |id: Uuid, status: &str| -> DownloadRecord {
+            serde_json::from_value(json!({
+                "id": id, "url": "http://127.0.0.1/file.bin", "fileName": "file.bin",
+                "destination": root.join("file.bin"), "status": status, "totalBytes": 1,
+                "downloadedBytes": 1, "speedBps": 0, "etaSeconds": null,
+                "connections": 1, "error": null, "createdAt": Utc::now(), "finishedAt": null,
+            }))
+            .unwrap()
+        };
+        for (status, kept) in [
+            ("completed", false),
+            ("paused", true),
+            ("downloading", true),
+        ] {
+            let id = Uuid::new_v4();
+            let stage = root.join(format!(".fetchrail-{id}"));
+            let moving = root.join(format!(".fetchrail-{id}.moving"));
+            for folder in [&stage, &moving] {
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::write(folder.join("0.part"), b"x").unwrap();
+            }
+            super::remove_finished_stage(&record(id, status), &stage).await;
+            assert_eq!(stage.exists(), kept, "{status}");
+            assert_eq!(moving.exists(), kept, "{status}");
+        }
+        let id = Uuid::new_v4();
+        let foreign = root.join("Downloads");
+        std::fs::create_dir_all(&foreign).unwrap();
+        super::remove_finished_stage(&record(id, "completed"), &foreign).await;
+        assert!(foreign.exists(), "not named for this download");
         std::fs::remove_dir_all(root).unwrap();
     }
 

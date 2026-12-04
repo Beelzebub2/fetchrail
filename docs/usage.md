@@ -10,7 +10,7 @@
 
 Pause a transfer to free a download slot, then resume it when you are ready. If Fetchrail closes during a transfer, the download returns paused on the next launch.
 
-While a download is unfinished, its received data is kept in a hidden `.fetchrail-<id>` folder next to the file, on the drive you chose. Fetchrail removes the folder when the download finishes or you remove it. If you move a paused download to another folder, its data moves with it when you resume.
+While a download is unfinished, its received data is kept in a hidden `.fetchrail-<id>` folder next to the file, on the drive you chose. Fetchrail removes the folder when the download finishes or you remove it; if another program still has the finished file open, it removes the folder the next time it starts. If you move a paused download to another folder, its data moves with it when you resume. In a synced folder (OneDrive, Dropbox) or on a network share, that unfinished data is synced or written over the network too, so choose a local folder for large downloads.
 
 ### Clipboard link suggestions (opt-in)
 
