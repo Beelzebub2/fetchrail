@@ -766,7 +766,7 @@ async function routeBrowserDownload(item) {
       if (receipt.state !== "staged") throw error;
       result = { accepted: receipt.ids.length, ids: receipt.ids, errors: [] };
     }
-    if (result.accepted !== 1 || !result.ids[0]) throw nativeError("STAGE_REJECTED", result.errors[0]?.message ?? "The app could not verify this file.");
+    if (result.accepted !== 1 || !result.ids[0]) throw nativeError(result.errors[0]?.code === "PROMPTS_FULL" ? "PROMPTS_FULL" : "STAGE_REJECTED", result.errors[0]?.message ?? "The app could not verify this file.");
     handoff.phase = "staged"; await saveHandoff(handoff);
     await ensureCaptureSession(captureSession);
     const [latest] = await api.downloads.search({ id: item.id });

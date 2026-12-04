@@ -556,7 +556,7 @@ async fn process_request(
                         .await;
                     if let Ok(record) = &result {
                         if let Err(error) = manager
-                            .pin_browser_verification(record.id, verification)
+                            .pin_browser_verification(record.id, verification, caught)
                             .await
                         {
                             let _ = manager.cancel(record.id).await;
@@ -577,7 +577,7 @@ async fn process_request(
                     }
                     Err(message) => errors.push(json!({
                         "index": index,
-                        "code": "ADD_FAILED",
+                        "code": if message == crate::engine::PROMPTS_FULL { "PROMPTS_FULL" } else { "ADD_FAILED" },
                         "message": message
                     })),
                 }

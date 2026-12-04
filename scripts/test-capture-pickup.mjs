@@ -17,6 +17,9 @@ for (const family of ["chromium", "firefox"]) {
     ["ENDED_IN_BROWSER", f => { f.item.state = "complete"; }],
     ["UNSUPPORTED_METHOD", f => { f.events.get("before")({ requestId: "form", url: f.item.url, tabId: 1, incognito: false, method: "POST" }); }],
     ["STAGE_REJECTED", f => { f.item.url = f.item.finalUrl = "https://files.test/reject.zip"; }],
+    // The app refuses a capture whose prompt would exceed the waiting-prompt caps.
+    ["PROMPTS_FULL", f => { f.faults.native = request => request.method === "addDownloads"
+      ? { accepted: 0, ids: [], errors: [{ index: 0, code: "PROMPTS_FULL", message: "Too many files are waiting for confirmation." }] } : undefined; }],
     ["TRANSPORT", f => { f.faults.offline = true; }],
   ]) {
     const f = await browserFixture(family);

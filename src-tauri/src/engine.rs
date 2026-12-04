@@ -93,6 +93,9 @@ const REMOVED_EVENT: &str = "fetchrail://download-removed";
 const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+/// The refusal of a capture whose prompt would exceed the waiting-prompt caps.
+pub(crate) const PROMPTS_FULL: &str =
+    "Too many files are waiting for confirmation. This one continues in the browser.";
 /// A body silent this long is replaced like a slow peer, well before the read timeout.
 const BODY_STALL: Duration = Duration::from_secs(15);
 
@@ -4182,6 +4185,7 @@ impl DownloadManager {
         &self,
         id: Uuid,
         verification: Option<BrowserVerification>,
+        prompt: bool,
     ) -> Result<(), String> {
         let task = self.task(id).await?;
         if let Some(verification) = verification {
@@ -4189,9 +4193,19 @@ impl DownloadManager {
             *task.browser_verification.lock().unwrap() = Some(verification.probe);
             *task.prefetched.lock().unwrap() =
                 Some(grow::Primary::new(verification.response, false));
-            self.prompt_pins
-                .pin(&task, origin, ORIGIN_REQUEST_LIMIT.load(Ordering::Acquire))
+            let admitted = self
+                .prompt_pins
+                .pin(
+                    &task,
+                    origin,
+                    ORIGIN_REQUEST_LIMIT.load(Ordering::Acquire),
+                    prompt,
+                )
                 .await;
+            if !admitted {
+                drop(task.prefetched.lock().unwrap().take());
+                return Err(PROMPTS_FULL.into());
+            }
         }
         task.record
             .write()

@@ -1027,9 +1027,11 @@ async fn waiting_capture(client: &Client, server: &TestServer) -> Arc<DownloadTa
 
 // A capture waiting for its prompt keeps its verified response, and with it an
 // origin and a global permit. Waiting prompts hold at most a quarter of either
-// budget and never an origin's last permit; the oldest are released first.
+// budget and never an origin's last permit. A prompt never gives its response
+// up: one beyond the caps is refused, so its download stays in the browser.
+// Page-batch items waiting to start release their oldest responses instead.
 #[tokio::test]
-async fn waiting_prompts_hold_a_bounded_share_of_transfer_permits() {
+async fn waiting_prompts_keep_their_responses_and_refuse_beyond_the_caps() {
     let server = TestServer::new(64 * 1024, "normal");
     let client = download_client_builder().no_proxy().build().unwrap();
     let held = |task: &Arc<DownloadTask>| task.prefetched.lock().unwrap().is_some();
@@ -1037,41 +1039,68 @@ async fn waiting_prompts_hold_a_bounded_share_of_transfer_permits() {
 
     // An origin limit of 8 lets waiting prompts hold 2 of its permits.
     let mut first = Vec::new();
-    for _ in 0..3 {
+    for expected in [true, true, false] {
         let task = waiting_capture(&client, &server).await;
-        pins.pin(&task, "https://one.test".into(), 8).await;
+        assert_eq!(
+            pins.pin(&task, "https://one.test".into(), 8, true).await,
+            expected
+        );
         first.push(task);
     }
-    assert_eq!(
-        first.iter().map(held).collect::<Vec<_>>(),
-        [false, true, true]
+    assert!(
+        held(&first[0]) && held(&first[1]),
+        "a waiting prompt keeps its response"
     );
 
     // A started download owns its response and no longer counts as waiting.
-    first[2].record.write().await.status = DownloadStatus::Downloading;
+    first[1].record.write().await.status = DownloadStatus::Downloading;
     let next = waiting_capture(&client, &server).await;
-    pins.pin(&next, "https://one.test".into(), 8).await;
-    assert!(held(&first[1]) && held(&first[2]) && held(&next));
+    assert!(pins.pin(&next, "https://one.test".into(), 8, true).await);
+    assert!(held(&first[0]) && held(&first[1]) && held(&next));
 
     // With one request per origin, a prompt never holds that permit.
     let lone = waiting_capture(&client, &server).await;
-    pins.pin(&lone, "https://two.test".into(), 1).await;
-    assert!(!held(&lone));
+    assert!(!pins.pin(&lone, "https://two.test".into(), 1, true).await);
 
-    // At most 16 across all origins: the newest are kept.
-    let mut many = Vec::new();
+    // At most 16 across all origins.
+    let pins = prompt_pins::PromptPins::default();
+    let (mut tasks, mut many) = (Vec::new(), Vec::new());
     for index in 0..17 {
         let task = waiting_capture(&client, &server).await;
-        pins.pin(&task, format!("https://site-{index}.test"), 32)
-            .await;
-        many.push(task);
+        many.push(
+            pins.pin(&task, format!("https://site-{index}.test"), 32, true)
+                .await,
+        );
+        tasks.push(task);
     }
-    assert!(!held(&many[0]) && many[1..].iter().all(held));
+    assert_eq!(many.iter().filter(|&&admitted| admitted).count(), 16);
+    assert!(!many[16], "the newest prompt beyond the cap is refused");
+    assert!(tasks[..16].iter().all(held));
+
+    // Batch items release their oldest responses and never displace a prompt.
+    let pins = prompt_pins::PromptPins::default();
+    let prompt = waiting_capture(&client, &server).await;
     assert!(
-        !held(&first[1]) && !held(&next),
-        "older prompts are released first"
+        pins.pin(&prompt, "https://three.test".into(), 8, true)
+            .await
     );
-    assert!(held(&first[2]), "a running download is never touched");
+    let mut batch = Vec::new();
+    for _ in 0..3 {
+        let task = waiting_capture(&client, &server).await;
+        assert!(pins.pin(&task, "https://three.test".into(), 8, false).await);
+        batch.push(task);
+    }
+    assert!(held(&prompt));
+    assert_eq!(
+        batch.iter().map(held).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    let second = waiting_capture(&client, &server).await;
+    assert!(
+        pins.pin(&second, "https://three.test".into(), 8, true)
+            .await
+    );
+    assert!(held(&prompt) && held(&second) && !held(&batch[2]));
 }
 
 // 204 is a success status with no file. The first response must refuse it
