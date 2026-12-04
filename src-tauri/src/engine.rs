@@ -10254,8 +10254,13 @@ async fn remove_finished_stage(record: &DownloadRecord, part_dir: &Path) {
     let ours = part_dir
         .file_name()
         .is_some_and(|name| *name == *format!(".fetchrail-{}", record.id));
-    if ours && record.status == DownloadStatus::Completed && record.torrent.is_none() {
-        let _ = fs::remove_dir_all(part_dir).await;
+    // Leftovers sit beside a folder that outlived its download; listing the
+    // destination for every finished download would slow each start.
+    if ours
+        && record.status == DownloadStatus::Completed
+        && record.torrent.is_none()
+        && fs::remove_dir_all(part_dir).await.is_ok()
+    {
         crate::staging::remove_leftovers(part_dir).await;
     }
 }
@@ -11583,6 +11588,17 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         super::remove_finished_stage(&record(id, "completed"), &foreign).await;
         assert!(foreign.exists(), "not named for this download");
+        // Every finished download runs this at start: without its staging
+        // folder the user's folder is not listed, so its leftovers stay.
+        let id = Uuid::new_v4();
+        let moving = root.join(format!(".fetchrail-{id}.moving"));
+        std::fs::create_dir_all(&moving).unwrap();
+        let stage = root.join(format!(".fetchrail-{id}"));
+        super::remove_finished_stage(&record(id, "completed"), &stage).await;
+        assert!(
+            moving.exists(),
+            "listed although its staging folder was gone"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
