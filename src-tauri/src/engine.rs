@@ -923,6 +923,8 @@ fn remove_prepared_output(part_dir: &Path, record: &DownloadRecord) -> std::io::
 }
 
 async fn cleanup_prepared_output(part_dir: PathBuf, record: DownloadRecord) -> Result<(), String> {
+    // Without hard links the prepared output is the staging file itself: put it back first.
+    restore_moved_stage(&part_dir, record.id).await.map_err(|error| format!("Could not return the prepared output to staging: {error}. The download and recovery checkpoints were kept; resolve the error and retry."))?;
     tokio::task::spawn_blocking(move || remove_prepared_output(&part_dir, &record))
         .await
         .map_err(|_| "Prepared-output cleanup did not finish. The download and recovery checkpoints were kept; retry the operation.".to_string())?
@@ -11516,6 +11518,59 @@ mod tests {
         .unwrap();
         super::restore_moved_stage(&dir, id).await.unwrap();
         assert!(foreign.exists() && !dir.join("0.part").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Without hard links the prepared output is the only copy of the staged
+    // bytes. Retiring it, as a change of folder or name does, puts it back.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retiring_a_moved_stage_keeps_the_only_copy() {
+        use super::{open_publication_file, MergeCheckpoint};
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!("fetchrail-retire-moved-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let dir = root.join(format!(".fetchrail-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("no-hard-links"), b"").unwrap();
+        let payload = b"finished bytes".to_vec();
+        let total = payload.len() as u64;
+        std::fs::write(dir.join("0.part"), &payload).unwrap();
+        let manifest = b"{}".to_vec();
+        std::fs::write(dir.join("transfer.json"), &manifest).unwrap();
+        let output = root.join(format!(
+            ".file.bin.{id}.{}{}",
+            Uuid::new_v4(),
+            private_assembly_suffix("file.bin")
+        ));
+        let merged = std::sync::atomic::AtomicU64::new(0);
+        super::join_parts(&dir, &output, &split_ranges(total, 1), total, &merged, None).unwrap();
+        assert!(!dir.join("0.part").exists(), "moved, not copied");
+        std::fs::write(
+            dir.join("merge.json"),
+            serde_json::to_vec(&MergeCheckpoint {
+                file_name: output.file_name().unwrap().to_str().unwrap().into(),
+                total,
+                fingerprint: format!("{:x}", Sha256::digest(&manifest)),
+                expected_sha256: None,
+                identity: Some(open_publication_file(&output).unwrap().0),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let record: DownloadRecord = serde_json::from_value(json!({
+            "id": id, "url": "http://127.0.0.1/file.bin", "fileName": "file.bin",
+            "destination": root.join("file.bin"), "status": "failed", "totalBytes": total,
+            "downloadedBytes": total, "speedBps": 0, "etaSeconds": null,
+            "connections": 1, "error": null, "createdAt": Utc::now(), "finishedAt": null,
+        }))
+        .unwrap();
+
+        super::cleanup_prepared_output(dir.clone(), record)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dir.join("0.part")).unwrap(), payload);
+        assert!(!output.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
