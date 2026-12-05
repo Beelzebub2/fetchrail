@@ -18,9 +18,10 @@ macro_rules! extension_files {
         const CHROMIUM_FILES: &[(&str, &[u8])] = &[$(
             ($file, include_bytes!(concat!("../../browser-extension/dist/chromium/", $file)).as_slice()),
         )+];
-        const FIREFOX_FILES: &[(&str, &[u8])] = &[$(
-            ($file, include_bytes!(concat!("../../browser-extension/dist/firefox/", $file)).as_slice()),
-        )+];
+        const FIREFOX_FILES: &[(&str, &[u8])] = &[
+            $(($file, include_bytes!(concat!("../../browser-extension/dist/firefox/", $file)).as_slice()),)+
+            ("firefox-attachments.js", include_bytes!("../../browser-extension/dist/firefox/firefox-attachments.js").as_slice()),
+        ];
     };
 }
 

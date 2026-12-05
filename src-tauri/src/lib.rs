@@ -1001,10 +1001,9 @@ fn show_pending_download_prompt(app: &AppHandle, id: Uuid) {
             if count > 1 { 680.0 } else { 432.0 },
         ));
         let _ = window.emit("fetchrail://download-prompt-added", id);
-        if !window.is_visible().unwrap_or(false) {
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
         return;
     }
     if prompts.1.swap(true, Ordering::AcqRel) {
@@ -1624,8 +1623,9 @@ pub fn run() {
         .build(context())
         .expect("error while building Fetchrail")
         .run(|app, event| {
-            #[cfg(windows)]
             if matches!(event, tauri::RunEvent::Exit) {
+                browser_bridge::cleanup(app);
+                #[cfg(windows)]
                 windows_tray::remove();
             }
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {

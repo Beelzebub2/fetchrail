@@ -79,6 +79,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
       assert.ok(["staged", "committed"].includes(stage.state)); Object.assign(stage, { state: "committed", committed: true }); result = { ids: stage.ids };
       if (faults.commitLost) { faults.commitLost = false; throw Error("commit reply lost"); }
     } else if (request.method === "getDownloads") result = { overview: { active: 0 }, downloads: [] };
+    else if (request.method === "reservePrompt") result = { room: true };
     else if (["controlDownload", "showApp"].includes(request.method)) result = {};
     else throw Error("Unexpected method " + request.method);
     const response = { v: 1, id: request.id, ok: true, result: structuredClone(result) };
@@ -91,7 +92,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
   };
   let context;
   const boot = async () => {
-    context = vm.createContext({ [family === "firefox" ? "browser" : "chrome"]: api, ...(family === "chromium" ? { browser: api } : {}), crypto: { randomUUID }, URL, structuredClone, TextEncoder, queueMicrotask, fetch: (...args) => faults.fetch?.(...args),
+    context = vm.createContext({ [family === "firefox" ? "browser" : "chrome"]: api, ...(family === "chromium" ? { browser: api } : {}), crypto: { randomUUID }, URL, structuredClone, TextEncoder, AbortController, queueMicrotask, fetch: (...args) => faults.fetch?.(...args),
       setTimeout(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; }, clearTimeout(timer) { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); } });
     vm.runInContext('const FETCHRAIL_BUILD = "fixture";\n' + await readFile(new URL("../../browser-extension/src/background.js", import.meta.url), "utf8"), context);
     await vm.runInContext("captureReady", context);

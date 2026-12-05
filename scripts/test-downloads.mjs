@@ -74,7 +74,12 @@ const server = createServer((request, response) => {
   response.setHeader("ETag", '"fetchrail-test-v1"');
   // kernel.org's shape: an old Last-Modified date and no ETag or filename.
   if (name === "lastmod.bin") { response.removeHeader("ETag"); response.setHeader("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"); }
-  const unknown = ["unknown.bin", "zero-head-unknown.bin", "zero-probe.bin"].includes(name);
+  if (name === "weak-etag.bin") { response.setHeader("ETag", 'W/"weak-v1"'); }
+  if (name === "streamed-cd" || name === "streamed-inline") {
+    response.removeHeader("ETag");
+    response.setHeader("Content-Disposition", name === "streamed-cd" ? 'attachment; filename="streamed-cd.bin"' : 'inline; filename="streamed-inline.bin"');
+  }
+  const unknown = ["unknown.bin", "zero-head-unknown.bin", "zero-probe.bin", "streamed-cd", "streamed-inline"].includes(name);
   if (!unknown && name !== "head-only-size.bin") response.setHeader("Accept-Ranges", "bytes");
   if (request.method === "HEAD") {
     if (name.startsWith("zero-head") || ["empty.bin", "no-content.bin"].includes(name)) response.setHeader("Content-Length", 0);
@@ -426,7 +431,19 @@ try {
   ids.push(dated.ids[0]);
   await native("controlDownload", { downloadId: dated.ids[0], action: "resume" });
   await complete(dated.ids[0], 4);
-  console.log("PASS: browser capture rejects authentication and size/type mismatches, finishes on its verified GET when ranges are broken, and splits a Last-Modified-only file");
+  const weakDirect = await native("addDownloads", { source: "clickMonitor", items: [{ url: base + "weak-etag.bin", expectedBytes: data.length, expectedEtag: 'W/"weak-v1"' }] });
+  assert.equal(weakDirect.accepted, 1, "A finite file with matching size and weak ETag is captured without Content-Disposition.");
+  ids.push(weakDirect.ids[0]);
+  await native("controlDownload", { downloadId: weakDirect.ids[0], action: "resume" });
+  await complete(weakDirect.ids[0], 1);
+  const streamedAttachment = await native("addDownloads", { source: "clickMonitor", items: [{ url: base + "streamed-cd", expectedBytes: 0 }] });
+  assert.equal(streamedAttachment.accepted, 1, "A streamed Content-Disposition attachment is captured on its verified open GET.");
+  ids.push(streamedAttachment.ids[0]);
+  await native("controlDownload", { downloadId: streamedAttachment.ids[0], action: "resume" });
+  assert.equal((await complete(streamedAttachment.ids[0], 1)).fileName, "streamed-cd.bin");
+  const inlineStream = await native("addDownloads", { source: "clickMonitor", items: [{ url: base + "streamed-inline" }] });
+  assert.equal(inlineStream.accepted, 0, "A filename in an inline response is not evidence of a validatorless file attachment.");
+  console.log("PASS: browser verification checks authentication, size and type, handles weak validators and streamed attachments, and splits a Last-Modified-only file");
   const opaque = await add("opaque-manual");
   assert.equal((await complete(opaque, 4)).fileName, "opaque-manual.rar", "GET filename must also be detected when HEAD advertises ranges without a name.");
   console.log("PASS: server filenames replace URL IDs before capture prompts and for manually added downloads");

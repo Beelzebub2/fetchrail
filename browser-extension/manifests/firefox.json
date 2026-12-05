@@ -20,13 +20,15 @@
     "webRequest",
     "cookies"
   ],
+  "optional_permissions": ["webRequestBlocking"],
   "optional_host_permissions": [
     "http://*/*",
     "https://*/*"
   ],
   "background": {
     "scripts": [
-      "background.js"
+      "background.js",
+      "firefox-attachments.js"
     ]
   },
   "action": {

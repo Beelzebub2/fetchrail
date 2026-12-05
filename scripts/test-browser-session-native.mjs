@@ -15,6 +15,16 @@ assert.ok(start >= 0 && end > start);
 const path = (name) => JSON.stringify(join(root, "src-tauri/src", name).replaceAll("\\", "/"));
 await writeFile(join(out, "src/lib.rs"), `#![allow(dead_code)]
 mod platform { pub fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> { std::fs::write(path,bytes) } }
+mod state_store {
+  const MAGIC: &[u8] = b"SEALED:";
+  fn seal(bytes: &[u8]) -> Vec<u8> { [MAGIC, &bytes.iter().map(|b| b ^ 0xa5).collect::<Vec<_>>()].concat() }
+  fn open(bytes: &[u8]) -> Vec<u8> { bytes.strip_prefix(MAGIC).map_or_else(|| bytes.to_vec(), |b| b.iter().map(|x| x ^ 0xa5).collect()) }
+  pub fn read<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T, String> { serde_json::from_slice(&open(&std::fs::read(path).map_err(|e| e.to_string())?)).map_err(|e| e.to_string()) }
+  pub fn write<T: serde::Serialize + serde::de::DeserializeOwned>(path: &std::path::Path, value: &T) -> Result<(), String> {
+    if let Ok(prev) = std::fs::read(path) { if serde_json::from_slice::<T>(&open(&prev)).is_ok() { std::fs::write(path.with_extension("json.backup"), prev).map_err(|e| e.to_string())?; } }
+    std::fs::write(path, seal(&serde_json::to_vec(value).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())
+  }
+}
 mod model { use chrono::{DateTime,Utc}; use serde::{Serialize,Deserialize}; ${model.slice(start, end)} }
 #[path = ${path("browser_session.rs")}] mod browser_session;
 #[path = ${path("native_protocol.rs")}] mod native_protocol;

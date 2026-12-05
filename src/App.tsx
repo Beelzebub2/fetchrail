@@ -3587,6 +3587,13 @@ function WeeklySchedule({ queue, busy, save }: { queue: QueueRecord; busy: boole
   </details>;
 }
 
+function promptFolderOf(destination: string, fileName: string): string {
+  const prefix = destination.slice(0, Math.max(0, destination.length - fileName.length));
+  if (/^[A-Za-z]:[\\/]+$/.test(prefix)) return prefix[0] + ":\\";
+  if (/^\/+$/.test(prefix)) return "/";
+  return prefix.replace(/[\\/]+$/, "");
+}
+
 export function DownloadPrompt({ id }: { id: string }) {
   const grouped = id === "pending";
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
@@ -3624,7 +3631,7 @@ export function DownloadPrompt({ id }: { id: string }) {
       for (const key of drafts.current.keys()) if (!known.has(key)) drafts.current.delete(key);
       for (const record of pending) if (!drafts.current.has(record.id)) drafts.current.set(record.id, {
         category: currentSettings.sortIntoCategoryFolders ? categoryFor(record.fileName, currentSettings)?.name ?? "" : "",
-        folder: record.destination.slice(0, -record.fileName.length - 1), name: record.fileName, remember: false,
+        folder: promptFolderOf(record.destination, record.fileName), name: record.fileName, remember: false,
       });
       setDownloads(pending);
       const next = pending.find(record => record.id === selection.current) ?? pending[0];

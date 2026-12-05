@@ -210,7 +210,8 @@ textarea { flex: 1; min-width: 0; min-height: 32px; max-height: 96px; padding: 6
 #download-selected { flex: 1; height: 40px; font-size: 13.5px; }
 #browse-selected { height: 40px; padding: 0 12px; }
 /* The unreachable screen covers the tabs and views; the header and footer stay usable. */
-.offline { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 0 40px 24px; background: var(--bg); text-align: center; opacity: 0; visibility: hidden; transition: opacity .3s, visibility 0s linear .3s; }
+.offline { position: absolute; inset: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 16px 24px 24px; background: var(--bg); text-align: center; opacity: 0; visibility: hidden; transition: opacity .3s, visibility 0s linear .3s; }
+.offline .capture-recovery { width: 100%; margin: 10px 0 0; text-align: left; }
 .offline.open { opacity: 1; visibility: visible; transition: opacity .3s, visibility 0s; }
 .offline h2 { font-size: 20px; }
 .offline p { color: var(--text-2); line-height: 1.5; overflow-wrap: anywhere; }

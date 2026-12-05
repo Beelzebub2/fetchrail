@@ -25,21 +25,26 @@ pub struct Requests(Mutex<Vec<Pending>>, Option<PathBuf>);
 
 impl Requests {
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let pending = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| format!("Invalid browser request journal: {e}"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.to_string()),
-        };
+        let backup = path.with_extension("json.backup");
+        let pending = crate::state_store::read::<Vec<Pending>>(&path).unwrap_or_else(|_| {
+            match crate::state_store::read::<Vec<Pending>>(&backup) {
+                Ok(recovered) => {
+                    eprintln!("Fetchrail browser request journal: RECOVERED_BACKUP");
+                    recovered
+                }
+                Err(_) => {
+                    if path.exists() || backup.exists() {
+                        eprintln!("Fetchrail browser request journal: RESET_AFTER_READ_ERROR");
+                    }
+                    Vec::new()
+                }
+            }
+        });
         Ok(Self(Mutex::new(pending), Some(path)))
     }
-    fn persist(&self, pending: &[Pending]) -> Result<(), String> {
+    fn persist(&self, pending: &Vec<Pending>) -> Result<(), String> {
         if let Some(path) = &self.1 {
-            crate::platform::write_private_atomic(
-                path,
-                &serde_json::to_vec(pending).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            crate::state_store::write(path, pending)?;
         }
         Ok(())
     }
@@ -256,6 +261,45 @@ mod tests {
         assert!(restarted.finish(id, second, Uuid::new_v4(), true).is_err());
         assert!(restarted.finish(id, second, batch, false).is_err());
         assert!(restarted.summaries().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn journal_protects_urls_and_recovers_instead_of_blocking_startup_on_damage() {
+        let root = std::env::temp_dir().join(format!("fetchrail-session-safe-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("browser-requests.json");
+        let queue = Requests::load(path.clone()).unwrap();
+        let mut first = request();
+        first.url = "https://example.com/private.zip?sig=TOP_SECRET_BROWSER_TOKEN".into();
+        let first_id = queue.enqueue(vec![first]).unwrap();
+        #[cfg(windows)]
+        {
+            let disk = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            assert!(
+                !disk.contains("TOP_SECRET_BROWSER_TOKEN"),
+                "Windows must seal browser-requests.json via state_store"
+            );
+        }
+        // Second write establishes a validated .json.backup generation.
+        let second_id = queue.enqueue(vec![request()]).unwrap();
+        assert_eq!(queue.summaries().len(), 2);
+        // A missing primary must also fall back to its valid previous generation.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(Requests::load(path.clone()).unwrap().summaries().len(), 1);
+        // Corrupt primary: startup must recover from backup instead of panicking.
+        std::fs::write(&path, b"{corrupted").unwrap();
+        let recovered =
+            Requests::load(path.clone()).expect("damaged primary must not stop startup");
+        let consumer = Uuid::new_v4();
+        assert!(recovered.take(first_id, consumer).is_ok());
+        assert!(recovered.take(second_id, consumer).is_err());
+
+        // Corrupt both primary and backup: startup starts empty rather than crashing the app.
+        std::fs::write(&path, b"{corrupted").unwrap();
+        std::fs::write(path.with_extension("json.backup"), b"{also-corrupted").unwrap();
+        let empty = Requests::load(path).expect("unrecoverable journal must fall back to empty");
+        assert!(empty.summaries().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
