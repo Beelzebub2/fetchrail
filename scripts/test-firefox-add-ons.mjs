@@ -21,7 +21,8 @@ assert.equal(built.browser_specific_settings?.gecko?.id, "browser@braid.rrmtools
 assert.ok(Number(built.browser_specific_settings.gecko.strict_min_version.split(".")[0]) >= 140, "Firefox 140+ must handle the built-in data consent prompt");
 assert.deepEqual(built.browser_specific_settings.gecko.data_collection_permissions.required,
   ["browsingActivity", "websiteContent", "websiteActivity", "authenticationInfo"], "Native messaging data and optional session credentials must be disclosed to Firefox users");
-assert.deepEqual(built.background.scripts, ["background.js"]);
+assert.deepEqual(built.background.scripts, ["background.js", "firefox-attachments.js"]);
+assert.ok(built.optional_permissions.includes("webRequestBlocking"));
 const local = localManifest(built);
 assert.equal(local.browser_specific_settings.gecko.id, "{bb4d3986-35bd-4e55-bbcb-bb7f67894086}");
 assert.equal(local.name, "Fetchrail Local Companion");

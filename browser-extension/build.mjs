@@ -19,13 +19,14 @@ rmSync(out, { recursive: true, force: true });
 
 for (const browser of ["chromium", "firefox"]) {
   const target = join(out, browser);
+  const browserFiles = browser === "firefox" ? [...files, "firefox-attachments.js"] : files;
   mkdirSync(target, { recursive: true });
   const manifest = readFileSync(join(root, "manifests", browser + ".json"), "utf8");
   const hash = createHash("sha256").update(manifest);
-  for (const file of files) hash.update(file).update(readFileSync(source(file)));
+  for (const file of browserFiles) hash.update(file).update(readFileSync(source(file)));
   const build = hash.digest("hex");
   writeFileSync(join(target, "manifest.json"), manifest);
-  for (const file of files) {
+  for (const file of browserFiles) {
     mkdirSync(dirname(join(target, file)), { recursive: true });
     cpSync(source(file), join(target, file));
   }

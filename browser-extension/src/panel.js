@@ -1,5 +1,6 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const $ = (selector) => document.querySelector(selector);
+const firefoxAttachmentPermission = { permissions: ["webRequestBlocking"] };
 const query = new URLSearchParams(location.search);
 const activeStatuses = new Set(["connecting", "downloading", "merging", "queued", "scheduled"]);
 const pollInterval = 1500;
@@ -124,6 +125,7 @@ function connection(ok, reason = "") {
   layer($("#offline"), !ok);
   $(".tabs").inert = !ok;
   $(".views").inert = !ok;
+  (ok ? $("#desktop-requests") : $("#offline .offline-help")).after(recovery);
   $("#rails").classList.remove("starting");
   $("#offline-title").textContent = "Can't reach Fetchrail";
   $("#offline-reason").textContent = reason || unreachable;
@@ -474,6 +476,7 @@ function connect({ quiet = false } = {}) {
       if (!app?.outdated) app = null;
       checked = true;
       connection(false, error.message);
+      await refreshRecovery().catch(() => {});
     } finally {
       checked = true;
       connecting = null;
@@ -716,7 +719,21 @@ $("#browser-session").addEventListener("change", async () => {
     await api.storage.local.set({ useBrowserSession: next });
     sessionEnabled = next;
   } catch (error) { input.checked = sessionEnabled; notice(error.message, true); }
-  finally { input.disabled = false; }
+  finally { input.disabled = false; void renderFirefoxInstantPickup(); }
+});
+async function renderFirefoxInstantPickup() {
+  const group = $("#firefox-instant-pickup");
+  group.hidden = !sessionEnabled || !api?.runtime?.getManifest?.()?.optional_permissions?.includes("webRequestBlocking");
+  if (!group.hidden) $("#firefox-instant-toggle").checked = await api.permissions.contains(firefoxAttachmentPermission).catch(() => false);
+}
+$("#firefox-instant-toggle").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  input.disabled = true;
+  try {
+    if (input.checked) await api.permissions.request(firefoxAttachmentPermission);
+    else await api.permissions.remove(firefoxAttachmentPermission);
+  } catch (error) { notice(error.message, true); }
+  finally { await renderFirefoxInstantPickup(); input.disabled = false; }
 });
 $("#download-selected").addEventListener("click", () => void add(links.filter((item) => selected.has(item.url)).map(({ url, suggestedFileName }) => ({ url, suggestedFileName })), true));
 $("#connection").addEventListener("click", () => void connect());
@@ -824,8 +841,10 @@ async function initialize() {
     const saved = await api.storage.local.get(["connections", "queue", "automaticDownloads", "useBrowserSession", "captureRules"]);
     $("#automatic-downloads").checked = saved.automaticDownloads !== false;
     renderCaptureRules(saved.captureRules);
-    sessionEnabled = saved.useBrowserSession === true;
+    sessionEnabled = saved.useBrowserSession === true
+      && (api.permissions?.contains ? await api.permissions.contains({ origins: ["http://*/*", "https://*/*"] }).catch(() => false) : true);
     $("#browser-session").checked = sessionEnabled;
+    void renderFirefoxInstantPickup();
     if ([0, 1, 2, 4, 8, 16, 32].includes(saved.connections)) choose($("#connections"), String(saved.connections));
     preferredQueue = saved.queue ?? "Default";
     optionsSummary();
@@ -860,8 +879,12 @@ sourcePicker.addEventListener("change", () => { tabId = Number(sourcePicker.valu
 void refreshSourcePages().catch(() => {});
 const recovery = document.createElement("section"); recovery.className = "capture-recovery batch-card"; recovery.setAttribute("aria-label", "Browser capture recovery");
 $("#desktop-requests").after(recovery);
-const captureReasons = { BROWSER_COMPLETE: "File and history preserved", COMMITTED: "Handoff completed", STAGE_REJECTED: "The app could not verify this file", PROMPTS_FULL: "Too many files were waiting for confirmation", SESSION_PERMISSION_REQUIRED: "Browser session access needs permission", SESSION_UNAVAILABLE: "A matching signed-in request was unavailable", CANCEL_UNCONFIRMED: "Browser cancellation needs checking", BROWSER_CHANGED: "The browser download changed", UNSUPPORTED_METHOD: "This form download needs the browser", STORAGE_UNAVAILABLE: "Recovery storage is unavailable",
-  AUTOMATIC_OFF: "Catch browser downloads is off", EXCLUDED_SITE: "Website excluded by a capture rule", EXCLUDED_TYPE: "File type excluded by a capture rule", BELOW_MINIMUM: "Smaller than the minimum size", UNKNOWN_SIZE: "Unknown size while a minimum size is set", NOT_HTTP: "Created by the page (blob or data link)", PAUSED_IN_BROWSER: "Paused in the browser first", ENDED_IN_BROWSER: "Finished or stopped before capture", UNSAFE_IN_BROWSER: "Not marked safe by the browser", OTHER_EXTENSION: "Started by another extension", NO_DATA: "No data arrived within 5 minutes", ALREADY_PENDING: "Already has a pending handoff", TRANSPORT: "Fetchrail could not be reached", TRANSPORT_TIMEOUT: "Fetchrail did not reply", UPGRADE_REQUIRED: "Fetchrail needs an update" };
+const captureReasons = { BROWSER_COMPLETE: "File and history preserved", COMMITTED: "Handoff completed", STAGE_REJECTED: "The app could not verify this file", PROMPTS_FULL: "Too many files were waiting for confirmation", SESSION_PERMISSION_REQUIRED: "Browser session access needs permission", SESSION_UNAVAILABLE: "A matching signed-in request was unavailable", AMBIGUOUS_SESSION: "Several signed-in requests matched this download", SESSION_CHANGED: "Browser session access changed", RETURNED_TO_BROWSER: "Returned to the browser", ABORTED: "Returned to the browser", CANCEL_UNCONFIRMED: "Browser cancellation needs checking", BROWSER_CHANGED: "The browser download changed", UNSUPPORTED_METHOD: "This form download needs the browser", STORAGE_UNAVAILABLE: "Recovery storage is unavailable",
+  STAGED_TRANSFER_DISCARDED: "Staged transfer discarded",
+  AUTOMATIC_OFF: "Catch browser downloads is off", EXCLUDED_SITE: "Website excluded by a capture rule", EXCLUDED_TYPE: "File type excluded by a capture rule", BELOW_MINIMUM: "Smaller than the minimum size", UNKNOWN_SIZE: "Unknown size while a minimum size is set", NOT_HTTP: "Created by the page (blob or data link)", PAUSED_IN_BROWSER: "Paused in the browser first", ENDED_IN_BROWSER: "Finished or stopped before capture", UNSAFE_IN_BROWSER: "Not marked safe by the browser", OTHER_EXTENSION: "Started by another extension", NO_DATA: "No data arrived within 5 minutes", ALREADY_PENDING: "Already has a pending handoff", TRANSPORT: "Fetchrail could not be reached", TRANSPORT_TIMEOUT: "Fetchrail did not reply", APP_UNAVAILABLE: "Fetchrail could not be started", UPGRADE_REQUIRED: "Fetchrail needs an update" };
+async function refreshRecovery() {
+  renderRecovery(await request("recoveryState"));
+}
 function renderRecovery(state) {
   recovery.replaceChildren();
   const pickup = state.pickup, kept = Object.entries(pickup?.kept ?? {}).sort((a, b) => b[1] - a[1]);
@@ -879,27 +902,38 @@ function renderRecovery(state) {
     const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)], {type:"application/json"}));
     const link = document.createElement("a"); link.href = url; link.download = "fetchrail-browser-diagnostics.json"; link.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
   }); recovery.append(exportButton);
+  const reloadRecovery = () => connected ? refresh() : refreshRecovery();
   if (state.handoffs.length) {
     const retry = document.createElement("button"); retry.textContent = "Retry recovery";
-    retry.addEventListener("click", async () => { retry.disabled = true; try { await request("recoverHandoffs"); await refresh(); } catch (e) { notice(e.message, true); } finally { retry.disabled = false; } }); recovery.append(retry);
+    retry.addEventListener("click", async () => { retry.disabled = true; try { await request("recoverHandoffs"); await reloadRecovery(); } catch (e) { notice(e.message, true); } finally { retry.disabled = false; } }); recovery.append(retry);
   }
   for (const ticket of state.handoffs) {
     const row = document.createElement("p"); row.textContent = ticket.phase === "committed" ? "File accepted; cleanup pending. " : "Transfer needs ownership recovery. ";
-    if (ticket.phase !== "committed") { const button = document.createElement("button"); button.textContent = ticket.phase === "manual" ? "Stop pending submission" : "Return to browser";
-      button.addEventListener("click", async () => { button.disabled = true; try { await request("returnToBrowser", { id: ticket.id }); await refresh(); } catch (e) { notice(e.message, true); } finally { button.disabled = false; } }); row.append(button); }
+    if (!["committed", "response-cancelled"].includes(ticket.phase)) { const button = document.createElement("button");
+      button.textContent = ticket.responseHandoff ? "Discard staged transfer" : ticket.phase === "manual" ? "Stop pending submission" : "Return to browser";
+      button.addEventListener("click", async () => { button.disabled = true; try { await request("returnToBrowser", { id: ticket.id }); await reloadRecovery(); } catch (e) { notice(e.message, true); } finally { button.disabled = false; } }); row.append(button); }
     recovery.append(row);
   }
   for (const outcome of state.outcomes.slice(0,8)) {
     const row = document.createElement("p"); row.textContent = ({ accepted: "Accepted by Fetchrail", browser: "Continues in the browser", rejected: "Submission rejected", recovery: "Recovery required" }[outcome.state] ?? outcome.state) + " · " + (captureReasons[outcome.code] ??(outcome.state === "accepted" ? "Handoff completed" : "Review this transfer in its browser window")) + " ";
-    if (outcome.state !== "recovery") { const dismiss = document.createElement("button"); dismiss.textContent = "Dismiss"; dismiss.addEventListener("click", async () => { await request("dismissOutcome", { id: outcome.id }); await refresh(); }); row.append(dismiss); }
+    if (outcome.state !== "recovery") { const dismiss = document.createElement("button"); dismiss.textContent = "Dismiss"; dismiss.addEventListener("click", async () => { await request("dismissOutcome", { id: outcome.id }); await reloadRecovery(); }); row.append(dismiss); }
     recovery.append(row);
   }
 }
+api.permissions?.onAdded?.addListener(() => void renderFirefoxInstantPickup());
+api.permissions?.onRemoved?.addListener((removed) => {
+  if (!removed || removed.origins?.length) {
+    sessionEnabled = false;
+    $("#browser-session").checked = false;
+  }
+  void renderFirefoxInstantPickup();
+});
 api.storage.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes.useBrowserSession) {
     sessionEnabled = changes.useBrowserSession.newValue === true;
     $("#browser-session").checked = sessionEnabled;
+    void renderFirefoxInstantPickup();
   }
   if (changes.automaticDownloads) $("#automatic-downloads").checked = changes.automaticDownloads.newValue !== false;
   if (changes.captureRules && !document.querySelector(".capture-rule-input:focus, #capture-min-size:focus")) renderCaptureRules(changes.captureRules.newValue);

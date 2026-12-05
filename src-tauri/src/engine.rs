@@ -4162,6 +4162,22 @@ impl DownloadManager {
         .map_err(|e| e.to_string())?;
         let (response, origin, global) = response;
         drop(_headers);
+        Self::verify_browser_response(
+            (response, origin, global),
+            expected_bytes,
+            expected_mime,
+            expected_etag,
+            health,
+        )
+    }
+
+    pub(crate) fn verify_browser_response(
+        (response, origin, global): VerifiedResponse,
+        expected_bytes: Option<u64>,
+        expected_mime: Option<&str>,
+        expected_etag: Option<&str>,
+        health: &crate::health::Health,
+    ) -> Result<BrowserVerification, String> {
         health.protocol(response.version());
         if response.status() != StatusCode::OK {
             return Err("This source could not be verified. Finish it in the browser.".into());
@@ -4206,15 +4222,35 @@ impl DownloadManager {
             }
         }
         let validator = representation_validator(response.headers());
-        if let Some(expected) = expected_etag.filter(|value| !value.starts_with("W/")) {
-            if validator.as_ref().map(|value| value.as_str()) != Some(expected) {
+        if let Some(expected) = expected_etag
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let mismatch = if let Some(expected_strong) = strong_etag_value(expected) {
+                strong_etag(response.headers()).as_ref() != Some(&expected_strong)
+            } else {
+                response
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|actual| actual.trim() != expected)
+            };
+            if mismatch {
                 return Err("The file identity changed outside the browser session. Finish it in the browser.".into());
             }
         }
         let suggested_file_name = file_name_from_headers(response.headers());
-        if validator.is_none()
-            && !(total.is_some() && total == expected_bytes && suggested_file_name.is_some())
-        {
+        let known_matching_size = total.is_some_and(|n| n > 0) && total == expected_bytes;
+        let streamed_attachment = total.is_none()
+            && expected_bytes.unwrap_or_default() == 0
+            && suggested_file_name.is_some()
+            && response
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"));
+        if validator.is_none() && !known_matching_size && !streamed_attachment {
             return Err(
                 "This source has no stable file identity. Finish it in the browser.".into(),
             );
@@ -9904,19 +9940,22 @@ pub(crate) fn representation_validator(headers: &HeaderMap) -> Option<Validator>
     })
 }
 
+fn strong_etag_value(raw: &str) -> Option<Validator> {
+    let value = raw.trim();
+    (value.len() >= 2
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && value.as_bytes()[1..value.len() - 1]
+            .iter()
+            .all(|b| *b == 0x21 || (0x23..=0x7e).contains(b) || *b >= 0x80))
+    .then(|| Validator::from(value))
+}
+
 fn strong_etag(headers: &HeaderMap) -> Option<Validator> {
     headers
         .get(header::ETAG)
         .and_then(|value| value.to_str().ok())
-        .filter(|value| {
-            value.len() >= 2
-                && value.starts_with('"')
-                && value.ends_with('"')
-                && value.as_bytes()[1..value.len() - 1]
-                    .iter()
-                    .all(|b| *b == 0x21 || (0x23..=0x7e).contains(b) || *b >= 0x80)
-        })
-        .map(Validator::from)
+        .and_then(strong_etag_value)
 }
 
 fn http_date(

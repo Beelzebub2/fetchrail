@@ -1498,3 +1498,164 @@ async fn twenty_process_kills_leave_at_most_one_output_and_recover_durable_compl
         }
     }
 }
+
+#[tokio::test]
+async fn browser_verification_accepts_non_strong_etags_known_sizes_and_streamed_attachments() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(status: &str, headers: &[(&str, &str)], body: &'static [u8]) -> Url {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let header_block = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect::<String>();
+        let status = status.to_owned();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req).await;
+            let head = format!("HTTP/1.1 {status}\r\n{header_block}\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+        });
+        Url::parse(&format!("http://127.0.0.1:{port}/archive.zip")).unwrap()
+    }
+
+    let client = download_client_builder().no_proxy().build().unwrap();
+    let fetch = |url: Url| {
+        let client = client.clone();
+        async move {
+            send_admitted(
+                &client,
+                client.get(url).header(ACCEPT_ENCODING, "identity"),
+                &CancellationToken::new(),
+                None,
+                #[cfg(feature = "test-tools")]
+                None,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let health = crate::health::Health::default();
+
+    // 1. Non-strong ETags (unquoted, lowercase w/, quoted with space) matching expected_etag
+    // must not falsely fail when Last-Modified or Content-Length is present.
+    for tag in ["unquoted-65f3a1", "w/\"weak-lower\"", "\"v1 2026\""] {
+        let url = serve_once(
+            "200 OK",
+            &[
+                ("Content-Type", "application/zip"),
+                ("Content-Length", "5"),
+                ("ETag", tag),
+                ("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+                ("Date", "Fri, 04 Dec 2026 21:00:00 GMT"),
+            ],
+            b"hello",
+        )
+        .await;
+        let verified = DownloadManager::verify_browser_response(
+            fetch(url).await,
+            Some(5),
+            Some("application/zip"),
+            Some(tag),
+            &health,
+        )
+        .unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert_eq!(verified.probe.total_bytes, Some(5));
+        assert!(verified.probe.validator.is_some());
+    }
+
+    // Genuine ETag change (even weak or unquoted) is still rejected.
+    let changed_weak = serve_once(
+        "200 OK",
+        &[
+            ("Content-Type", "application/zip"),
+            ("Content-Length", "5"),
+            ("ETag", "W/\"v2\""),
+        ],
+        b"hello",
+    )
+    .await;
+    assert!(DownloadManager::verify_browser_response(
+        fetch(changed_weak).await,
+        Some(5),
+        Some("application/zip"),
+        Some("W/\"v1\""),
+        &health,
+    )
+    .is_err());
+
+    // 2. Direct file URL without Content-Disposition or validator, when positive Content-Length
+    // matches expected_bytes, is admitted on its single verified stream.
+    let direct = serve_once(
+        "200 OK",
+        &[
+            ("Content-Type", "application/zip"),
+            ("Content-Length", "5"),
+            ("ETag", "W/\"nginx-weak\""),
+        ],
+        b"hello",
+    )
+    .await;
+    let verified = DownloadManager::verify_browser_response(
+        fetch(direct).await,
+        Some(5),
+        Some("application/zip"),
+        Some("W/\"nginx-weak\""),
+        &health,
+    )
+    .expect("matching positive byte count without Content-Disposition must be admitted");
+    assert!(verified.probe.validator.is_none());
+    assert!(!verified.probe.accepts_ranges);
+
+    // 3. Streamed attachment (unknown size, Content-Disposition filename, weak/no ETag) is admitted.
+    let streamed = serve_once(
+        "200 OK",
+        &[
+            ("Content-Type", "application/zip"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"repo-main.zip\"",
+            ),
+            ("Transfer-Encoding", "chunked"),
+            ("ETag", "W/\"sha\""),
+        ],
+        b"5\r\nhello\r\n0\r\n\r\n",
+    )
+    .await;
+    let verified = DownloadManager::verify_browser_response(
+        fetch(streamed).await,
+        Some(0), // Chromium's older companion forwarded zero for an unknown size.
+        Some("application/zip"),
+        None,
+        &health,
+    )
+    .expect("streamed Content-Disposition attachment must be admitted");
+    assert_eq!(
+        verified.probe.suggested_file_name.as_deref(),
+        Some("repo-main.zip")
+    );
+    assert_eq!(verified.probe.total_bytes, None);
+
+    // 4. Unknown-size source with neither validator nor Content-Disposition remains rejected.
+    let unverifiable = serve_once(
+        "200 OK",
+        &[
+            ("Content-Type", "application/json"),
+            ("Transfer-Encoding", "chunked"),
+        ],
+        b"2\r\n{}\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(DownloadManager::verify_browser_response(
+        fetch(unverifiable).await,
+        None,
+        Some("application/json"),
+        None,
+        &health,
+    )
+    .is_err());
+}

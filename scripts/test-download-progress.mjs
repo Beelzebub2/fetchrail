@@ -330,6 +330,27 @@ try {
   await openPromptGroup();
   await page.getByRole("button",{name:"Cancel all",exact:true}).click();
   await page.waitForFunction(()=>window.testPromptRecords.length===0);
+
+  // Drive-root ("D:\file.bin") and POSIX root ("/file.bin") destinations must retain their root slash in Save to.
+  await page.goto(base+"?confirm=pending");
+  await page.waitForFunction(()=>window.testCalls.some(call=>call.name==="pending_download_prompts"));
+  await page.evaluate(()=>{
+    window.testPromptRecords=[
+      {...structuredClone(window.testRecord),id:"win-root",fileName:"root.bin",destination:"D:\\root.bin",status:"paused",handoffCommitted:true},
+      {...structuredClone(window.testRecord),id:"posix-root",fileName:"unix.bin",destination:"/unix.bin",status:"paused",handoffCommitted:true},
+    ];
+    window.testCalls=[];
+    window.testEmit("fetchrail://download-prompt-added","win-root");
+  });
+  await page.getByRole("heading",{name:"Download 2 files",exact:true}).waitFor();
+  assert.equal(await page.getByRole("textbox",{name:"Save to",exact:false}).inputValue(),"D:\\","Windows drive root keeps its trailing backslash");
+  await page.getByRole("button",{name:"Download later",exact:true}).click();
+  await page.waitForFunction(()=>window.testCalls.some(call=>call.name==="finish_download_prompts"));
+  const rootPlacements=await page.evaluate(()=>window.testCalls.filter(call=>call.name==="place_download").map(call=>call.args));
+  assert.deepEqual(rootPlacements,[
+    {id:"win-root",directory:"D:\\",fileName:"root.bin"},
+    {id:"posix-root",directory:"/",fileName:"unix.bin"},
+  ]);
   await page.goto(base + "?bootstrap");
   await page.waitForFunction(() => Object.keys(window.testBootstrap).length === 3);
   await page.evaluate(() => {

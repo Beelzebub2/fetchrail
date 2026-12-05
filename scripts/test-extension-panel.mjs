@@ -23,19 +23,21 @@ try {
     // dispatch of the change event. Real input runs microtasks between listeners,
     // so a microtask cannot mark its end.
     let permissionGesture=false;
-    document.addEventListener("change", event=>{ if(event.target.id==="browser-session")permissionGesture=true; },true);
+    document.addEventListener("change", event=>{ if(["browser-session","firefox-instant-toggle"].includes(event.target.id))permissionGesture=true; },true);
     window.addEventListener("change", ()=>{ permissionGesture=false; });
     const tabs=[{id:1,title:"Fixture source",url:"https://fixture.test",incognito:false}];
     window.chrome={
       // Extension storage completes in a later task, never within the gesture.
       storage:{local:{async get(){await new Promise(resolve=>setTimeout(resolve));return {...saved};},async set(values){if(window.failSave)throw Error("Save failed");Object.assign(saved,values);listener?.(Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{newValue}])),"local");}},onChanged:{addListener(fn){listener=fn;}}},
-      permissions:{async request(options){
+      permissions:{async contains({permissions}){return permissions ? !!window.hasBlockingAccess : !!window.hasWebsiteAccess;},async request(options){
         window.permissionRequests.push({options,permissionGesture});
         if(!permissionGesture)throw Error("Permission must be requested during the initiating gesture");
+        if(options.permissions) return window.hasBlockingAccess=window.grantBlockingAccess;
+        window.hasWebsiteAccess=window.grantWebsiteAccess;
         return window.grantWebsiteAccess;
-      }},
+      },async remove(){window.hasBlockingAccess=false;return true;}},
       tabs:{async query(){return tabs;},async get(){return tabs[0];},async getCurrent(){return {id:2};}},
-      runtime:{getManifest:()=>({version:"0.8.2"}),getURL:p=>location.origin+"/"+p,async sendMessage(m){
+      runtime:{getManifest:()=>({version:"0.8.2",optional_permissions:window.firefox?['webRequestBlocking']:[]}),getURL:p=>location.origin+"/"+p,async sendMessage(m){
         window.calls.push(m);let result={};
         if(m.type==="ping")result={appVersion:"0.8.2",capabilities:["getDownloads"],connectionsPerDownload:4,maxConcurrentDownloads:3,minSegmentSizeMb:1,queues:[{name:"Default"}]};
         if(m.type==="sourceTabs")result=tabs;
@@ -62,6 +64,9 @@ try {
   await page.locator('[data-action="resume"]').waitFor();
   await page.locator("#options-open").click();
   const sessionSwitch=page.locator("#browser-session");
+  const fastSwitch=page.locator("#firefox-instant-toggle");
+  assert.equal(await fastSwitch.isVisible(),false);
+  await page.evaluate(()=>window.firefox=true);
   await page.evaluate(()=>window.grantWebsiteAccess=false);
   await sessionSwitch.click();
   await page.getByText("Website access was not granted. Fetchrail will not use your browser sign-in.").waitFor();
@@ -69,6 +74,17 @@ try {
   await page.evaluate(()=>window.grantWebsiteAccess=true);
   await sessionSwitch.click();
   await page.waitForFunction(()=>document.querySelector("#browser-session").checked&&!document.querySelector("#browser-session").disabled);
+  await fastSwitch.waitFor();
+  assert.equal(await fastSwitch.isChecked(),false);
+  await page.evaluate(()=>window.grantBlockingAccess=false);
+  await fastSwitch.click();
+  await page.waitForFunction(()=>!document.querySelector("#firefox-instant-toggle").checked&&!document.querySelector("#firefox-instant-toggle").disabled);
+  await page.evaluate(()=>window.grantBlockingAccess=true);
+  await fastSwitch.click();
+  assert.equal(await fastSwitch.isChecked(),true);
+  await fastSwitch.click();
+  await page.waitForFunction(()=>!document.querySelector("#firefox-instant-toggle").checked&&!document.querySelector("#firefox-instant-toggle").disabled);
+  assert.equal(await sessionSwitch.isChecked(),true);
   await sessionSwitch.click();
   await page.waitForFunction(()=>!document.querySelector("#browser-session").checked&&!document.querySelector("#browser-session").disabled);
   await page.evaluate(()=>window.failSave=true);
@@ -76,12 +92,40 @@ try {
   await page.getByText("Save failed").waitFor();
   assert.equal(await sessionSwitch.isChecked(),false,"A failed settings write keeps sign-in forwarding off");
   const prompt=await page.evaluate(()=>window.permissionRequests);
-  assert.deepEqual(prompt,Array.from({length:3},()=>({options:{origins:["http://*/*","https://*/*"]},permissionGesture:true})));
+  assert.deepEqual(prompt.filter(entry=>entry.options.origins),Array.from({length:3},()=>({options:{origins:["http://*/*","https://*/*"]},permissionGesture:true})));
+  assert.deepEqual(prompt.filter(entry=>entry.options.permissions),Array.from({length:2},()=>({options:{permissions:["webRequestBlocking"]},permissionGesture:true})));
   await page.locator("#sheet-done").click();
   await page.waitForTimeout(500);
   const recoveryText=await page.locator(".capture-recovery").textContent();
   assert.ok(recoveryText.includes("The app could not verify this file"));
   assert.ok(recoveryText.includes("took over 3 of 4 browser downloads it tried. Left in the browser: Catch browser downloads is off (2), The app could not verify this file (1)."),"Pickup reasons are readable");
+  // Revoked site access shows #browser-session unchecked, and offline mode still exposes local recovery.
+  const offlinePage=await browser.newPage({viewport:{width:450,height:850}});offlinePage.on("pageerror",e=>errors.push(e.message));
+  await offlinePage.addInitScript(()=>{
+    let returned=false;
+    window.chrome={
+      storage:{local:{async get(){return {useBrowserSession:true,automaticDownloads:true};},async set(){}},onChanged:{addListener(){}}},
+      permissions:{async contains(){return false;},async request(){return true;}},
+      tabs:{async query(){return [{id:1,title:"Page",url:"https://fixture.test",incognito:false}];},async get(){return {id:1,incognito:false};},async getCurrent(){return {id:2};}},
+      runtime:{getManifest:()=>({version:"0.9.3"}),getURL:p=>location.origin+"/"+p,async sendMessage(m){
+        if(m.type==="ping")return {ok:false,error:"Fetchrail could not be reached"};
+        if(m.type==="sourceTabs")return {ok:true,result:[]};
+        if(m.type==="recoveryState")return {ok:true,result:{handoffs:returned?[]:[{id:"h1",phase:"intent",incognito:false}],outcomes:[{id:"o1",state:"browser",code:"AMBIGUOUS_SESSION",time:Date.now()}],pickup:{attempted:1,accepted:0,kept:{TRANSPORT:1},recent:[]}}};
+        if(m.type==="returnToBrowser"){returned=true;return {ok:true,result:{}};}
+        return {ok:true,result:{}};
+      }}
+    };
+  });
+  await offlinePage.goto(`http://127.0.0.1:${server.address().port}/panel.html`);
+  await offlinePage.getByRole("heading",{name:"Can't reach Fetchrail"}).waitFor();
+  await offlinePage.getByText("Fetchrail could not be reached (1)").waitFor();
+  await offlinePage.getByText("Several signed-in requests matched this download").waitFor();
+  await offlinePage.getByRole("button",{name:"Return to browser"}).click();
+  await offlinePage.waitForFunction(()=>![...document.querySelectorAll("button")].some(b=>b.textContent==="Return to browser"));
+  await offlinePage.evaluate(()=>document.querySelector("#options-open").click());
+  assert.equal(await offlinePage.locator("#browser-session").isChecked(),false,"Revoked website permission must uncheck Use my browser session");
+  await offlinePage.close();
+
   assert.equal(errors.length,0,errors.join("\n"));
   await mkdir("artifacts/extension-browser",{recursive:true});await page.screenshot({path:"artifacts/extension-browser/panel.png"});
   console.log("PASS panel: provisional controls, commit refresh, concurrent input edits, shared busy state, failed session preference save and readable recovery");

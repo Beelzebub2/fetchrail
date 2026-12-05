@@ -81,77 +81,182 @@ fn handle_payload(payload: &[u8]) -> NativeResponse {
 }
 
 fn forward_request(request: NativeRequest) -> Result<NativeResponse, String> {
+    forward_request_with(request, read_bridge_config, launch_fetchrail, || {
+        crate::platform::app_data_dir()
+            .is_ok_and(|dir| crate::engine::closed_app_has_prompt_room(&dir))
+    })
+}
+
+enum BridgeError {
+    Unreachable,
+    StaleBridge(String),
+    Failed(String),
+}
+
+fn forward_request_with(
+    request: NativeRequest,
+    mut read_config: impl FnMut() -> Result<BrowserBridgeConfig, String>,
+    mut launch: impl FnMut() -> Result<(), String>,
+    prompt_room: impl FnOnce() -> bool,
+) -> Result<NativeResponse, String> {
     // WebView2 and companion deployment can take several seconds on a cold start.
+    let mut prompt_room = Some(prompt_room);
+    let mut launched = false;
+    let mut stale_token: Option<String> = None;
+    let read_only = matches!(
+        request.method,
+        NativeMethod::Ping
+            | NativeMethod::GetDownloads
+            | NativeMethod::GetHandoff
+            | NativeMethod::ReservePrompt
+    );
     for attempt in 0..100 {
-        if let Ok(config) = read_bridge_config() {
-            match send_to_bridge(&config, &request) {
-                Ok(Some(response)) => return Ok(response),
-                Ok(None) => {}
-                // Reads can be retried after a reset; never replay an uncertain write.
-                Err(_)
-                    if matches!(
-                        request.method,
-                        NativeMethod::Ping | NativeMethod::GetDownloads
-                    ) && attempt < 2 =>
-                {
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
+        if let Ok(config) = read_config() {
+            if stale_token.as_deref() != Some(config.token.as_str()) {
+                match send_verified(&config, &request) {
+                    Ok(response) => return Ok(response),
+                    Err(BridgeError::Unreachable) => {
+                        if !launched {
+                            stale_token = Some(config.token);
+                        }
+                    }
+                    Err(BridgeError::StaleBridge(_)) if !launched => {
+                        stale_token = Some(config.token);
+                    }
+                    Err(BridgeError::Failed(_)) if read_only && attempt < 2 => {
+                        if !launched {
+                            stale_token = Some(config.token);
+                        }
+                    }
+                    Err(BridgeError::StaleBridge(message) | BridgeError::Failed(message)) => {
+                        return Err(message);
+                    }
                 }
-                Err(message) => return Err(message),
             }
         }
-        if attempt == 0 {
+        if !launched {
             // A closed app has no waiting prompt; asking must not start it.
             if request.method == NativeMethod::ReservePrompt {
-                let room = crate::platform::app_data_dir()
-                    .is_ok_and(|dir| crate::engine::closed_app_has_prompt_room(&dir));
+                let room = prompt_room.take().is_some_and(|check| check());
                 return Ok(NativeResponse::success(
                     request.id,
                     serde_json::json!({ "room": room }),
                 ));
             }
-            launch_fetchrail()?;
+            launch()?;
+            launched = true;
         }
         thread::sleep(Duration::from_millis(100));
     }
     Err("Fetchrail did not start its browser bridge in time.".into())
 }
 
+fn send_verified(
+    config: &BrowserBridgeConfig,
+    request: &NativeRequest,
+) -> Result<NativeResponse, BridgeError> {
+    if request.method == NativeMethod::Ping {
+        return send_to_bridge(config, request);
+    }
+    // A previous app's port can belong to another listener. Confirm the
+    // bridge before sending request URLs, headers, or other private data.
+    let probe = NativeRequest {
+        v: request.v,
+        id: uuid::Uuid::new_v4().to_string(),
+        method: NativeMethod::Ping,
+        params: Default::default(),
+    };
+    let probe_response = send_to_bridge(config, &probe).map_err(|error| match error {
+        BridgeError::Failed(message) => BridgeError::StaleBridge(message),
+        other => other,
+    })?;
+    if !probe_response.ok {
+        return Err(BridgeError::StaleBridge(
+            "Fetchrail did not accept the bridge probe.".into(),
+        ));
+    }
+    match send_to_bridge(config, request) {
+        // A missing or unreadable reply cannot establish that a write failed.
+        Err(BridgeError::StaleBridge(message)) => Err(BridgeError::Failed(message)),
+        result => result,
+    }
+}
+
 fn send_to_bridge(
     config: &BrowserBridgeConfig,
     request: &NativeRequest,
-) -> Result<Option<NativeResponse>, String> {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", config.port)) else {
-        return Ok(None);
+) -> Result<NativeResponse, BridgeError> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], config.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) else {
+        return Err(BridgeError::Unreachable);
     };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|error| format!("Could not configure Fetchrail connection: {error}"))?;
+    let read_wait = if matches!(
+        request.method,
+        NativeMethod::Ping | NativeMethod::ReservePrompt
+    ) {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(30)
+    };
+    stream.set_read_timeout(Some(read_wait)).map_err(|error| {
+        BridgeError::Failed(format!("Could not configure Fetchrail connection: {error}"))
+    })?;
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|error| format!("Could not configure Fetchrail connection: {error}"))?;
+        .map_err(|error| {
+            BridgeError::Failed(format!("Could not configure Fetchrail connection: {error}"))
+        })?;
     let envelope = BrowserBridgeEnvelope {
         token: config.token.clone(),
         request: request.clone(),
     };
-    let mut bytes = serde_json::to_vec(&envelope)
-        .map_err(|error| format!("Could not encode Fetchrail browser request: {error}"))?;
+    let mut bytes = serde_json::to_vec(&envelope).map_err(|error| {
+        BridgeError::Failed(format!(
+            "Could not encode Fetchrail browser request: {error}"
+        ))
+    })?;
     bytes.push(b'\n');
-    stream
-        .write_all(&bytes)
-        .map_err(|error| format!("Could not send request to Fetchrail: {error}"))?;
+    stream.write_all(&bytes).map_err(|error| {
+        BridgeError::Failed(format!("Could not send request to Fetchrail: {error}"))
+    })?;
 
     let mut reader = BufReader::new(stream).take((MAX_NATIVE_RESPONSE_BYTES + 1) as u64);
     let mut response = Vec::new();
-    reader
-        .read_until(b'\n', &mut response)
-        .map_err(|error| format!("Could not read Fetchrail response: {error}"))?;
-    if response.len() > MAX_NATIVE_RESPONSE_BYTES {
-        return Err("Fetchrail returned an oversized browser response.".into());
+    reader.read_until(b'\n', &mut response).map_err(|error| {
+        BridgeError::Failed(format!("Could not read Fetchrail response: {error}"))
+    })?;
+    if response.is_empty() {
+        return Err(BridgeError::StaleBridge(
+            "Fetchrail closed the browser connection before replying.".into(),
+        ));
     }
-    serde_json::from_slice(response.trim_ascii())
-        .map(Some)
-        .map_err(|error| format!("Fetchrail returned an invalid browser response: {error}"))
+    if response.len() > MAX_NATIVE_RESPONSE_BYTES {
+        return Err(BridgeError::Failed(
+            "Fetchrail returned an oversized browser response.".into(),
+        ));
+    }
+    let parsed: NativeResponse =
+        serde_json::from_slice(response.trim_ascii()).map_err(|error| {
+            BridgeError::StaleBridge(format!(
+                "Fetchrail returned an invalid browser response: {error}"
+            ))
+        })?;
+    if parsed.v != request.v || parsed.id != request.id {
+        return Err(BridgeError::StaleBridge(
+            "Fetchrail returned a mismatched browser response.".into(),
+        ));
+    }
+    if !parsed.ok
+        && parsed
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "UNAUTHORIZED")
+    {
+        return Err(BridgeError::StaleBridge(
+            "Browser bridge authentication failed.".into(),
+        ));
+    }
+    Ok(parsed)
 }
 
 fn read_bridge_config() -> Result<BrowserBridgeConfig, String> {
@@ -227,5 +332,83 @@ mod tests {
         assert!(!is_browser_invocation_args([OsString::from(
             "chrome-extension://arbitrary-extension-id/",
         )]));
+    }
+
+    #[test]
+    fn cold_start_recovers_when_stale_bridge_port_is_reused_by_another_process() {
+        use std::cell::RefCell;
+        use std::net::TcpListener;
+        use uuid::Uuid;
+
+        // Foreign HTTP process occupying the previous session's ephemeral port.
+        let foreign = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let foreign_port = foreign.local_addr().unwrap().port();
+        let foreign_probe = thread::spawn(move || {
+            let (mut stream, _) = foreign.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .unwrap();
+            serde_json::from_str::<BrowserBridgeEnvelope>(line.trim()).unwrap()
+        });
+
+        let fresh = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let fresh_port = fresh.local_addr().unwrap().port();
+        let fresh_token = "fresh-token".to_string();
+        let expected_token = fresh_token.clone();
+        let fresh_requests = thread::spawn(move || {
+            (0..2)
+                .map(|_| {
+                    let (mut stream, _) = fresh.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                    let env: BrowserBridgeEnvelope = serde_json::from_str(line.trim()).unwrap();
+                    assert_eq!(env.token, expected_token);
+                    let reply = NativeResponse::success(
+                        env.request.id.clone(),
+                        serde_json::json!({ "capabilities": ["addDownloads"] }),
+                    );
+                    writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                    env.request.method
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let active = RefCell::new(BrowserBridgeConfig {
+            port: foreign_port,
+            token: "stale-token".into(),
+        });
+        let mut launches = 0usize;
+        let req: NativeRequest = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "id": Uuid::new_v4().to_string(),
+            "method": "addDownloads",
+            "params": { "items": [{ "url": "https://example.test/fixture?sig=private" }] }
+        }))
+        .unwrap();
+        let response = forward_request_with(
+            req,
+            || Ok(active.borrow().clone()),
+            || {
+                launches += 1;
+                *active.borrow_mut() = BrowserBridgeConfig {
+                    port: fresh_port,
+                    token: fresh_token.clone(),
+                };
+                Ok(())
+            },
+            || true,
+        )
+        .expect("foreign process on stale port must launch Fetchrail and connect to fresh bridge");
+        assert!(response.ok);
+        assert_eq!(launches, 1);
+        let probe = foreign_probe.join().unwrap().request;
+        assert_eq!(probe.method, NativeMethod::Ping);
+        assert!(probe.params.items.is_empty());
+        assert_eq!(
+            fresh_requests.join().unwrap(),
+            [NativeMethod::Ping, NativeMethod::AddDownloads]
+        );
     }
 }

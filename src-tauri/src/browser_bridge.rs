@@ -19,6 +19,25 @@ use crate::{
 
 const BRIDGE_CONFIG_FILE: &str = "browser-bridge.json";
 
+struct ActiveBridgeToken(String);
+
+pub fn cleanup(app: &AppHandle) {
+    let Some(active) = app.try_state::<ActiveBridgeToken>() else {
+        return;
+    };
+    let Ok(data_dir) = crate::platform::app_data_dir() else {
+        return;
+    };
+    let path = data_dir.join(BRIDGE_CONFIG_FILE);
+    if std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BrowserBridgeConfig>(&bytes).ok())
+        .is_some_and(|saved| saved.token == active.0)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub async fn start(app: AppHandle, manager: Arc<DownloadManager>) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -36,6 +55,7 @@ pub async fn start(app: AppHandle, manager: Arc<DownloadManager>) -> Result<(), 
         .map_err(|error| format!("Could not serialize browser bridge state: {error}"))?;
     crate::platform::write_private_atomic(&data_dir.join(BRIDGE_CONFIG_FILE), &config_bytes)
         .map_err(|error| format!("Could not publish browser bridge state: {error}"))?;
+    app.manage(ActiveBridgeToken(config.token.clone()));
 
     app.manage(crate::browser_handoff::Handoffs::load(
         data_dir.join("browser-handoffs.json"),

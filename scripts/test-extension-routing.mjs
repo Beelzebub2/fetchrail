@@ -147,7 +147,11 @@ for (const family of ["chromium", "firefox"]) {
   stoppedChannel.saved.useBrowserSession=true;await stoppedChannel.boot();
   stoppedChannel.events.get("headers")({requestId:"channel",url:stoppedChannel.item.url,tabId:1,incognito:false,method:"GET",requestHeaders:[{name:"Cookie",value:"channel-session"}]});
   await new Promise(setImmediate);
-  stoppedChannel.faults.afterPause=()=>stoppedChannel.events.get("requestError")({requestId:"channel",incognito:false});
+  stoppedChannel.faults.afterPause = () => {
+    stoppedChannel.events.get("requestError")({ requestId: "channel", incognito: false });
+    if (family === "firefox") stoppedChannel.events.get("before")({ requestId: "paused-channel", url: stoppedChannel.item.url,
+      tabId: 1, incognito: false, method: "GET" });
+  };
   stoppedChannel.create();await stoppedChannel.settle();
   assert.equal(stoppedChannel.calls.find(c=>c.method==="addDownloads").params.items[0].requestContext.cookie,"channel-session","Pausing must not discard the matched session context");
   const f=await browserFixture(family);f.saved.automaticDownloads=false;f.create();await f.settle();assert.equal(f.calls.length,0);
@@ -225,5 +229,212 @@ for (const family of ["chromium", "firefox"]) {
       assert.equal(fallback.actions.includes("cancel"),false);
     }
   }
+  // Signed-in explicit downloads use a real tab on Chromium. Firefox reports the
+  // session scope for its tabless downloads API requests.
+  {
+    const direct = await browserFixture(family);
+    direct.saved.useBrowserSession = true;
+    let nextId = 500;
+    const emitDownload = ({ url, incognito = false, cookieStoreId, tabId = -1 }) => {
+      const id = ++nextId;
+      const created = { ...direct.item, id, url, finalUrl: url, incognito, cookieStoreId, startTime: new Date().toISOString() };
+      direct.items.set(id, created);
+      const req = { requestId: `direct-${id}`, url, tabId, method: "GET",
+        ...(family === "firefox" ? { incognito, cookieStoreId } : {}) };
+      direct.events.get("before")(req);
+      direct.events.get("headers")({ ...req, requestHeaders: [{ name: "Cookie", value: "direct-session" }] });
+      queueMicrotask(() => direct.create(created));
+      return id;
+    };
+    if (family === "firefox") direct.api.downloads.download = async options => emitDownload(options);
+    else {
+      const update = direct.api.tabs.update;
+      direct.api.tabs.update = async (id, options) => {
+        const tab = await update(id, options);
+        emitDownload({ url: options.url, incognito: tab.incognito, tabId: id });
+        return tab;
+      };
+    }
+    await direct.boot();
+    direct.events.get("menu")({ menuItemId: "fetchrail.download", linkUrl: "https://files.test/context-menu.zip" }, direct.tabs.get(1));
+    await direct.settle();
+    for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+    await direct.settle();
+    const sent = direct.calls.find(c => c.method === "addDownloads");
+    assert.ok(sent, `${family}: context-menu download with browser session must reach addDownloads`);
+    assert.equal(sent.params.items[0].url, "https://files.test/context-menu.zip");
+    assert.deepEqual(sent.params.items[0].requestContext, { cookie: "direct-session" });
+    assert.equal(direct.saved.browserBatch.status, "complete");
+    const followup = { ...direct.item, id: 700, url: "https://files.test/next.zip", finalUrl: "https://files.test/next.zip", startTime: new Date().toISOString() };
+    direct.events.get("headers")({ requestId: "after-direct", url: followup.url, tabId: 1, incognito: false,
+      method: "GET", requestHeaders: [{ name: "Cookie", value: "next-session" }] });
+    direct.create(followup);
+    await direct.settle();
+    const next = direct.calls.find(c => c.method === "addDownloads" && c.params.items[0].url === followup.url);
+    assert.equal(next?.params.source, "clickMonitor", "A completed direct batch cannot claim a later website download");
+
+  }
+
+  // Short-lived target=_blank popup tabs can close before Chromium's async tabs.get resolves.
+  for (const incognito of [false, true]) {
+    const popup = await browserFixture(family);
+    popup.saved.useBrowserSession = true;
+    await popup.boot();
+    popup.events.get("tabCreated")({ id: 9, windowId: incognito ? 2 : 1, incognito, ...(family === "firefox" && incognito ? { cookieStoreId: "firefox-private" } : {}) });
+    popup.tabs.delete(9);
+    popup.events.get("tabRemoved")(9, { windowId: incognito ? 2 : 1, isWindowClosing: false });
+    const req = { requestId: "popup-dl", url: popup.item.url, tabId: 9, method: "GET",
+      ...(family === "firefox" ? { incognito, ...(incognito ? { cookieStoreId: "firefox-private" } : {}) } : {}) };
+    popup.events.get("before")(req);
+    popup.events.get("headers")({ ...req, requestHeaders: [{ name: "Cookie", value: "popup-session" }] });
+    await new Promise(setImmediate);
+    Object.assign(popup.item, { incognito, ...(family === "firefox" && incognito ? { cookieStoreId: "firefox-private" } : {}) });
+    popup.create(); await popup.settle();
+    const sent = popup.calls.find(c => c.method === "addDownloads");
+    assert.ok(sent, `${family} incognito=${incognito}: closed download popup tab must retain session observation`);
+    assert.deepEqual(sent.params.items[0].requestContext, { cookie: "popup-session" });
+    if (incognito) assert.ok(!JSON.stringify(popup.session).includes("popup-session"));
+  }
+
+  // Retrying the same download link in the same tab must not fail with cross-tab ambiguity,
+  // while genuinely concurrent requests across different tabs still fail closed.
+  {
+    const retry = await browserFixture(family);
+    retry.saved.useBrowserSession = true;
+    retry.saved.automaticDownloads = false;
+    await retry.boot();
+    const sendTrace = (requestId, tabId, cookie) => {
+      const req = { requestId, url: retry.item.url, tabId, incognito: false, method: "GET" };
+      retry.events.get("headers")({ ...req, requestHeaders: [{ name: "Cookie", value: cookie }] });
+      retry.events.get("response")({ ...req, statusCode: 200, responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="file.zip"' }, { name: "Content-Type", value: "application/zip" }] });
+    };
+    sendTrace("attempt-1", 1, "cookie-1");
+    await new Promise(setImmediate);
+    retry.create({ ...retry.item, id: 601 }); await retry.settle();
+    retry.events.get("response")({ requestId: "attempt-1", tabId: 1, incognito: false,
+      url: retry.item.url, method: "GET", responseHeaders: [{ name: "Content-Disposition", value: "attachment" }] });
+    await new Promise(setImmediate);
+    assert.equal(retry.evaluate("recentRequests.size"), 0, "A late response cannot restore an already handled request");
+    retry.saved.automaticDownloads = true;
+    sendTrace("attempt-2", 1, "cookie-2");
+    await new Promise(setImmediate);
+    retry.create({ ...retry.item, id: 602, startTime: new Date().toISOString() }); await retry.settle();
+    const sent = retry.calls.find(c => c.method === "addDownloads");
+    assert.ok(sent, `${family}: retrying in the same tab must succeed`);
+    assert.deepEqual(sent.params.items[0].requestContext, { cookie: "cookie-2" });
+
+    // Two live transfers from the same tab can still use different authorization.
+    // A previous completed pickup must not make us guess which live GET to replay.
+    sendTrace("parallel-a", 1, "cookie-a");
+    sendTrace("parallel-b", 1, "cookie-b");
+    await new Promise(setImmediate);
+    retry.create({ ...retry.item, id: 603, startTime: new Date().toISOString() });
+    await retry.settle();
+    assert.equal(retry.calls.filter(c => c.method === "addDownloads").length, 1,
+      "A second live request in the same tab must not supply guessed session headers");
+    assert.equal(retry.saved.recentOutcomes.at(0).code, "AMBIGUOUS_SESSION");
+
+    const crossTab = await browserFixture(family);
+    crossTab.saved.useBrowserSession = true;
+    crossTab.tabs.set(2, { id: 2, windowId: 1, incognito: false, url: "https://files.test/other" });
+    await crossTab.boot();
+    for (const [id, tabId] of [["tab-a", 1], ["tab-b", 2]]) {
+      const req = { requestId: id, url: crossTab.item.url, tabId, incognito: false, method: "GET" };
+      crossTab.events.get("headers")({ ...req, requestHeaders: [{ name: "Cookie", value: id }] });
+      crossTab.events.get("response")({ ...req, statusCode: 200, responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="file.zip"' }] });
+    }
+    await new Promise(setImmediate);
+    crossTab.create(); await crossTab.settle();
+    assert.equal(crossTab.stages.size, 0, `${family}: concurrent attachments across different tabs remain ambiguous`);
+    assert.equal(crossTab.saved.recentOutcomes[0].code, "AMBIGUOUS_SESSION");
+  }
+
+  // Accepted/enterprise-verified downloads can be captured; unaccepted warnings stay in the browser.
+  for (const [danger, captured] of [["accepted", true], ["deepScannedSafe", true], ["allowlistedByPolicy", true], ["file", false], ["uncommon", false]]) {
+    const d = await browserFixture(family);
+    d.item.danger = danger;
+    d.create(); await d.settle();
+    assert.equal(d.stages.size, captured ? 1 : 0, `${family} danger=${danger}`);
+  }
+
+  if (family === "chromium") {
+    // Real Chromium leaves search().filename empty while onDeterminingFilename holds suggest,
+    // and can deliver onDeterminingFilename after onCreated already paused a fast body.
+    let unblockVerify;
+    const verifyGate = new Promise(resolve => { unblockVerify = resolve; });
+    const chr = await browserFixture("chromium", {
+      native: async req => { if (req.method === "addDownloads") await verifyGate; },
+    });
+    Object.assign(chr.item, { url: "https://files.test/opaque-id", finalUrl: "https://files.test/opaque-id", filename: "", bytesReceived: 1024, totalBytes: 0 });
+    chr.create();
+    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    assert.equal(chr.item.paused, false, "Chromium waits for onDeterminingFilename when onCreated has an empty filename");
+    let suggested = 0;
+    const held = chr.events.get("filename")({ ...chr.item, filename: "custom-anchor.pdf" }, () => suggested++);
+    for (let i = 0; i < 15; i++) await new Promise(setImmediate);
+    assert.equal(chr.item.paused, true);
+    assert.equal(held, true, "onDeterminingFilename holds completion while verification runs");
+    assert.equal(suggested, 0, "suggest must not fire before verification completes");
+    unblockVerify();
+    await chr.settle();
+    assert.equal(suggested, 1, "suggest must fire once routing finishes");
+    const captured = chr.calls.find(c => c.method === "addDownloads").params.items[0];
+    assert.equal(captured.expectedBytes, undefined, "A zero Chromium byte count is not evidence of a known-size file");
+    assert.equal(captured.suggestedFileName, "custom-anchor.pdf",
+      "Tentative filename from <a download> or Content-Disposition must survive empty search().filename");
+
+    // Even if routing already started (non-empty initial name) and paused before onDeterminingFilename,
+    // a late filename decision is still held and its extension exclusion still applies.
+    let releasePing;
+    const pingGate = new Promise(resolve => { releasePing = resolve; });
+    const lateExt = await browserFixture("chromium", {
+      native: async req => { if (req.method === "ping") await pingGate; },
+    });
+    lateExt.saved.captureRules = { excludedExtensions: ["pdf"] };
+    Object.assign(lateExt.item, { url: "https://files.test/download?id=9", finalUrl: "https://files.test/download?id=9", filename: "download", bytesReceived: 512 });
+    lateExt.create();
+    for (let i = 0; i < 10; i++) await new Promise(setImmediate);
+    assert.equal(lateExt.item.paused, true);
+    let lateSuggested = 0;
+    assert.equal(lateExt.events.get("filename")({ ...lateExt.item, paused: true, filename: "statement.pdf" }, () => lateSuggested++), true);
+    assert.equal(lateSuggested, 0);
+    releasePing();
+    await lateExt.settle();
+    assert.equal(lateExt.stages.size, 0, "Late filename must still enforce extension exclusions");
+    assert.deepEqual(lateExt.saved.pickupStats.kept, { EXCLUDED_TYPE: 1 });
+    assert.equal(lateSuggested, 1);
+
+    const lateTorrent = await browserFixture("chromium");
+    Object.assign(lateTorrent.item, { url: "https://files.test/download?id=77", finalUrl: "https://files.test/download?id=77", filename: "", mime: "application/octet-stream", bytesReceived: 0 });
+    lateTorrent.create();
+    lateTorrent.events.get("filename")({ ...lateTorrent.item, filename: "ubuntu.torrent" }, () => {});
+    await lateTorrent.settle();
+    assert.equal(lateTorrent.calls.some(c => c.method === "addTorrents"), true, "Opaque URL with .torrent filename in onDeterminingFilename must route to addTorrents");
+
+    let ready;
+    const readiness = new Promise(resolve => { ready = resolve; });
+    const slowApp = await browserFixture("chromium", {
+      native: async req => { if (req.method === "ping") await readiness; },
+    });
+    Object.assign(slowApp.item, { url: "https://files.test/opaque-torrent", finalUrl: "https://files.test/opaque-torrent", filename: "download", mime: "application/octet-stream" });
+    slowApp.create();
+    for (let i = 0; i < 10; i++) await new Promise(setImmediate);
+    assert.equal(slowApp.item.paused, true);
+    slowApp.events.get("filename")({ ...slowApp.item, filename: "distribution.torrent" }, () => {});
+    ready();
+    await slowApp.settle();
+    assert.equal(slowApp.calls.some(c => c.method === "addTorrents"), true,
+      "A torrent filename that arrives during app startup cannot be staged as an HTTP file");
+
+    const unicodeName = await browserFixture("chromium");
+    Object.assign(unicodeName.item, { url: "https://files.test/download?id=88", finalUrl: "https://files.test/download?id=88", filename: "", bytesReceived: 0 });
+    unicodeName.create();
+    unicodeName.events.get("filename")({ ...unicodeName.item, filename: String.fromCodePoint(0x1f680).repeat(100) + ".zip" }, () => {});
+    await unicodeName.settle();
+    const sentName = unicodeName.calls.find(c => c.method === "addDownloads").params.items[0].suggestedFileName;
+    assert.ok(sentName.endsWith(".zip") && Buffer.byteLength(sentName, "utf8") <= 255, "Oversized UTF-8 browser filenames fit protocol bounds while keeping their extension");
+    assert.equal(sentName.isWellFormed(), true, "Truncation must never split a Unicode code point");
+  }
+
   console.log(`PASS ${family}: safety, user actions, scoped headers, readiness and duplicate events`);
 }

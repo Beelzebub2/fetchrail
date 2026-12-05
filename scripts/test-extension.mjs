@@ -23,6 +23,7 @@ for(const family of ["chromium","firefox"]) {
   const torrents=await f.send({type:"addDownloads",items:[{url:"magnet:?xt=urn:btih:"+"a".repeat(40),requestContext:{cookie:"private"}},{url:"https://files.test/source.torrent",requestContext:{cookie:"private"}}]});
   assert.equal(torrents.result.accepted,2);assert.ok(f.calls.filter(c=>c.method==="addTorrents").every(c=>!c.params.items[0].requestContext));
   const signed=await browserFixture(family);signed.saved.useBrowserSession=true;await signed.boot();
+  delete signed.api.tabs.update;
   const mixed=await signed.send({type:"addDownloads",items:[{url:"magnet:?xt=urn:btih:"+"b".repeat(40)},{url:"https://files.test/direct.zip"}]});
   assert.equal(mixed.result.accepted,1);assert.equal(mixed.result.rejected,1,"An unavailable browser API must not lose an accepted magnet offer");
   const id=randomUUID();await f.send({type:"controlDownload",downloadId:id,action:"pause"});assert.equal(f.calls.at(-1).params.downloadId,id);
