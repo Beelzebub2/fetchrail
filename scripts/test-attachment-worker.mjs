@@ -5,7 +5,7 @@ import { createReadStream } from "node:fs";
 import { access, lstat, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createFixture } from "./test-runtime.mjs";
@@ -86,7 +86,7 @@ async function exists(path) {
 }
 
 async function retainedPreparation(row) {
-  const parts = join(fixture.stateDir, "parts", row.id);
+  const parts = join(dirname(row.destination), ".fetchrail-" + row.id);
   const manifest = await readFile(join(parts, "transfer.json"));
   const checkpoint = JSON.parse(await readFile(join(parts, "merge.json"), "utf8"));
   assert.equal(checkpoint.total, payload.length);
@@ -107,7 +107,7 @@ async function retainedPreparation(row) {
   assert.equal(createHash("sha256").update(await readFile(path)).digest("hex"), expected);
   await assert.rejects(readFile(join(parts, "publication.json")), { code: "ENOENT" });
   assert.equal(row.testTrace.catalogAcknowledged, false);
-  return { name: checkpoint.file_name, path, parts, approvalCalls: row.testTrace.spans.attachmentSave.calls };
+  return { name: checkpoint.file_name, stageName: basename(parts), path, parts, approvalCalls: row.testTrace.spans.attachmentSave.calls };
 }
 
 const server = createServer((request, response) => {
@@ -220,7 +220,7 @@ try {
     // It is not a published destination or approval. Reject every other file,
     // including a final-looking file for any failed job.
     retained.set(job.id, await retainedPreparation(row));
-    assert.deepEqual((await readdir(output)).sort(), [...retained.values()].map(value => value.name).sort(),
+    assert.deepEqual((await readdir(output)).sort(), [...retained.values()].flatMap(value => [value.name, value.stageName]).sort(),
       mode + " left an unowned or published output");
     await until(async () => {
       const rows = parseStateSnapshot(await readFile(join(fixture.stateDir, "downloads.json"), "utf8"));
@@ -304,7 +304,7 @@ try {
     assert.notEqual((await invoke("download_health", { id })).durableCompletedMs, null);
     retained.delete(id);
     approvedNames.push(resumed.fileName);
-    assert.deepEqual((await readdir(output)).sort(), [...approvedNames, ...[...retained.values()].map(value => value.name)].sort());
+    assert.deepEqual((await readdir(output)).sort(), [...approvedNames, ...[...retained.values()].flatMap(value => [value.name, value.stageName])].sort());
   }
   // A failed job can also change its destination. Its original preparation must
   // be retired before the record stops identifying that path, with parts kept
@@ -361,7 +361,7 @@ try {
   assert.equal(await exists(movePreparation.path), false);
   assert.equal(await exists(moveMergePath), false);
   assert.deepEqual(await readFile(join(movePreparation.parts, "transfer.json")), moveManifest);
-  assert.deepEqual((await readdir(output)).sort(), approvedNames.sort());
+  assert.deepEqual((await readdir(output)).sort(), [...approvedNames, movePreparation.stageName].sort());
   await writeFile(join(fixture.root, "attachment-supervision-fixture"), "off");
   await invoke("resume_download", { id: movable.id });
   const moved = await until(async () => {
@@ -373,8 +373,10 @@ try {
   assert.equal(moved.destination, placed.destination);
   assert.equal(createHash("sha256").update(await readFile(moved.destination)).digest("hex"), expected);
   assert.match(await readFile(moved.destination + ":Zone.Identifier", "utf8"), /ZoneId=3/);
+  await until(async () => !await exists(movePreparation.parts) && !await exists(join(relocated, movePreparation.stageName)),
+    "relocated completion retired staging", 10000, 25);
   assert.deepEqual(await readdir(relocated), [relocatedName]);
-  await until(async () => !await exists(movePreparation.parts), "relocated completion retired staging", 10000, 25);
+  assert.deepEqual((await readdir(output)).sort(), approvedNames.sort());
   assert.notEqual((await invoke("download_health", { id: movable.id })).durableCompletedMs, null);
   assert.equal(await invoke("quality_preview"), null);
   verified = true;
