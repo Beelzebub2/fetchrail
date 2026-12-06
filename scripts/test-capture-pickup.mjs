@@ -47,6 +47,58 @@ for (const family of ["chromium", "firefox"]) {
   assert.deepEqual(full.actions, [], `${family}: the browser download is never paused`);
   assert.deepEqual(full.calls.map(call => call.method), ["reservePrompt"], `${family}: no verification request`);
 
+  if (family === "firefox") {
+    const quick = await browserFixture(family);
+    let connections = 0;
+    quick.api.runtime.connectNative = host => {
+      connections++;
+      let receive;
+      return {
+        onMessage: { addListener(listener) { receive = listener; } },
+        onDisconnect: { addListener() {} },
+        postMessage(message) { void quick.api.runtime.sendNativeMessage(host, message).then(receive); },
+        disconnect() {},
+      };
+    };
+    assert.equal((await quick.send({ type: "ping" })).ok, true);
+    quick.item.bytesReceived = 0;
+    quick.item.url = quick.item.finalUrl = "https://files.test/file.zip?signature=fixture";
+    quick.create();
+    await new Promise(setImmediate);
+    const reserved = quick.calls.find(call => call.method === "reservePrompt");
+    assert.ok(reserved, "Firefox checks prompt capacity before its first positive byte report");
+    assert.deepEqual(reserved.params.items, [{ url: "https://files.test" }], "Preflight needs only the origin");
+    assert.deepEqual(quick.actions, [], "An early reservation cannot pause or cancel the browser");
+    assert.ok(quick.saved.pendingHandoffs[reserved.params.handoffId], "The abort record is durable before first bytes");
+    assert.equal((await quick.send({ type: "recoveryState" })).result.handoffs.length, 0, "Live preparation is not an abandoned handoff");
+    assert.equal((await quick.send({ type: "returnToBrowser", id: reserved.params.handoffId })).ok, false);
+    quick.item.bytesReceived = 1024;
+    quick.events.get("changed")({ id: quick.item.id, totalBytes: { current: quick.item.totalBytes } });
+    await new Promise(setImmediate);
+    await quick.settle();
+    const staged = quick.calls.find(call => call.method === "addDownloads");
+    assert.equal(staged?.id, reserved.params.handoffId, "Use that reservation when the actual download is verified");
+    assert.equal(quick.calls.filter(call => call.method === "reservePrompt").length, 1);
+    assert.equal(connections, 1, "The capacity check reuses the native helper opened by ping");
+    const optedOut = await browserFixture(family);
+    optedOut.saved.automaticDownloads = false;
+    optedOut.item.bytesReceived = 0;
+    optedOut.create();
+    await new Promise(setImmediate);
+    assert.deepEqual(optedOut.calls, [], "Automatic pickup off cannot reserve a prompt before bytes arrive");
+
+    const ended = await browserFixture(family);
+    ended.api.downloads.pause = async () => {
+      ended.item.state = "complete";
+      throw Error("Download cannot be paused in state complete");
+    };
+    ended.create();
+    await ended.settle();
+    assert.deepEqual(kept(ended), { ENDED_IN_BROWSER: 1 });
+    assert.equal(ended.stages.size, 0, "A completed browser file is never downloaded again");
+    assert.deepEqual(ended.actions, [], "The completed browser file and history are kept");
+  }
+
   // Attempts and acceptances make the pickup rate measurable.
   const counted = await browserFixture(family);
   const fresh = { ...counted.item };
@@ -118,6 +170,14 @@ for (const family of ["chromium", "firefox"]) {
     assert.deepEqual(woken.actions, ["pause", "resume"], "A woken worker must restore pickup state before deciding");
   }
 
+  // A download started by another extension is left alone immediately without polling for 5 minutes.
+  const otherExt = await browserFixture(family);
+  otherExt.item.byExtensionId = "other-extension";
+  otherExt.item.bytesReceived = 0;
+  otherExt.create(); await otherExt.settle();
+  assert.deepEqual(kept(otherExt), { OTHER_EXTENSION: 1 });
+  assert.equal(otherExt.timers.length, 0, "Another extension's download must not start a poll timer");
+
   // A wait that never sees data ends with a reason instead of polling forever.
   const stalled = await browserFixture(family);
   stalled.item.bytesReceived = 0;
@@ -127,6 +187,14 @@ for (const family of ["chromium", "firefox"]) {
   assert.deepEqual(kept(stalled), { NO_DATA: 1 });
   assert.equal(stalled.timers.length, 0, "An expired wait stops polling");
   assert.equal(stalled.evaluate("eligibility.size"), 0);
+
+  // Historical downloads replayed on startup/reload are ignored without inflating pickup stats.
+  const historyReplay = await browserFixture(family);
+  const oldStart = new Date(Date.now() - 60_000).toISOString();
+  historyReplay.create({ ...historyReplay.item, id: 901, state: "complete", startTime: oldStart });
+  historyReplay.create({ ...historyReplay.item, id: 902, state: "complete", startTime: oldStart, url: "blob:https://files.test/old", finalUrl: "blob:https://files.test/old" });
+  await historyReplay.settle();
+  assert.deepEqual(kept(historyReplay), {}, "Historical onCreated replays must not be counted in pickupStats.kept");
 
   console.log(`PASS ${family}: explainable pickup reasons, pickup counts and restart-safe pickup state`);
 }

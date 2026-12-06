@@ -81,6 +81,12 @@ export type DownloadRecord = {
   handoffId?: string;
   handoffCommitted?: boolean;
   handoffDisposition?: string;
+  finalizingPhase?: string | null;
+  securityScanMs?: number | null;
+  tcpConnections?: number;
+  tcpConnectionsLowerBound?: boolean;
+  http1Requests?: number;
+  http2Streams?: number;
   autoRetry?: boolean;
   nextRetryAt?: string | null;
   failureCategory?: string;
@@ -1829,7 +1835,9 @@ function DownloadRow({
         ? `Completed ${item.plannedRanges??item.connections} sections`
         : "Single connection"
       : item.status === "merging"
-        ? "Finalizing downloaded file"
+        ? item.finalizingPhase === "security_scan"
+          ? "Windows security scan"
+          : "Finalizing downloaded file"
         : !split
           ? `Opens up to ${requested} connections when it starts`
           : item.status === "downloading"
@@ -1894,7 +1902,7 @@ function DownloadRow({
           ) : item.status === "merging" ? (
             <>
               <div className="progress-line">
-                <span><RotateCw size={14} className="merge-spinner" />{progress < 100 ? "Joining parts" : "Saving file…"}</span>
+                <span><RotateCw size={14} className="merge-spinner" />{item.finalizingPhase === "security_scan" ? "Windows security scan…" : progress < 100 ? "Joining parts" : "Saving file…"}</span>
                 <span className="mono">{Math.floor(progress)}%</span>
               </div>
               <div
@@ -1904,7 +1912,7 @@ function DownloadRow({
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={Math.floor(progress)}
-                aria-valuetext={`${Math.floor(progress)}% joined${progress === 100 ? ", saving file" : ""}`}
+                aria-valuetext={`${Math.floor(progress)}% joined${item.finalizingPhase === "security_scan" ? ", Windows security scan" : progress === 100 ? ", saving file" : ""}`}
               >
                 <i className="merge-fill" style={{ width: `${progress}%` }} />
               </div>
@@ -1943,7 +1951,7 @@ function DownloadRow({
               {live.receiving + live.connecting} of {item.connections} connections
             </small>
           )}
-          {item.status === "merging" && <small>Disk write</small>}
+          {item.status === "merging" && <small>{item.finalizingPhase === "security_scan" ? "Security scan" : "Disk write"}</small>}
         </div>
         <div className="col-eta">
           {running && <span className="mono">{formatEta(item.etaSeconds)}</span>}
@@ -3587,6 +3595,13 @@ function WeeklySchedule({ queue, busy, save }: { queue: QueueRecord; busy: boole
   </details>;
 }
 
+function promptFolderOf(destination: string, fileName: string): string {
+  const prefix = destination.slice(0, Math.max(0, destination.length - fileName.length));
+  if (/^[A-Za-z]:[\\/]+$/.test(prefix)) return prefix[0] + ":\\";
+  if (/^\/+$/.test(prefix)) return "/";
+  return prefix.replace(/[\\/]+$/, "");
+}
+
 export function DownloadPrompt({ id }: { id: string }) {
   const grouped = id === "pending";
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
@@ -3624,7 +3639,7 @@ export function DownloadPrompt({ id }: { id: string }) {
       for (const key of drafts.current.keys()) if (!known.has(key)) drafts.current.delete(key);
       for (const record of pending) if (!drafts.current.has(record.id)) drafts.current.set(record.id, {
         category: currentSettings.sortIntoCategoryFolders ? categoryFor(record.fileName, currentSettings)?.name ?? "" : "",
-        folder: record.destination.slice(0, -record.fileName.length - 1), name: record.fileName, remember: false,
+        folder: promptFolderOf(record.destination, record.fileName), name: record.fileName, remember: false,
       });
       setDownloads(pending);
       const next = pending.find(record => record.id === selection.current) ?? pending[0];

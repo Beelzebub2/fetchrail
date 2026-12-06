@@ -76,6 +76,8 @@ The companion needs one reload to pick up its new `webRequest` permission. Optio
 
 **Catch browser downloads** is enabled by default. Turn it off at the bottom of the companion when you want downloads to remain in the browser.
 
+In Firefox, enable **Use my browser session**, then **Catch fast Firefox downloads** in **Options**. The second switch grants separate optional permission to briefly hold small attachments while Fetchrail verifies and stages the file. It applies to eligible attachments up to 512 KiB with a strong ETag. Firefox can continue the original download if Fetchrail cannot stage a verified copy in time.
+
 To control which downloads are intercepted, open **Options → Automatic capture rules**. Add websites (one hostname per line), excluded file extensions, or a minimum file size in MiB. Excluding a website covers that hostname and its subdomains, and matches the download server, any server it redirects to, and the referring website when the browser provides it. Files with an unknown size stay in the browser when a minimum size is set. Leaving all fields empty retains the original automatic capture behavior.
 
 These rules affect *automatic* interception only. Downloads you explicitly select in the companion's page picker or a browser batch still proceed as requested. Excluded downloads are not paused or cancelled by Fetchrail.

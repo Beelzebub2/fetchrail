@@ -30,7 +30,14 @@ async function run() {
   const progressTimer = setInterval(()=>void fetch(config.base+"/progress",{method:"POST",body:JSON.stringify({step,cases})}),1000);
   try {
     await bounded(browserApi.storage.local.set({ useBrowserSession: true, automaticDownloads: true }), "Browser storage configuration");
-    step = "ping"; const companion=await send("ping");tuple={appVersion:companion.appVersion,extensionVersion:browserApi.runtime.getManifest().version,capabilities:companion.capabilities};
+    async function readTuple() {
+      const companion = await send("ping");
+      return { appVersion: companion.appVersion, extensionVersion: browserApi.runtime.getManifest().version, capabilities: companion.capabilities };
+    }
+    if (!config.coldBurst) {
+      step = "ping";
+      tuple = await readTuple();
+    }
     step = "private access";
     const driverWindow = await browserApi.windows.getCurrent();
     if (config.burst) {
@@ -60,13 +67,14 @@ async function run() {
       }
       if((await browserApi.downloads.search({})).some(item=>item.state==="complete"&&/burst-\d\.bin$/.test(item.filename)))throw Error("Burst created a completed browser duplicate");
       cases.push(...captured.map(row=>({name:row.fileName.slice(0,-4),state:"passed",id:row.id})));
-      await fetch(config.base+"/report",{method:"POST",body:JSON.stringify({ok:true,tuple,cases,promptCount})});
+      await fetch(config.base+"/report",{method:"POST",body:JSON.stringify({ok:true,tuple:tuple ?? await readTuple(),cases,promptCount})});
       return;
     }
     const privateAllowed = await browserApi.extension.isAllowedIncognitoAccess();
     if(!privateAllowed && !config.normalOnly)throw Error("Private-mode access is a required qualification prerequisite");
     const variants = [{ name: "normal", cookie: "normal" }, ...(!config.normalOnly ? [{ name: "private", cookie: "private", incognito: true }] : [])];
     if (config.family === "firefox") variants.push({ name: "container1", cookie: "container1", cookieStoreId: "firefox-container-1" }, { name: "container2", cookie: "container2", cookieStoreId: "firefox-container-2" });
+    variants.push({ name: "direct", cookie: "normal" });
     for (const variant of variants) {
       step = variant.name + " login";
       let tab;
@@ -76,7 +84,11 @@ async function run() {
       } else tab = await browserApi.tabs.create({ url: login, windowId:driverWindow.id, ...(variant.cookieStoreId ? { cookieStoreId: variant.cookieStoreId } : {}) });
       tab = await loaded(tab.id);
       step = variant.name + " start batch";
-      const result = await send("startBrowserBatch", { tabId: tab.id, items: [{ url: config.base + "/download-page" }], startPaused: false });
+      const direct = variant.name === "direct";
+      const route = direct ? "/file.bin?file=direct" : "/download-page";
+      const result = await send(direct ? "addDownloads" : "startBrowserBatch", {
+        tabId: tab.id, items: [{ url: config.base + route }], startPaused: false,
+      });
       let complete;
       step = variant.name + " transfer";
       for (let i = 0; i < 600; i++) {
@@ -93,14 +105,42 @@ async function run() {
       if (history.some(item => item.state === "complete" && item.filename.endsWith(variant.name + ".bin"))) throw Error("Two completed owners for " + variant.name);
       const storage = await browserApi.storage.local.get(null);
       if (JSON.stringify(storage).includes("session=private")) throw Error("Private session data entered shared storage");
-      cases.push({ name: variant.name, state: "passed", id: complete.id, batchId: result.id });
+      cases.push({ name: variant.name, state: "passed", id: complete.id, batchId: result.id ?? result.batch?.id });
     }
+    // A target=_blank link can lose its opener. The website pickup still owns
+    // the file after the user confirms the automatic handoff in Fetchrail.
+    step = "popup capture";
+    const popupSource = await browserApi.tabs.create({ url: config.base + "/download-page?file=popup", windowId: driverWindow.id });
+    if (config.family === "chromium") {
+      await loaded(popupSource.id);
+      const click = await fetch(config.base + "/click-popup", { method: "POST" });
+      if (!click.ok) throw Error(await click.text());
+    }
+    let popup;
+    for (let i = 0; i < 200; i++) {
+      const status = await send("getDownloads");
+      popup = status.downloads.find(row => row.fileName === "popup.bin" && row.handoffCommitted);
+      if (popup) break;
+      await wait(100);
+    }
+    if (popup?.status !== "paused") throw Error("The popup download did not reach the Fetchrail confirmation");
+    step = "popup confirmation";
+    const confirmation = await fetch(config.base + "/confirm", { method: "POST", body: JSON.stringify([popup.id]) });
+    if (!confirmation.ok) throw Error(await confirmation.text());
+    for (let i = 0; i < 300; i++) {
+      const status = await send("getDownloads");
+      if (status.downloads.find(row => row.id === popup.id)?.status === "completed") break;
+      if (i === 299) throw Error("The popup download did not finish");
+      await wait(100);
+    }
+    if ((await browserApi.downloads.search({})).some(item => item.state === "complete" && item.filename.endsWith("popup.bin"))) throw Error("Two completed owners for popup");
+    cases.push({ name: "popup", state: "passed", id: popup.id });
     if(config.normalOnly)cases.push({name:"private",state:"not-run",reason:"Explicit normal-only qualification; private-mode support is not established by this run."});
     await fetch(config.base + "/report", { method: "POST", body: JSON.stringify({ ok: true, tuple, cases }) });
   } catch (error) {
     const recovery = await send("recoveryState", { incognito: true }).catch(() => ({}));
     const appDownloads = (await send("getDownloads").catch(()=>({downloads:[]}))).downloads.map(({id,fileName,status,handoffCommitted,error})=>({id,fileName,status,handoffCommitted,error}));
-    const history = (await browserApi.downloads.search({}).catch(()=>[])).map(({id,state,paused,error,bytesReceived,byExtensionId})=>({id,state,paused,error,bytesReceived,byExtensionId}));
+    const history = (await browserApi.downloads.search({}).catch(()=>[])).map(({id,state,paused,error,bytesReceived,byExtensionId,filename})=>({id,state,paused,error,bytesReceived,byExtensionId,...(config.burst && state === "complete" ? { filename } : {})}));
     const batch = await send("getBrowserBatch").catch(()=>null);
     await fetch(config.base + "/report", { method: "POST", body: JSON.stringify({ ok: false, error: error.message, name:error.name, step, cases, recovery, appDownloads, history, batch }) });
   } finally {clearInterval(progressTimer);}

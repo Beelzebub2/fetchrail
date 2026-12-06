@@ -111,8 +111,14 @@ export function DownloadProgress({ id }: { id: string }) {
     void invoke("set_progress_details", { details: next }).catch((error) => setMessage(String(error)));
   }
 
+  const scanning = item?.status === "merging" && item?.finalizingPhase === "security_scan";
   const parts = item ? partsOf(item) : [];
   const complete = item?.status === "completed";
+  const transportBits = item ? [
+    item.tcpConnections ? `${item.tcpConnectionsLowerBound ? "≥" : ""}${item.tcpConnections} TCP` : null,
+    item.http2Streams ? `${item.http2Streams} HTTP/2` : null,
+    item.http1Requests ? `${item.http1Requests} HTTP/1.1` : null,
+  ].filter(Boolean) : [];
   const canPause = item && ["queued", "scheduled", "connecting", "downloading"].includes(item.status);
   const canResume = item && !(item.handoffId && !item.handoffCommitted) && ["paused", "failed", "cancelled"].includes(item.status);
   const canCancel = item && !["completed", "cancelled", "merging"].includes(item.status);
@@ -159,7 +165,7 @@ export function DownloadProgress({ id }: { id: string }) {
           <>
             <label>URL<input className="mono transfer-url" value={item.url} readOnly title={item.url} /></label>
             <dl className="transfer-stats">
-              <dt>Status</dt><dd className={item.status === "downloading" ? "receiving" : ""}>{item.status === "downloading" ? "Receiving data…" : statusLabel(item.status)}</dd>
+              <dt>Status</dt><dd className={item.status === "downloading" ? "receiving" : ""}>{item.status === "downloading" ? "Receiving data…" : scanning ? "Windows security scan…" : complete && typeof item.securityScanMs === "number" ? `Completed · Windows security scan ${(item.securityScanMs / 1000).toFixed(2)} s` : statusLabel(item.status)}</dd>
               <dt>File size</dt><dd>{formatBytes(item.totalBytes ?? (complete ? item.downloadedBytes : null), true)}</dd>
               <dt>Downloaded</dt><dd>{formatBytes(item.downloadedBytes, true)}{item.totalBytes ? ` (${Math.min(100, item.downloadedBytes / item.totalBytes * 100).toFixed(2)}%)` : ""}</dd>
               <dt>Transfer rate</dt><dd>{formatSpeed(item.speedBps)}</dd>
@@ -213,7 +219,7 @@ export function DownloadProgress({ id }: { id: string }) {
           <div className={"transfer-progress " + item.status + (item.totalBytes == null ? " unknown" : "")} role="progressbar" aria-label={item.status === "merging" ? "Joining downloaded parts" : "Download progress"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={item.totalBytes || complete ? Math.floor(progress) : undefined} aria-valuetext={item.totalBytes || complete ? `${progress.toFixed(1)}%` : `${formatBytes(item.downloadedBytes)} downloaded; total size unknown`}>
             <i style={{ width: `${progress}%` }} />
           </div>
-          <div className="transfer-progress-caption"><span>{item.status === "merging" ? "Finalizing file" : complete ? "File saved" : "Overall progress"}</span><strong className="mono">{item.totalBytes || complete ? `${progress.toFixed(1)}%` : formatBytes(item.downloadedBytes)}</strong></div>
+          <div className="transfer-progress-caption"><span>{scanning ? "Windows security scan…" : item.status === "merging" ? "Finalizing file" : complete ? "File saved" : "Overall progress"}</span><strong className="mono">{item.totalBytes || complete ? `${progress.toFixed(1)}%` : formatBytes(item.downloadedBytes)}</strong></div>
           <div className="transfer-actions">
             <button type="button" className="ghost-button" aria-expanded={details} aria-controls="transfer-connections" onClick={() => showDetails(!details)}>{details ? <ChevronUp size={16} /> : <ChevronDown size={16} />}{details ? "Hide details" : "Show details"}</button>
             <div>
@@ -225,7 +231,7 @@ export function DownloadProgress({ id }: { id: string }) {
             </div>
           </div>
           {details && <section className="transfer-connections" id="transfer-connections" aria-label="Connection details">
-            <div className="transfer-connections-head"><span><Activity size={14} />Byte sections and progress</span><small>{connectionCounts(item).receiving} receiving · {item.requestedConnections??item.connections} max · {item.plannedRanges??item.segments.length} sections</small></div>
+            <div className="transfer-connections-head"><span><Activity size={14} />Byte sections and progress</span><small>{connectionCounts(item).receiving} receiving · {item.requestedConnections??item.connections} max · {item.plannedRanges??item.segments.length} sections{transportBits.length ? ` · ${transportBits.join(" · ")}` : ""}</small></div>
             <Strands parts={parts} />
             {item.plannedRanges!=null && item.plannedRanges>item.segments.length && item.segments.length>0 && <p className="hint">{item.plannedRanges} sections are shown in {item.segments.length} groups. Requests can move between sections.</p>}
             <div className="transfer-table-scroll">

@@ -164,6 +164,10 @@
           <label class="option-switch"><span>Use my browser session</span><input id="browser-session" class="switch" type="checkbox" /></label>
           <p class="hint">Optional: grants access to HTTP and HTTPS websites so Fetchrail can match the download to the final site, even after redirects. Only the matching final request's sign-in details are used for that download. For private windows, also allow this extension in the browser's private browsing settings.</p>
         </div>
+        <div id="firefox-instant-pickup" class="option-group tight" hidden>
+          <label class="option-switch"><span>Catch fast Firefox downloads</span><input id="firefox-instant-toggle" class="switch" type="checkbox" /></label>
+          <p class="hint">Lets Fetchrail briefly hold small attachments while the desktop app verifies the file. If the handoff cannot start, Firefox continues the download.</p>
+        </div>
         <details class="capture-rule-group">
           <summary>Automatic capture rules</summary>
           <div class="option-group">

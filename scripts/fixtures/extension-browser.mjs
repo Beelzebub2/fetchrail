@@ -5,19 +5,35 @@ import vm from "node:vm";
 
 export async function browserFixture(family = "chromium", faults = {}) {
   const saved = {}, session = {}, stages = new Map(), calls = [], actions = [], titles = [], timers = [];
+  let webRequestRegistrations = 0;
   const events = new Map();
-  const event = name => ({ addListener(fn) { events.set(name, fn); } });
+  const event = name => ({
+    addListener(fn) { events.set(name, fn); },
+    removeListener(fn) { if (events.get(name) === fn) events.delete(name); },
+  });
+  const requestEvent = name => ({
+    ...event(name),
+    addListener(fn, filter, options) {
+      webRequestRegistrations++;
+      if (family === "firefox" && name === "requestError") assert.equal(options, undefined);
+      if (family === "firefox" || !faults.permission) events.set(name, fn);
+    },
+  });
   const item = { id: 42, url: "https://files.test/file.zip", finalUrl: "https://files.test/file.zip",
     startTime: new Date().toISOString(), state: "in_progress", danger: "safe", paused: false,
     bytesReceived: 1024, totalBytes: 8192, filename: "C:\\Downloads\\file.zip", mime: "application/zip", incognito: false };
   const items = new Map([[item.id, item]]), downloadActions = [];
   const tabs = new Map([[1, { id: 1, windowId: 1, incognito: false, url: "https://files.test/page", title: "Fixture source" }]]);
+  const webRequestApi = { onBeforeRequest: requestEvent("before"), onBeforeRedirect: requestEvent("redirect"), onSendHeaders: requestEvent("headers"), onResponseStarted: requestEvent("response"), onCompleted: requestEvent("completed"), onErrorOccurred: requestEvent("requestError") };
   const api = {
     runtime: { id: "fixture", getURL: path => "chrome-extension://fixture/" + path,
-      getManifest: () => family === "firefox" ? { browser_specific_settings: { gecko: { id: "fixture" } } } : {},
+      getManifest: () => family === "firefox" ? { browser_specific_settings: { gecko: { id: "fixture" } } } : { optional_permissions: ["webRequest"], optional_host_permissions: ["http://*/*", "https://*/*"] },
       onInstalled: event("installed"), onStartup: event("startup"), onMessage: event("message"),
       async getContexts() { return faults.panels ?? []; }, reload() { faults.reloads = (faults.reloads ?? 0) + 1; } },
-    permissions: { async contains() { return !faults.permission; }, onRemoved: event("permissionRemoved") },
+    permissions: {
+      async contains() { return !faults.permission; },
+      onAdded: event("permissionAdded"), onRemoved: event("permissionRemoved"),
+    },
     storage: { local: {
       async get(key) { return typeof key === "string" ? { [key]: structuredClone(saved[key]) } : structuredClone(saved); },
       async set(value) {
@@ -29,7 +45,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
       async get(key) { return { [key]: structuredClone(session[key]) }; },
       async set(value) { Object.assign(session, structuredClone(value)); }, async remove(key) { delete session[key]; },
     }, onChanged: event("storage") },
-    webRequest: { onBeforeRequest: event("before"), onBeforeRedirect: event("redirect"), onSendHeaders: event("headers"), onResponseStarted: event("response"), onCompleted: event("completed"), onErrorOccurred: event("requestError") },
+    get webRequest() { return family === "chromium" && faults.permission ? undefined : webRequestApi; },
     tabs: { onCreated: event("tabCreated"), onRemoved: event("tabRemoved"), onUpdated: event("tabUpdated"),
       async get(id) { if (!tabs.has(id)) throw Error("No tab"); return { ...tabs.get(id) }; },
       async query() { return [...tabs.values()]; },
@@ -79,6 +95,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
       assert.ok(["staged", "committed"].includes(stage.state)); Object.assign(stage, { state: "committed", committed: true }); result = { ids: stage.ids };
       if (faults.commitLost) { faults.commitLost = false; throw Error("commit reply lost"); }
     } else if (request.method === "getDownloads") result = { overview: { active: 0 }, downloads: [] };
+    else if (request.method === "reservePrompt") result = { room: true };
     else if (["controlDownload", "showApp"].includes(request.method)) result = {};
     else throw Error("Unexpected method " + request.method);
     const response = { v: 1, id: request.id, ok: true, result: structuredClone(result) };
@@ -91,7 +108,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
   };
   let context;
   const boot = async () => {
-    context = vm.createContext({ [family === "firefox" ? "browser" : "chrome"]: api, ...(family === "chromium" ? { browser: api } : {}), crypto: { randomUUID }, URL, structuredClone, TextEncoder, queueMicrotask, fetch: (...args) => faults.fetch?.(...args),
+    context = vm.createContext({ [family === "firefox" ? "browser" : "chrome"]: api, ...(family === "chromium" ? { browser: api } : {}), crypto: { randomUUID }, URL, structuredClone, TextEncoder, AbortController, queueMicrotask, fetch: (...args) => faults.fetch?.(...args),
       setTimeout(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; }, clearTimeout(timer) { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); } });
     vm.runInContext('const FETCHRAIL_BUILD = "fixture";\n' + await readFile(new URL("../../browser-extension/src/background.js", import.meta.url), "utf8"), context);
     await vm.runInContext("captureReady", context);
@@ -103,6 +120,6 @@ export async function browserFixture(family = "chromium", faults = {}) {
   const sendAs = (message, sender) => new Promise(resolve => { if (!events.get("message")(message, sender, resolve)) resolve({ refused: true }); });
   const send = message => sendAs(message, { id: api.runtime.id, url: api.runtime.getURL("panel.html") });
   await boot();
-  return { api, item, items, downloadActions, faults, saved, session, stages, calls, actions, titles, timers, events, tabs, boot, settle, send, sendAs, evaluate: code => vm.runInContext(code, context),
+  return { api, item, items, downloadActions, faults, saved, session, stages, calls, actions, titles, timers, events, tabs, boot, settle, send, sendAs, evaluate: code => vm.runInContext(code, context), get webRequestRegistrations() { return webRequestRegistrations; },
     create(download = item) { items.set(download.id,download); events.get("created")({ ...download }); }, async tick() { const timer = timers.shift(); if (timer) await timer.fn(); await settle(); } };
 }
