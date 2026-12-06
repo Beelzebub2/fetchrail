@@ -1658,4 +1658,66 @@ async fn browser_verification_accepts_non_strong_etags_known_sizes_and_streamed_
         &health,
     )
     .is_err());
+
+    // 5. Chromium MIME sniffing and alias types match generic/equivalent server types,
+    // while document-vs-binary or incompatible types stay rejected.
+    assert!(crate::engine::browser_mime_compatible(
+        "application/x-msdownload",
+        Some("application/octet-stream")
+    ));
+    assert!(crate::engine::browser_mime_compatible(
+        "application/zip",
+        Some("application/x-zip-compressed; charset=utf-8")
+    ));
+    assert!(crate::engine::browser_mime_compatible(
+        "application/x-msdownload",
+        None
+    ));
+    assert!(!crate::engine::browser_mime_compatible(
+        "text/html",
+        Some("application/octet-stream")
+    ));
+    assert!(!crate::engine::browser_mime_compatible(
+        "application/zip",
+        Some("application/json")
+    ));
+
+    // 6. Content-Disposition: attachment with positive Content-Length and no ETag/expected_bytes
+    // is admitted cleanly instead of failing STAGE_UNVERIFIABLE.
+    let attachment_no_etag = serve_once(
+        "200 OK",
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("Content-Disposition", "attachment; filename=\"setup.exe\""),
+            ("Content-Length", "5"),
+        ],
+        b"hello",
+    )
+    .await;
+    let verified = DownloadManager::verify_browser_response(
+        fetch(attachment_no_etag).await,
+        None,
+        Some("application/x-msdownload"),
+        None,
+        &health,
+    )
+    .expect("attachment with known positive length must be admitted even without validators");
+    assert_eq!(
+        verified.probe.suggested_file_name.as_deref(),
+        Some("setup.exe")
+    );
+    assert_eq!(verified.probe.total_bytes, Some(5));
+
+    // 7. 401/403 verification errors surface actionable STAGE_AUTH_REQUIRED guidance.
+    let auth_gated = serve_once("403 Forbidden", &[("Content-Length", "0")], b"").await;
+    let err = DownloadManager::verify_browser_response(
+        fetch(auth_gated).await,
+        None,
+        None,
+        None,
+        &health,
+    )
+    .err()
+    .expect("403 must be rejected");
+    assert_eq!(crate::engine::stage_error_code(&err), "STAGE_AUTH_REQUIRED");
 }

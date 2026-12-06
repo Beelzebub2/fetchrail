@@ -167,6 +167,8 @@ for (const family of families) {
         // Options switch still requests access while the worker is running.
         const manager = await browserContext.newPage();
         await manager.goto("chrome://extensions/");
+        const beforeGrantInfo = await manager.evaluate(id => chrome.developerPrivate.getExtensionInfo(id), id);
+        assert.deepEqual(beforeGrantInfo.runtimeErrors ?? [], [], "Loading without optional host permissions must produce zero extension errors");
         await manager.evaluate(async ({ id, origins }) => {
           for (const origin of origins) await chrome.developerPrivate.addHostPermission(id, origin);
         }, { id, origins });

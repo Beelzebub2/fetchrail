@@ -5,6 +5,7 @@ import vm from "node:vm";
 
 export async function browserFixture(family = "chromium", faults = {}) {
   const saved = {}, session = {}, stages = new Map(), calls = [], actions = [], titles = [], timers = [];
+  let webRequestRegistrations = 0;
   const events = new Map();
   const event = name => ({
     addListener(fn) { events.set(name, fn); },
@@ -13,6 +14,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
   const requestEvent = name => ({
     ...event(name),
     addListener(fn, filter, options) {
+      webRequestRegistrations++;
       if (family === "firefox" && name === "requestError") assert.equal(options, undefined);
       if (family === "firefox" || !faults.permission) events.set(name, fn);
     },
@@ -117,6 +119,6 @@ export async function browserFixture(family = "chromium", faults = {}) {
   const sendAs = (message, sender) => new Promise(resolve => { if (!events.get("message")(message, sender, resolve)) resolve({ refused: true }); });
   const send = message => sendAs(message, { id: api.runtime.id, url: api.runtime.getURL("panel.html") });
   await boot();
-  return { api, item, items, downloadActions, faults, saved, session, stages, calls, actions, titles, timers, events, tabs, boot, settle, send, sendAs, evaluate: code => vm.runInContext(code, context),
+  return { api, item, items, downloadActions, faults, saved, session, stages, calls, actions, titles, timers, events, tabs, boot, settle, send, sendAs, evaluate: code => vm.runInContext(code, context), get webRequestRegistrations() { return webRequestRegistrations; },
     create(download = item) { items.set(download.id,download); events.get("created")({ ...download }); }, async tick() { const timer = timers.shift(); if (timer) await timer.fn(); await settle(); } };
 }

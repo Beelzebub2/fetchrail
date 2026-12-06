@@ -5,8 +5,10 @@ import { browserFixture } from "./fixtures/extension-browser.mjs";
   const faults = { permission: true };
   const f = await browserFixture("chromium", faults);
   assert.equal(f.events.has("headers"), false, "Chromium rejects webRequest observers before site access");
+  assert.equal(f.webRequestRegistrations, 0, "Chromium must not call webRequest.addListener before optional host permissions are granted");
   f.events.get("permissionAdded")({ permissions: ["storage"] });
   assert.equal(f.events.has("headers"), false, "An unrelated grant cannot enable observation");
+  assert.equal(f.webRequestRegistrations, 0);
 
   faults.permission = false;
   f.events.get("permissionAdded")({ origins: ["http://*/*", "https://*/*"] });

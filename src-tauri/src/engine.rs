@@ -4157,6 +4157,7 @@ impl DownloadManager {
                 self.client
                     .get(url)
                     .headers(context_headers(context).map_err(|e| e.to_string())?)
+                    .header(header::ACCEPT, "*/*")
                     .header(ACCEPT_ENCODING, "identity"),
                 &cancel,
                 0,
@@ -4188,8 +4189,17 @@ impl DownloadManager {
         health: &crate::health::Health,
     ) -> Result<BrowserVerification, String> {
         health.protocol(response.version());
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err("This download requires browser sign-in or site access. Turn on Use my browser session in Options, or finish it in the browser.".into());
+        }
         if response.status() != StatusCode::OK {
-            return Err("This source could not be verified. Finish it in the browser.".into());
+            return Err(format!(
+                "The server returned HTTP {} during verification. Finish it in the browser.",
+                response.status().as_u16()
+            ));
         }
         reject_html_page(response.headers()).map_err(|e| e.to_string())?;
         if response
@@ -4213,17 +4223,8 @@ impl DownloadManager {
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
-        if let Some(expected) = expected_mime.filter(|value| {
-            !value.is_empty() && !value.eq_ignore_ascii_case("application/octet-stream")
-        }) {
-            if !mime.is_some_and(|actual| {
-                actual
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case(expected.split(';').next().unwrap_or("").trim())
-            }) {
+        if let Some(expected) = expected_mime.filter(|value| !value.trim().is_empty()) {
+            if !browser_mime_compatible(expected, mime) {
                 return Err(
                     "The server returned a different content type outside the browser session."
                         .into(),
@@ -4250,16 +4251,15 @@ impl DownloadManager {
         }
         let suggested_file_name = file_name_from_headers(response.headers());
         let known_matching_size = total.is_some_and(|n| n > 0) && total == expected_bytes;
-        let streamed_attachment = total.is_none()
-            && expected_bytes.unwrap_or_default() == 0
-            && suggested_file_name.is_some()
-            && response
-                .headers()
-                .get(CONTENT_DISPOSITION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"));
-        if validator.is_none() && !known_matching_size && !streamed_attachment {
+        let is_attachment = response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"));
+        let verified_attachment =
+            is_attachment && (total.is_some_and(|n| n > 0) || suggested_file_name.is_some());
+        if validator.is_none() && !known_matching_size && !verified_attachment {
             return Err(
                 "This source has no stable file identity. Finish it in the browser.".into(),
             );
@@ -9609,6 +9609,82 @@ fn context_headers(context: Option<&BrowserRequestContext>) -> EngineResult<Head
         }
     }
     Ok(headers)
+}
+
+fn normalize_browser_mime(raw: &str) -> String {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "application/x-zip-compressed" => "application/zip".into(),
+        "application/x-rar-compressed" => "application/vnd.rar".into(),
+        "application/x-gzip" => "application/gzip".into(),
+        "application/x-tar" => "application/tar".into(),
+        "application/x-msdos-program"
+        | "application/vnd.microsoft.portable-executable"
+        | "application/x-dosexec" => "application/x-msdownload".into(),
+        _ => base,
+    }
+}
+
+fn is_generic_binary_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/octet-stream"
+            | "binary/octet-stream"
+            | "application/force-download"
+            | "application/download"
+            | "application/x-download"
+            | "application/unknown"
+    )
+}
+
+fn is_document_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/xhtml+xml" | "application/json" | "application/xml"
+        )
+}
+
+pub(crate) fn browser_mime_compatible(expected: &str, actual: Option<&str>) -> bool {
+    let expected = normalize_browser_mime(expected);
+    if expected.is_empty() || is_generic_binary_mime(&expected) {
+        return true;
+    }
+    let actual = actual.map(normalize_browser_mime).unwrap_or_default();
+    if actual.is_empty() || is_generic_binary_mime(&actual) {
+        return !is_document_mime(&expected);
+    }
+    expected == actual
+}
+
+pub(crate) fn stage_error_code(message: &str) -> &'static str {
+    if message == PROMPTS_FULL {
+        "PROMPTS_FULL"
+    } else if message.contains("requires browser sign-in or site access") {
+        "STAGE_AUTH_REQUIRED"
+    } else if message.contains("This link opens a web page") {
+        "STAGE_HTML_PAGE"
+    } else if message.contains("Encoded responses must finish") {
+        "STAGE_ENCODED"
+    } else if message.contains("different file size")
+        || message.contains("different content type")
+        || message.contains("file identity changed")
+    {
+        "STAGE_MISMATCH"
+    } else if message.contains("no stable file identity") {
+        "STAGE_UNVERIFIABLE"
+    } else if message.contains("verification timed out") {
+        "STAGE_TIMEOUT"
+    } else if message.contains("during verification") {
+        "STAGE_HTTP_ERROR"
+    } else {
+        "ADD_FAILED"
+    }
 }
 
 fn reject_html_page(headers: &HeaderMap) -> EngineResult<()> {

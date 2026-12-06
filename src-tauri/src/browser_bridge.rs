@@ -636,7 +636,7 @@ async fn process_request(
                     }
                     Err(message) => errors.push(json!({
                         "index": index,
-                        "code": if message == crate::engine::PROMPTS_FULL { "PROMPTS_FULL" } else { "ADD_FAILED" },
+                        "code": crate::engine::stage_error_code(&message),
                         "message": message
                     })),
                 }

@@ -23,6 +23,7 @@ function rememberTab(tab) {
   tabContexts.set(tab.id, { incognito: !!tab.incognito, cookieStoreId: tab.cookieStoreId });
   if (tabContexts.size > 500) tabContexts.delete(tabContexts.keys().next().value);
 }
+let syncRequestObservers = () => Promise.resolve();
 const captureReady = Promise.all([
   api.storage.local.get("pendingPrivateHandoffs").then(saved => { for (const handoff of Object.values(saved.pendingPrivateHandoffs ?? {})) privateHandoffs.set(handoff.id, handoff); }),
   api.storage.local.get("recentOutcomes").then(saved => { recentOutcomes = saved.recentOutcomes ?? []; }),
@@ -30,6 +31,7 @@ const captureReady = Promise.all([
   api.storage.session?.get("recentRequests"),
   api.storage.local.get("pickupStats").then(saved => { if (saved.pickupStats?.kept) pickupStats = saved.pickupStats; }),
   api.tabs?.query?.({}).then(tabs => { for (const tab of tabs ?? []) rememberTab(tab); }).catch(() => {}),
+  syncRequestObservers(),
 ]).then(async ([, , , saved]) => {
   if (!useBrowserSession) { await api.storage.session?.remove("recentRequests").catch(() => {}); return; }
   for (const [key, trace] of saved?.recentRequests ?? []) {
@@ -231,9 +233,18 @@ function registerRequestObservers() {
 function includesWebsiteAccess(origins) {
   return origins?.some(origin => origin === "<all_urls>" || /^(https?|\*):\/\//.test(origin)) ?? false;
 }
-// Chrome needs these listeners registered synchronously to observe the request
-// that wakes a stopped extension worker.
-registerRequestObservers();
+// Firefox and hostless test stubs subscribe synchronously; Chromium MV3 waits
+// for optional website access before subscribing so Chrome/Brave log no errors.
+if (isFirefox || !api.permissions?.contains) {
+  registerRequestObservers();
+} else {
+  syncRequestObservers = async () => {
+    const allowed = await api.permissions.contains({ origins: websiteOrigins }).catch(() => false);
+    if (allowed) registerRequestObservers();
+    else stopRequestObservers?.();
+  };
+  void syncRequestObservers();
+}
 if (!isFirefox && api.webRequest) {
   // Chrome rejects subscriptions before the first site grant. Re-register
   // after consent, including when the same worker is still running.
@@ -1022,7 +1033,13 @@ async function routeBrowserDownload(item, earlyPrompt) {
       if (receipt.state !== "staged") throw error;
       result = { accepted: receipt.ids.length, ids: receipt.ids, errors: [] };
     }
-    if (result.accepted !== 1 || !result.ids[0]) throw nativeError(result.errors[0]?.code === "PROMPTS_FULL" ? "PROMPTS_FULL" : "STAGE_REJECTED", result.errors[0]?.message ?? "The app could not verify this file.");
+    if (result.accepted !== 1 || !result.ids[0]) {
+      const rejection = result.errors[0]?.code;
+      const code = ["PROMPTS_FULL", "STAGE_AUTH_REQUIRED", "STAGE_HTML_PAGE", "STAGE_ENCODED",
+        "STAGE_MISMATCH", "STAGE_UNVERIFIABLE", "STAGE_TIMEOUT", "STAGE_HTTP_ERROR"].includes(rejection)
+        ? rejection : "STAGE_REJECTED";
+      throw nativeError(code, result.errors[0]?.message ?? "The app could not verify this file.");
+    }
     handoff.phase = "staged"; await saveHandoff(handoff);
     await ensureCaptureSession(captureSession);
     const [latest] = await api.downloads.search({ id: item.id });
@@ -1246,6 +1263,16 @@ function considerDownload(item) {
     processedDownloads.add(item.id); releaseFilename(item.id);
     void notePickup(item, code);
   };
+  const startedAt = Date.parse(item.startTime);
+  if ((item.state === "complete" || item.state === "interrupted")
+    && !eligibility.has(item.id)
+    && Number.isFinite(startedAt)
+    && startedAt < Date.now() - 15_000) {
+    processedDownloads.add(item.id);
+    releaseFilename(item.id);
+    savePickupState();
+    return;
+  }
   if ((item.url || item.finalUrl) && !browserHttpUrl(item)) return keep("NOT_HTTP");
   if (item.paused) return keep("PAUSED_IN_BROWSER");
   if (item.state === "complete" || item.state === "interrupted") return keep("ENDED_IN_BROWSER");

@@ -188,5 +188,13 @@ for (const family of ["chromium", "firefox"]) {
   assert.equal(stalled.timers.length, 0, "An expired wait stops polling");
   assert.equal(stalled.evaluate("eligibility.size"), 0);
 
+  // Historical downloads replayed on startup/reload are ignored without inflating pickup stats.
+  const historyReplay = await browserFixture(family);
+  const oldStart = new Date(Date.now() - 60_000).toISOString();
+  historyReplay.create({ ...historyReplay.item, id: 901, state: "complete", startTime: oldStart });
+  historyReplay.create({ ...historyReplay.item, id: 902, state: "complete", startTime: oldStart, url: "blob:https://files.test/old", finalUrl: "blob:https://files.test/old" });
+  await historyReplay.settle();
+  assert.deepEqual(kept(historyReplay), {}, "Historical onCreated replays must not be counted in pickupStats.kept");
+
   console.log(`PASS ${family}: explainable pickup reasons, pickup counts and restart-safe pickup state`);
 }
