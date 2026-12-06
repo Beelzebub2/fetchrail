@@ -92,15 +92,16 @@ const server = createServer((request, response) => {
       .end(block(Math.floor(start / blockBytes)).subarray(start % blockBytes, start % blockBytes + 1));
     return;
   }
-  if (!range || request.headers["if-range"] !== etag) {
+  const firstOpen = request.headers.range === "bytes=0-" && !request.headers["if-range"] && state.requests.length === 0;
+  if (!range || (!firstOpen && request.headers["if-range"] !== etag)) {
     state.violations.push("missing-range-or-strong-validator");
     response.writeHead(400, { "Content-Length": 0 }).end();
     return;
   }
-  const original = start % rangeBytes === 0 && length === rangeBytes;
+  const original = firstOpen || (start % rangeBytes === 0 && length === rangeBytes);
   const child = !state.resumeFast && !original && start > lastStart && length <= waveLimit;
   const kind = state.resumeFast ? "resume" : child ? "child" : start >= lastStart ? "slow-original" : "healthy-original";
-  const visit = { start, end, kind, sent: 0, at: performance.now(), finishedAt: null, closedAt: null, held: false };
+  const visit = { start, end, kind, firstOpen, sent: 0, at: performance.now(), finishedAt: null, closedAt: null, held: false };
   state.requests.push(visit);
   if (state.requests.length > 40) {
     state.violations.push("request-bound");
@@ -208,7 +209,7 @@ try {
       fileName: state.name + ".bin", directory: output, connections,
       speedLimitBps: 0, expectedSha256: expected,
     } });
-    const parts = join(fixture.stateDir, "parts", job.id);
+    const parts = join(output, ".fetchrail-" + job.id);
     const manifestPath = join(parts, "transfer.json");
     const manifestBytes = await until(async () => {
       try { return await readFile(manifestPath); }
@@ -241,8 +242,10 @@ try {
     assert(handoff.tailChildren >= 2 && handoff.tailChildren <= connections);
     const healthy = state.requests.filter(request => request.kind === "healthy-original");
     assert.equal(healthy.length, connections - 1);
-    assert(healthy.every(request => request.finishedAt !== null && request.finishedAt - request.at >= 500),
-      "Completed healthy peers must establish sustained rate evidence");
+    assert(healthy.every(request => {
+      const settledAt = request.firstOpen ? request.closedAt : request.finishedAt;
+      return settledAt !== null && settledAt - request.at >= 500 && request.sent >= rangeBytes;
+    }), "Completed healthy peers must establish sustained rate evidence");
     const slowOriginals = state.requests.filter(request => request.kind === "slow-original");
     assert.equal(slowOriginals.length, 1, "Ordinary whole-suffix retries cannot substitute for child handoff");
     await until(() => slowOriginals[0].closedAt !== null, "yielded original body release", 5000);
@@ -362,6 +365,7 @@ try {
       assert(catalog.some(row => row.id === job.id && row.status === "completed" && row.downloadedBytes === total));
     }
     await until(() => absent(parts), "completed staging cleanup", 15000);
+    assert(await absent(join(fixture.stateDir, "parts", job.id)));
     await until(() => state.active === 0, "completed server bodies closed", 5000);
     results.push({
       case: state.name, bytes: total, handoffObservedMs: Math.round(handoffObservedMs),

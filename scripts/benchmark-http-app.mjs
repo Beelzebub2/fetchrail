@@ -113,19 +113,20 @@ async function run(label,exe,plan,mode="uniform",workers=8,tracing=true) {
     const invoke=(command,args={})=>page.evaluate(({command,args})=>window.__TAURI_INTERNALS__.invoke(command,args),{command,args});
     const settings=await invoke("get_settings");await invoke("update_settings",{settings:{...settings,autoUpdate:false,launchOnStart:false,performanceAuto:false,adaptiveConnections:false,connectionsPerDownload:workers,sortIntoCategoryFolders:false}});
     const start=performance.now(),startedAt=new Date().toISOString();
-    const job=await page.evaluate(async request=>{window.benchStarted=performance.now();return window.__TAURI_INTERNALS__.invoke("add_download",{request});},{url:`http://127.0.0.1:${server.address().port}/fixture.bin`,fileName:"fixture.bin",directory:crossOutput??join(fixture.root,"output"),connections:workers});
+    const outputDir=crossOutput??join(fixture.root,"output");
+    const job=await page.evaluate(async request=>{window.benchStarted=performance.now();return window.__TAURI_INTERNALS__.invoke("add_download",{request});},{url:`http://127.0.0.1:${server.address().port}/fixture.bin`,fileName:"fixture.bin",directory:outputDir,connections:workers});
     let record,lastSample=-1,recovered=false,savedManifest,initialManifest;const traceEpochs=[];
     await until(async()=>{
       record=await invoke("get_download",{id:job.id});const now=performance.now(),seconds=(now-start)/1000;
       if(!initialManifest){
-        const bytes=await readFile(join(fixture.stateDir,"parts",job.id,"transfer.json")).catch(error=>{if(error.code==="ENOENT")return null;throw error;});
+        const bytes=await readFile(join(outputDir,`.fetchrail-${job.id}`,"transfer.json")).catch(error=>{if(error.code==="ENOENT")return null;throw error;});
         if(bytes)initialManifest=JSON.parse(bytes);
       }
       if(seconds-lastSample>=1||["completed","failed"].includes(record.status)){
         samples.push({seconds,time:new Date().toISOString(),status:record.status,bytes:record.downloadedBytes,speedBps:record.speedBps,receiving:record.receivingConnections??record.segments.filter(s=>s.active).length,connecting:record.connectingConnections??0,groups:record.segments.length,planned:record.plannedRanges??record.connections,trace:record.testTrace??null});lastSample=seconds;
       }
       if(!recovered&&["pause","kill"].includes(mode)&&record.status==="downloading"&&record.testTrace?.durableBytes>=64*1024**2){
-        const manifestPath=join(fixture.stateDir,"parts",job.id,"transfer.json");
+        const manifestPath=join(outputDir,`.fetchrail-${job.id}`,"transfer.json");
         savedManifest=await readFile(manifestPath,"utf8");
         assert.equal(JSON.parse(savedManifest).version,2,"Recovery fixture requires a version-2 micro-range manifest");
         traceEpochs.push(record.testTrace);recovered=true;

@@ -245,7 +245,7 @@ try {
   const replacement = await invoke("replace_download_source", { id: transfer.id, source: http + "/replacement.bin?signature=synthetic-secret-token" });
   assert.equal(replacement.status, "paused"); assert.equal(replacement.downloadedBytes, 0);
   assert.ok(!replacement.url.includes("synthetic-secret-token"));
-  assert.ok((await readdir(join(fixture.stateDir, "parts"))).some(name => name.startsWith(transfer.id + ".previous-source-")), "Changing source preserves the old attempt instead of trusting the reused ETag");
+  assert.ok((await readdir(join(root, "http"))).some(name => name.startsWith(".fetchrail-" + transfer.id + ".previous-source-")), "Changing source preserves the old attempt instead of trusting the reused ETag");
   await invoke("set_quality_consent", { enabled: false });
   await invoke("set_local_crash_history", { enabled: false });
   assert.equal(await invoke("quality_preview"), null);
