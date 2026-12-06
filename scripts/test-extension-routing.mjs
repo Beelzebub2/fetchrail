@@ -4,26 +4,38 @@ import { browserFixture } from "./fixtures/extension-browser.mjs";
 {
   const faults = { permission: true };
   const f = await browserFixture("chromium", faults);
-  assert.equal(f.events.has("headers"), false, "Chromium rejects webRequest observers before site access");
-  assert.equal(f.webRequestRegistrations, 0, "Chromium must not call webRequest.addListener before optional host permissions are granted");
+  assert.equal(f.api.webRequest, undefined, "Optional webRequest stays undefined before user grant");
+  assert.equal(f.events.has("headers"), false, "Chromium has no webRequest observers before site access");
+  assert.equal(f.webRequestRegistrations, 0, "Chromium must not call webRequest.addListener before optional permissions are granted");
   f.events.get("permissionAdded")({ permissions: ["storage"] });
   assert.equal(f.events.has("headers"), false, "An unrelated grant cannot enable observation");
   assert.equal(f.webRequestRegistrations, 0);
 
   faults.permission = false;
-  f.events.get("permissionAdded")({ origins: ["http://*/*", "https://*/*"] });
+  f.events.get("permissionAdded")({ permissions: ["webRequest"], origins: ["http://*/*", "https://*/*"] });
   for (const event of ["before", "headers", "redirect", "response", "requestError"]) {
-    assert.ok(f.events.has(event), `${event} is registered again after the host grant`);
+    assert.ok(f.events.has(event), `${event} is registered after the optional webRequest + host grant`);
   }
   f.events.delete("headers");
+  // Simulate MV3 cold worker wake: permissions.contains does not resolve during startup.
+  let resolveContains;
+  f.api.permissions.contains = () => new Promise(r => { resolveContains = r; });
   await f.boot();
-  assert.ok(f.events.has("headers"), "With host access already granted, register when the worker restarts");
+  assert.ok(f.events.has("headers"), "With optional webRequest granted, register synchronously on turn 1 before async permissions.contains resolves");
+  resolveContains?.(true);
+  f.api.permissions.contains = async () => !faults.permission;
 
-  f.events.get("permissionRemoved")({ origins: ["http://*/*", "https://*/*"] });
+  faults.permission = true;
+  f.saved.useBrowserSession = true;
+  f.events.get("storage")({ useBrowserSession: { newValue: true } }, "local");
+  f.events.get("permissionRemoved")({ permissions: ["webRequest"] });
   for (const event of ["before", "headers", "redirect", "response", "requestError"]) {
-    assert.equal(f.events.has(event), false, `${event} is detached when site access is removed`);
+    assert.equal(f.events.has(event), false, `${event} is detached when optional webRequest access is removed`);
   }
-  f.events.get("permissionAdded")({ origins: ["http://*/*", "https://*/*"] });
+  await assert.rejects(() => f.evaluate("ensureSessionPermission()"), { code: "SESSION_PERMISSION_REQUIRED" });
+
+  faults.permission = false;
+  f.events.get("permissionAdded")({ permissions: ["webRequest"], origins: ["http://*/*", "https://*/*"] });
   assert.ok(f.events.has("headers"), "Re-granting site access attaches observers cleanly after removal");
 }
 

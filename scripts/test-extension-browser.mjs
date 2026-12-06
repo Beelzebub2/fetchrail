@@ -123,7 +123,13 @@ for (const family of families) {
   const base = "http://127.0.0.1:" + server.address().port;
   try {
     const manifestPath = join(extension, "manifest.json"), manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-    if (!grantChromiumHosts) manifest.host_permissions = ["http://*/*", "https://*/*"];
+    if (!grantChromiumHosts) {
+      manifest.host_permissions = ["http://*/*", "https://*/*"];
+      if (family === "chromium" && manifest.optional_permissions?.includes("webRequest")) {
+        manifest.permissions.push("webRequest");
+        manifest.optional_permissions = manifest.optional_permissions.filter(permission => permission !== "webRequest");
+      }
+    }
     if (family === "firefox" && instantBurst) {
       // Pregrant the opt-in only in this disposable test copy.
       manifest.permissions.push("webRequestBlocking");
@@ -162,12 +168,14 @@ for (const family of families) {
         await settings.goto("chrome-extension://" + id + "/panel.html");
         const worker = browserContext.serviceWorkers().find(worker => worker.url().startsWith("chrome-extension://" + id + "/"));
         assert.ok(worker, "The extension worker is running before the host grant");
-        assert.equal(await settings.evaluate(origins => chrome.permissions.contains({ origins }), origins), false);
+        assert.equal(await settings.evaluate(origins => chrome.permissions.contains({ permissions: ["webRequest"], origins }), origins), false);
         // Preapprove the prompt in the disposable profile. The production
         // Options switch still requests access while the worker is running.
         const manager = await browserContext.newPage();
         await manager.goto("chrome://extensions/");
+        await manager.evaluate(() => chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }));
         const beforeGrantInfo = await manager.evaluate(id => chrome.developerPrivate.getExtensionInfo(id), id);
+        assert.deepEqual(beforeGrantInfo.manifestErrors ?? [], [], "Loading without optional permissions must produce zero manifest errors");
         assert.deepEqual(beforeGrantInfo.runtimeErrors ?? [], [], "Loading without optional host permissions must produce zero extension errors");
         await manager.evaluate(async ({ id, origins }) => {
           for (const origin of origins) await chrome.developerPrivate.addHostPermission(id, origin);
@@ -175,7 +183,9 @@ for (const family of families) {
         await settings.locator("#options-open").click();
         await settings.locator("#browser-session").click();
         await settings.waitForFunction(async origins => (await chrome.storage.local.get("useBrowserSession")).useBrowserSession
-          && await chrome.permissions.contains({ origins }), origins);
+          && await chrome.permissions.contains({ permissions: ["webRequest"], origins }), origins);
+        const afterGrantInfo = await manager.evaluate(id => chrome.developerPrivate.getExtensionInfo(id), id);
+        assert.deepEqual(afterGrantInfo.runtimeErrors ?? [], [], "Granting optional webRequest + host permissions must produce zero runtime errors");
         const probe = await browserContext.newPage();
         const requestUrl = base + "/login?session=permission-fixture";
         await probe.goto(requestUrl);
@@ -188,6 +198,23 @@ for (const family of families) {
           if (!observed) await delay(50);
         }
         assert.equal(observed, true, "The already-running worker must see requests after an optional host grant");
+        const cdp = await browserContext.newCDPSession(probe);
+        await cdp.send("ServiceWorker.enable");
+        await cdp.send("ServiceWorker.stopAllWorkers");
+        await delay(300);
+        const coldWakeUrl = base + "/login?session=cold-worker-wake";
+        await probe.goto(coldWakeUrl);
+        const wokenWorker = browserContext.serviceWorkers().find(w => w.url().startsWith("chrome-extension://" + id + "/"))
+          ?? await browserContext.waitForEvent("serviceworker");
+        let coldObserved = false;
+        for (let attempt = 0; attempt < 30 && !coldObserved; attempt++) {
+          coldObserved = await wokenWorker.evaluate(async url => {
+            await observingRequests;
+            return [...recentRequests.values()].some(trace => trace.url === url && trace.headersObserved);
+          }, coldWakeUrl);
+          if (!coldObserved) await delay(50);
+        }
+        assert.equal(coldObserved, true, "An idle/stopped MV3 service worker must wake synchronously on webRequest and observe headers");
       }
       if (!burst && !process.argv.includes("--normal-only")) {
         const settings=await browserContext.newPage();

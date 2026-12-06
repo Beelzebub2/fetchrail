@@ -61,10 +61,18 @@ function hideNotice() {
   $("#notice").classList.remove("open");
 }
 
+function websiteAccessPermission() {
+  const optional = api?.runtime?.getManifest?.()?.optional_permissions ?? [];
+  return {
+    ...(optional.includes("webRequest") ? { permissions: ["webRequest"] } : {}),
+    origins: ["http://*/*", "https://*/*"],
+  };
+}
+
 function requestDownloadSiteAccess(denial) {
   // Browser permission prompts require the initiating user gesture. Never put
   // a storage read or native call before this request.
-  return api.permissions.request({ origins: ["http://*/*", "https://*/*"] }).then(granted => {
+  return api.permissions.request(websiteAccessPermission()).then(granted => {
     if (!granted) throw new Error(denial);
   });
 }
@@ -849,7 +857,7 @@ async function initialize() {
     $("#automatic-downloads").checked = saved.automaticDownloads !== false;
     renderCaptureRules(saved.captureRules);
     sessionEnabled = saved.useBrowserSession === true
-      && (api.permissions?.contains ? await api.permissions.contains({ origins: ["http://*/*", "https://*/*"] }).catch(() => false) : true);
+      && (api.permissions?.contains ? await api.permissions.contains(websiteAccessPermission()).catch(() => false) : true);
     $("#browser-session").checked = sessionEnabled;
     void renderFirefoxInstantPickup();
     if ([0, 1, 2, 4, 8, 16, 32].includes(saved.connections)) choose($("#connections"), String(saved.connections));
@@ -929,7 +937,7 @@ function renderRecovery(state) {
 }
 api.permissions?.onAdded?.addListener(() => void renderFirefoxInstantPickup());
 api.permissions?.onRemoved?.addListener((removed) => {
-  if (!removed || removed.origins?.length) {
+  if (!removed || removed.origins?.length || removed.permissions?.includes("webRequest")) {
     sessionEnabled = false;
     $("#browser-session").checked = false;
   }

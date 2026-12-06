@@ -9619,13 +9619,43 @@ fn normalize_browser_mime(raw: &str) -> String {
         .trim()
         .to_ascii_lowercase();
     match base.as_str() {
-        "application/x-zip-compressed" => "application/zip".into(),
-        "application/x-rar-compressed" => "application/vnd.rar".into(),
-        "application/x-gzip" => "application/gzip".into(),
+        "application/x-zip-compressed"
+        | "application/zip-compressed"
+        | "application/x-zip"
+        | "application/x-compressed" => "application/zip".into(),
+        "application/x-rar-compressed" | "application/x-rar" | "application/rar" => {
+            "application/vnd.rar".into()
+        }
+        "application/x-7z-compressed" | "application/7z" | "application/x-7z" => {
+            "application/x-7z-compressed".into()
+        }
+        "application/x-gzip"
+        | "application/x-gunzip"
+        | "application/gzipped"
+        | "application/x-gtar"
+        | "application/x-tgz" => "application/gzip".into(),
+        "application/x-bzip" | "application/x-bzip2" => "application/bzip2".into(),
+        "application/x-xz" => "application/xz".into(),
+        "application/x-zstd" => "application/zstd".into(),
         "application/x-tar" => "application/tar".into(),
         "application/x-msdos-program"
         | "application/vnd.microsoft.portable-executable"
-        | "application/x-dosexec" => "application/x-msdownload".into(),
+        | "application/x-dosexec"
+        | "application/x-exe"
+        | "application/dos-exe"
+        | "application/exe"
+        | "application/x-winexe"
+        | "application/x-msi"
+        | "application/msi"
+        | "application/x-ole-storage" => "application/x-msdownload".into(),
+        "application/x-iso9660-image"
+        | "application/iso-image"
+        | "application/x-cd-image"
+        | "application/x-raw-disk-image" => "application/x-iso9660-image".into(),
+        "application/x-apple-diskimage" | "application/x-dmg" => {
+            "application/x-apple-diskimage".into()
+        }
+        "audio/mp3" | "audio/x-mp3" => "audio/mpeg".into(),
         _ => base,
     }
 }
@@ -9642,12 +9672,20 @@ fn is_generic_binary_mime(mime: &str) -> bool {
     )
 }
 
-fn is_document_mime(mime: &str) -> bool {
-    mime.starts_with("text/")
+fn is_html_mime(mime: &str) -> bool {
+    matches!(mime, "text/html" | "application/xhtml+xml")
+}
+
+fn is_zip_container_mime(mime: &str) -> bool {
+    mime == "application/zip"
+        || mime.ends_with("+zip")
         || matches!(
             mime,
-            "application/xhtml+xml" | "application/json" | "application/xml"
+            "application/java-archive"
+                | "application/vnd.android.package-archive"
+                | "application/x-xpinstall"
         )
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
 }
 
 pub(crate) fn browser_mime_compatible(expected: &str, actual: Option<&str>) -> bool {
@@ -9657,9 +9695,9 @@ pub(crate) fn browser_mime_compatible(expected: &str, actual: Option<&str>) -> b
     }
     let actual = actual.map(normalize_browser_mime).unwrap_or_default();
     if actual.is_empty() || is_generic_binary_mime(&actual) {
-        return !is_document_mime(&expected);
+        return !is_html_mime(&expected);
     }
-    expected == actual
+    expected == actual || (is_zip_container_mime(&expected) && is_zip_container_mime(&actual))
 }
 
 pub(crate) fn stage_error_code(message: &str) -> &'static str {

@@ -24,9 +24,10 @@ export async function browserFixture(family = "chromium", faults = {}) {
     bytesReceived: 1024, totalBytes: 8192, filename: "C:\\Downloads\\file.zip", mime: "application/zip", incognito: false };
   const items = new Map([[item.id, item]]), downloadActions = [];
   const tabs = new Map([[1, { id: 1, windowId: 1, incognito: false, url: "https://files.test/page", title: "Fixture source" }]]);
+  const webRequestApi = { onBeforeRequest: requestEvent("before"), onBeforeRedirect: requestEvent("redirect"), onSendHeaders: requestEvent("headers"), onResponseStarted: requestEvent("response"), onCompleted: requestEvent("completed"), onErrorOccurred: requestEvent("requestError") };
   const api = {
     runtime: { id: "fixture", getURL: path => "chrome-extension://fixture/" + path,
-      getManifest: () => family === "firefox" ? { browser_specific_settings: { gecko: { id: "fixture" } } } : {},
+      getManifest: () => family === "firefox" ? { browser_specific_settings: { gecko: { id: "fixture" } } } : { optional_permissions: ["webRequest"], optional_host_permissions: ["http://*/*", "https://*/*"] },
       onInstalled: event("installed"), onStartup: event("startup"), onMessage: event("message"),
       async getContexts() { return faults.panels ?? []; }, reload() { faults.reloads = (faults.reloads ?? 0) + 1; } },
     permissions: {
@@ -44,7 +45,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
       async get(key) { return { [key]: structuredClone(session[key]) }; },
       async set(value) { Object.assign(session, structuredClone(value)); }, async remove(key) { delete session[key]; },
     }, onChanged: event("storage") },
-    webRequest: { onBeforeRequest: requestEvent("before"), onBeforeRedirect: requestEvent("redirect"), onSendHeaders: requestEvent("headers"), onResponseStarted: requestEvent("response"), onCompleted: requestEvent("completed"), onErrorOccurred: requestEvent("requestError") },
+    get webRequest() { return family === "chromium" && faults.permission ? undefined : webRequestApi; },
     tabs: { onCreated: event("tabCreated"), onRemoved: event("tabRemoved"), onUpdated: event("tabUpdated"),
       async get(id) { if (!tabs.has(id)) throw Error("No tab"); return { ...tabs.get(id) }; },
       async query() { return [...tabs.values()]; },

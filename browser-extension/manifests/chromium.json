@@ -13,9 +13,9 @@
     "downloads",
     "nativeMessaging",
     "scripting",
-    "storage",
-    "webRequest"
+    "storage"
   ],
+  "optional_permissions": ["webRequest"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js"

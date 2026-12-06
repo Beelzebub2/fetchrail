@@ -100,15 +100,18 @@ try {
   const recoveryText=await page.locator(".capture-recovery").textContent();
   assert.ok(recoveryText.includes("The app could not verify this file"));
   assert.ok(recoveryText.includes("took over 3 of 4 browser downloads it tried. Left in the browser: Catch browser downloads is off (2), The app could not verify this file (1)."),"Pickup reasons are readable");
-  // Revoked site access shows #browser-session unchecked, and offline mode still exposes local recovery.
+  // Revoked site access shows #browser-session unchecked, Chromium requests optional webRequest + origins together, and offline mode still exposes local recovery.
   const offlinePage=await browser.newPage({viewport:{width:450,height:850}});offlinePage.on("pageerror",e=>errors.push(e.message));
   await offlinePage.addInitScript(()=>{
-    let returned=false;
+    let returned=false, gesture=false;
+    window.containsCalls=[];window.chromiumRequests=[];
+    document.addEventListener("change", event=>{ if(event.target.id==="browser-session")gesture=true; },true);
+    window.addEventListener("change", ()=>{ gesture=false; });
     window.chrome={
       storage:{local:{async get(){return {useBrowserSession:true,automaticDownloads:true};},async set(){}},onChanged:{addListener(){}}},
-      permissions:{async contains(){return false;},async request(){return true;}},
+      permissions:{async contains(q){window.containsCalls.push(q);return false;},async request(q){window.chromiumRequests.push({q,gesture});return true;}},
       tabs:{async query(){return [{id:1,title:"Page",url:"https://fixture.test",incognito:false}];},async get(){return {id:1,incognito:false};},async getCurrent(){return {id:2};}},
-      runtime:{getManifest:()=>({version:"0.9.3"}),getURL:p=>location.origin+"/"+p,async sendMessage(m){
+      runtime:{getManifest:()=>({version:"0.9.3",optional_permissions:["webRequest"]}),getURL:p=>location.origin+"/"+p,async sendMessage(m){
         if(m.type==="ping")return {ok:false,error:"Fetchrail could not be reached"};
         if(m.type==="sourceTabs")return {ok:true,result:[]};
         if(m.type==="recoveryState")return {ok:true,result:{handoffs:returned?[]:[{id:"h1",phase:"intent",incognito:false}],outcomes:[{id:"o1",state:"browser",code:"AMBIGUOUS_SESSION",time:Date.now()}],pickup:{attempted:1,accepted:0,kept:{TRANSPORT:1},recent:[]}}};
@@ -126,6 +129,10 @@ try {
   await offlinePage.waitForFunction(()=>![...document.querySelectorAll("button")].some(b=>b.textContent==="Return to browser"));
   await offlinePage.evaluate(()=>document.querySelector("#options-open").click());
   assert.equal(await offlinePage.locator("#browser-session").isChecked(),false,"Revoked website permission must uncheck Use my browser session");
+  assert.deepEqual(await offlinePage.evaluate(()=>window.containsCalls),[{permissions:["webRequest"],origins:["http://*/*","https://*/*"]}],"Chromium checks optional webRequest + website origins on startup");
+  await offlinePage.locator("#browser-session").click();
+  await offlinePage.waitForFunction(()=>document.querySelector("#browser-session").checked&&!document.querySelector("#browser-session").disabled);
+  assert.deepEqual(await offlinePage.evaluate(()=>window.chromiumRequests),[{q:{permissions:["webRequest"],origins:["http://*/*","https://*/*"]},gesture:true}],"Chromium requests optional webRequest + website origins synchronously during the click gesture");
   await offlinePage.close();
 
   assert.equal(errors.length,0,errors.join("\n"));

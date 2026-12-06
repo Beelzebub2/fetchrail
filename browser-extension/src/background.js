@@ -23,7 +23,6 @@ function rememberTab(tab) {
   tabContexts.set(tab.id, { incognito: !!tab.incognito, cookieStoreId: tab.cookieStoreId });
   if (tabContexts.size > 500) tabContexts.delete(tabContexts.keys().next().value);
 }
-let syncRequestObservers = () => Promise.resolve();
 const captureReady = Promise.all([
   api.storage.local.get("pendingPrivateHandoffs").then(saved => { for (const handoff of Object.values(saved.pendingPrivateHandoffs ?? {})) privateHandoffs.set(handoff.id, handoff); }),
   api.storage.local.get("recentOutcomes").then(saved => { recentOutcomes = saved.recentOutcomes ?? []; }),
@@ -31,7 +30,6 @@ const captureReady = Promise.all([
   api.storage.session?.get("recentRequests"),
   api.storage.local.get("pickupStats").then(saved => { if (saved.pickupStats?.kept) pickupStats = saved.pickupStats; }),
   api.tabs?.query?.({}).then(tabs => { for (const tab of tabs ?? []) rememberTab(tab); }).catch(() => {}),
-  syncRequestObservers(),
 ]).then(async ([, , , saved]) => {
   if (!useBrowserSession) { await api.storage.session?.remove("recentRequests").catch(() => {}); return; }
   for (const [key, trace] of saved?.recentRequests ?? []) {
@@ -115,7 +113,8 @@ function saveRequests() {
 }
 async function ensureSessionPermission() {
   if (!useBrowserSession) return;
-  if (!api.permissions?.contains || !await api.permissions.contains({ origins: websiteOrigins })) {
+  const required = isFirefox ? { origins: websiteOrigins } : { permissions: ["webRequest"], origins: websiteOrigins };
+  if ((!isFirefox && !api.webRequest) || !api.permissions?.contains || !await api.permissions.contains(required)) {
     recentRequests.clear(); saveRequests();
     throw nativeError("SESSION_PERMISSION_REQUIRED", "Session access is missing or was revoked. Enable browser session access in the companion, then retry. This download stays in the browser.");
   }
@@ -125,8 +124,9 @@ async function ensureCaptureSession(expected) {
   if (captureSessionGeneration !== expected) throw nativeError("SESSION_CHANGED", "Browser session access changed during this download. Finish the file in the browser.");
 }
 api.permissions?.onRemoved?.addListener((removed) => {
-  if (removed && !removed.origins?.length) return;
-  if (!isFirefox && (!removed || includesWebsiteAccess(removed.origins))) stopRequestObservers?.();
+  const removedWebRequest = removed?.permissions?.includes("webRequest");
+  if (removed && !removed.origins?.length && !removedWebRequest) return;
+  if (!isFirefox && (!removed || removedWebRequest || includesWebsiteAccess(removed.origins))) stopRequestObservers?.();
   captureSessionGeneration++;
   recentRequests.clear(); saveRequests();
   if (useBrowserSession) void setBadge("!", "Fetchrail: browser session access changed. Regrant access in the companion before capturing private downloads.");
@@ -233,23 +233,13 @@ function registerRequestObservers() {
 function includesWebsiteAccess(origins) {
   return origins?.some(origin => origin === "<all_urls>" || /^(https?|\*):\/\//.test(origin)) ?? false;
 }
-// Firefox and hostless test stubs subscribe synchronously; Chromium MV3 waits
-// for optional website access before subscribing so Chrome/Brave log no errors.
-if (isFirefox || !api.permissions?.contains) {
-  registerRequestObservers();
-} else {
-  syncRequestObservers = async () => {
-    const allowed = await api.permissions.contains({ origins: websiteOrigins }).catch(() => false);
-    if (allowed) registerRequestObservers();
-    else stopRequestObservers?.();
-  };
-  void syncRequestObservers();
-}
-if (!isFirefox && api.webRequest) {
-  // Chrome rejects subscriptions before the first site grant. Re-register
-  // after consent, including when the same worker is still running.
-  api.permissions?.onAdded?.addListener(({ origins }) => {
-    if (includesWebsiteAccess(origins)) {
+// Register synchronously on worker startup so Chromium MV3 delivers the
+// webRequest event that wakes an idle service worker. Before optional
+// webRequest access is granted on Chromium, api.webRequest is undefined.
+registerRequestObservers();
+if (!isFirefox) {
+  api.permissions?.onAdded?.addListener(({ origins, permissions }) => {
+    if (includesWebsiteAccess(origins) || permissions?.includes("webRequest")) {
       stopRequestObservers?.();
       registerRequestObservers();
     }

@@ -1660,7 +1660,7 @@ async fn browser_verification_accepts_non_strong_etags_known_sizes_and_streamed_
     .is_err());
 
     // 5. Chromium MIME sniffing and alias types match generic/equivalent server types,
-    // while document-vs-binary or incompatible types stay rejected.
+    // while HTML-vs-binary or document error walls stay rejected.
     assert!(crate::engine::browser_mime_compatible(
         "application/x-msdownload",
         Some("application/octet-stream")
@@ -1673,14 +1673,80 @@ async fn browser_verification_accepts_non_strong_etags_known_sizes_and_streamed_
         "application/x-msdownload",
         None
     ));
+    for sniffed in [
+        "text/plain",
+        "text/csv",
+        "application/json",
+        "application/xml",
+    ] {
+        assert!(crate::engine::browser_mime_compatible(sniffed, None));
+        assert!(crate::engine::browser_mime_compatible(
+            sniffed,
+            Some("application/octet-stream")
+        ));
+    }
+    for (left, right) in [
+        ("application/x-msi", "application/x-msdownload"),
+        ("application/x-ole-storage", "application/x-msi"),
+        ("application/x-rar", "application/vnd.rar"),
+        ("application/7z", "application/x-7z-compressed"),
+        ("application/zip", "application/vnd.android.package-archive"),
+        ("application/zip", "application/java-archive"),
+        ("application/zip", "application/epub+zip"),
+        (
+            "application/zip",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+    ] {
+        assert!(crate::engine::browser_mime_compatible(left, Some(right)));
+        assert!(crate::engine::browser_mime_compatible(right, Some(left)));
+    }
     assert!(!crate::engine::browser_mime_compatible(
         "text/html",
         Some("application/octet-stream")
     ));
     assert!(!crate::engine::browser_mime_compatible(
+        "application/xhtml+xml",
+        None
+    ));
+    assert!(!crate::engine::browser_mime_compatible(
+        "application/zip",
+        Some("text/plain")
+    ));
+    assert!(!crate::engine::browser_mime_compatible(
         "application/zip",
         Some("application/json")
     ));
+    assert!(!crate::engine::browser_mime_compatible(
+        "application/zip",
+        Some("text/html")
+    ));
+
+    let headerless_byte_sniffed = serve_once(
+        "200 OK",
+        &[
+            (
+                "Content-Disposition",
+                "attachment; filename=\"archive.zip\"; filename*=UTF-8''archive.zip",
+            ),
+            ("ETag", "\"d5dc604259ea41afbdc4b8e4680aee68-3201\""),
+            ("Content-Length", "5"),
+        ],
+        b"ZZZZZ",
+    )
+    .await;
+    let verified_headerless = DownloadManager::verify_browser_response(
+        fetch(headerless_byte_sniffed).await,
+        Some(5),
+        Some("text/plain"),
+        None,
+        &health,
+    )
+    .expect("headerless attachment byte-sniffed as text/plain must be admitted");
+    assert_eq!(
+        verified_headerless.probe.suggested_file_name.as_deref(),
+        Some("archive.zip")
+    );
 
     // 6. Content-Disposition: attachment with positive Content-Length and no ETag/expected_bytes
     // is admitted cleanly instead of failing STAGE_UNVERIFIABLE.
