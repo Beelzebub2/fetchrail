@@ -19,6 +19,7 @@ const reports = [];
 const burst = process.argv.includes("--burst");
 const coldBurst = burst && process.argv.includes("--cold");
 const instantBurst = burst && process.argv.includes("--instant");
+const runtimeHosts = process.argv.includes("--runtime-hosts");
 async function openSocket(url) {
   const socket=new WebSocket(url);
   return new Promise((resolve,reject)=>{
@@ -29,6 +30,7 @@ async function openSocket(url) {
 }
 for (const family of families) {
   if (process.platform !== "win32") throw Error("This qualification runner currently requires Windows native-host registration. Linux qualification is not a passing case.");
+  const grantChromiumHosts = runtimeHosts && family === "chromium";
   const fixture = await createFixture("browser-" + family);
   const extension = join(fixture.root, "extension"), profile = join(fixture.root, "profile"), downloads = join(fixture.root, "browser-downloads");
   await mkdir(profile); await mkdir(downloads);
@@ -121,7 +123,7 @@ for (const family of families) {
   const base = "http://127.0.0.1:" + server.address().port;
   try {
     const manifestPath = join(extension, "manifest.json"), manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-    manifest.host_permissions = ["http://*/*", "https://*/*"];
+    if (!grantChromiumHosts) manifest.host_permissions = ["http://*/*", "https://*/*"];
     if (family === "firefox" && instantBurst) {
       // Pregrant the opt-in only in this disposable test copy.
       manifest.permissions.push("webRequestBlocking");
@@ -153,6 +155,38 @@ for (const family of families) {
       const options = { headless: true, channel:"chromium", ...(process.env.FETCHRAIL_CHROMIUM_EXECUTABLE ? {executablePath:process.env.FETCHRAIL_CHROMIUM_EXECUTABLE} : {}), env: fixture.env, acceptDownloads: true, downloadsPath: downloads, args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] };
       browserContext = await chromium.launchPersistentContext(profile, options);
       browserContext.setDefaultTimeout(15000);
+      if (grantChromiumHosts) {
+        const id = "fkmedfamaoejlhddajndhjemiedmnldh";
+        const origins = manifest.optional_host_permissions;
+        const settings = await browserContext.newPage();
+        await settings.goto("chrome-extension://" + id + "/panel.html");
+        const worker = browserContext.serviceWorkers().find(worker => worker.url().startsWith("chrome-extension://" + id + "/"));
+        assert.ok(worker, "The extension worker is running before the host grant");
+        assert.equal(await settings.evaluate(origins => chrome.permissions.contains({ origins }), origins), false);
+        // Preapprove the prompt in the disposable profile. The production
+        // Options switch still requests access while the worker is running.
+        const manager = await browserContext.newPage();
+        await manager.goto("chrome://extensions/");
+        await manager.evaluate(async ({ id, origins }) => {
+          for (const origin of origins) await chrome.developerPrivate.addHostPermission(id, origin);
+        }, { id, origins });
+        await settings.locator("#options-open").click();
+        await settings.locator("#browser-session").click();
+        await settings.waitForFunction(async origins => (await chrome.storage.local.get("useBrowserSession")).useBrowserSession
+          && await chrome.permissions.contains({ origins }), origins);
+        const probe = await browserContext.newPage();
+        const requestUrl = base + "/login?session=permission-fixture";
+        await probe.goto(requestUrl);
+        let observed;
+        for (let attempt = 0; attempt < 30 && !observed; attempt++) {
+          observed = await worker.evaluate(async url => {
+            await observingRequests;
+            return [...recentRequests.values()].some(trace => trace.url === url && trace.headersObserved);
+          }, requestUrl);
+          if (!observed) await delay(50);
+        }
+        assert.equal(observed, true, "The already-running worker must see requests after an optional host grant");
+      }
       if (!burst && !process.argv.includes("--normal-only")) {
         const settings=await browserContext.newPage();
         await settings.goto("chrome://extensions/?id=fkmedfamaoejlhddajndhjemiedmnldh");
@@ -236,8 +270,9 @@ for (const family of families) {
     console.log("PASS actual " + family + ": " + report.cases.map(c => c.name + "=" + c.state).join(", "));
   } finally {
     if(firefoxLog) {await mkdir("artifacts/extension-browser",{recursive:true});await writeFile("artifacts/extension-browser/firefox.log",firefoxLog);}
-    socket?.close(); await browserClient?.close().catch(() => {}); await browserContext?.close().catch(() => {});await appBrowser?.close().catch(()=>{});
-    if (browserProcess?.exitCode === null) { const stopped = new Promise(done => browserProcess.once("exit", done)); browserProcess.kill(); await stopped; }
+    socket?.close();
+    if (browserProcess?.exitCode === null && browserProcess.signalCode === null) { const stopped = new Promise(done => browserProcess.once("exit", done)); browserProcess.kill(); await stopped; }
+    await browserClient?.close().catch(() => {}); await browserContext?.close().catch(() => {}); await appBrowser?.close().catch(()=>{});
     if (app?.exitCode === null) { const stopped = new Promise(done => app.once("exit", done)); app.kill(); await stopped; }
     for (const key of registryKeys) { assert.ok(key.endsWith(host)); try { execFileSync("reg.exe", ["delete", key, "/f"], { windowsHide: true, stdio: "pipe" }); } catch {} }
     server.closeAllConnections(); await new Promise(done => server.close(done));

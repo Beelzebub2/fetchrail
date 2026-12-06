@@ -1452,6 +1452,7 @@ dependencies = [
  "cmake",
  "flate2",
  "futures-util",
+ "hyper-util",
  "libc",
  "minisign-verify",
  "percent-encoding",

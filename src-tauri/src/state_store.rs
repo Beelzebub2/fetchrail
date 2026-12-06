@@ -3,7 +3,45 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DECODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn primary_cache() -> &'static Mutex<HashMap<PathBuf, (TypeId, Vec<u8>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (TypeId, Vec<u8>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_matches<T: 'static>(path: &Path, on_disk: &[u8]) -> bool {
+    primary_cache()
+        .lock()
+        .expect("state store cache poisoned")
+        .get(path)
+        .is_some_and(|(ty, bytes)| *ty == TypeId::of::<T>() && bytes.as_slice() == on_disk)
+}
+
+fn cache_store<T: 'static>(path: &Path, encoded: Vec<u8>) {
+    let mut cache = primary_cache().lock().expect("state store cache poisoned");
+    if cache.len() >= 64 && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (TypeId::of::<T>(), encoded));
+}
+
+fn cache_remove(path: &Path) {
+    primary_cache()
+        .lock()
+        .expect("state store cache poisoned")
+        .remove(path);
+}
 
 #[derive(Serialize, Deserialize)]
 struct Envelope {
@@ -56,6 +94,8 @@ pub fn encode(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    TEST_DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if value.get("fetchrail_state").is_none() {
         return Ok(bytes.to_vec());
@@ -92,10 +132,18 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn write<T: Serialize + DeserializeOwned>(path: &Path, value: &T) -> Result<(), String> {
+pub fn write<T: Serialize + DeserializeOwned + 'static>(
+    path: &Path,
+    value: &T,
+) -> Result<(), String> {
     // Never replace the last known-good backup with corrupted or unvalidated state.
     if let Ok(previous) = std::fs::read(path) {
-        if let Ok(decoded) = decode(&previous) {
+        if cache_matches::<T>(path, &previous) {
+            // Exact ciphertext written by this process from `T`: skip redundant
+            // DPAPI decrypt + full-history JSON parse while still verifying disk bytes.
+            crate::platform::write_private_atomic(&path.with_extension("json.backup"), &previous)
+                .map_err(|e| e.to_string())?;
+        } else if let Ok(decoded) = decode(&previous) {
             if serde_json::from_slice::<T>(&decoded).is_ok() {
                 // Reuse validated ciphertext; reserializing and encrypting an unchanged
                 // previous generation costs O(history) work at every catalog update.
@@ -109,11 +157,18 @@ pub fn write<T: Serialize + DeserializeOwned>(path: &Path, value: &T) -> Result<
                 };
                 crate::platform::write_private_atomic(&path.with_extension("json.backup"), &backup)
                     .map_err(|e| e.to_string())?;
+            } else {
+                cache_remove(path);
             }
+        } else {
+            cache_remove(path);
         }
     }
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    crate::platform::write_private_atomic(path, &encode(&bytes)?).map_err(|e| e.to_string())
+    let encoded = encode(&bytes)?;
+    crate::platform::write_private_atomic(path, &encoded).map_err(|e| e.to_string())?;
+    cache_store::<T>(path, encoded);
+    Ok(())
 }
 
 /// Apply the secret policy to both generations, including legacy plaintext.
@@ -142,9 +197,14 @@ pub fn write_settings(
 
 /// Publication cleanup must be recoverable even if the primary catalog is later
 /// damaged. A completed transition updates the last-valid backup before its journal goes away.
-pub fn acknowledge<T: DeserializeOwned>(path: &Path) -> Result<(), String> {
+pub fn acknowledge<T: DeserializeOwned + 'static>(path: &Path) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let _: T = serde_json::from_slice(&decode(&bytes)?).map_err(|e| e.to_string())?;
+    if !cache_matches::<T>(path, &bytes) {
+        let decoded = decode(&bytes).inspect_err(|_| cache_remove(path))?;
+        let _: T = serde_json::from_slice(&decoded)
+            .map_err(|e| e.to_string())
+            .inspect_err(|_| cache_remove(path))?;
+    }
     crate::platform::write_private_atomic(&path.with_extension("json.backup"), &bytes)
         .map_err(|e| e.to_string())
 }
@@ -278,6 +338,55 @@ mod tests {
             read::<Vec<String>>(&path.with_extension("json.backup")).unwrap(),
             vec!["signed-secret-token"]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn repeated_process_writes_and_acknowledge_reuse_validated_backup_without_decoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "fetchrail-state-fast-backup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("downloads.json");
+        let gen1: Vec<String> = (0..500).map(|i| format!("entry-one-{i}")).collect();
+        let gen2: Vec<String> = (0..500).map(|i| format!("entry-two-{i}")).collect();
+        let gen3: Vec<String> = (0..500).map(|i| format!("entry-three-{i}")).collect();
+
+        TEST_DECODE_CALLS.with(|c| c.set(0));
+        write(&path, &gen1).unwrap();
+        write(&path, &gen2).unwrap();
+        assert_eq!(TEST_DECODE_CALLS.with(|c| c.get()), 0);
+        acknowledge::<Vec<String>>(&path).unwrap();
+        assert_eq!(TEST_DECODE_CALLS.with(|c| c.get()), 0);
+        assert_eq!(
+            read::<Vec<String>>(&path.with_extension("json.backup")).unwrap(),
+            gen2
+        );
+        // Reset counter after `read` test assertion; next write must also skip decode.
+        TEST_DECODE_CALLS.with(|c| c.set(0));
+        write(&path, &gen3).unwrap();
+        assert_eq!(TEST_DECODE_CALLS.with(|c| c.get()), 0);
+        assert_eq!(read::<Vec<String>>(&path).unwrap(), gen3);
+        assert_eq!(
+            read::<Vec<String>>(&path.with_extension("json.backup")).unwrap(),
+            gen2
+        );
+
+        // Wrong type on acknowledge must bypass cache and reject instead of overwriting backup.
+        assert!(acknowledge::<std::collections::HashMap<String, bool>>(&path).is_err());
+        assert_eq!(
+            read::<Vec<String>>(&path.with_extension("json.backup")).unwrap(),
+            gen2
+        );
+
+        // External tampering on disk invalidates the cache match and preserves known-good backup.
+        std::fs::write(&path, b"corrupted").unwrap();
+        assert!(acknowledge::<Vec<String>>(&path).is_err());
+        write(&path, &gen1).unwrap();
+        assert_eq!(
+            read::<Vec<String>>(&path.with_extension("json.backup")).unwrap(),
+            gen2
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

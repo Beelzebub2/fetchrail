@@ -124,4 +124,45 @@ for (const phase of ["response-staging", "response-cancelling", "response-cancel
   assert.deepEqual(f.downloadActions, []);
 }
 
+for (const [label, disposition, expectedName] of [
+  ["RFC 6266 multi-parameter filename*", 'attachment; filename="fallback.bin"; filename*=UTF-8\'\'real%20archive.bin', "real archive.bin"],
+  ["UTF-8 filename* with extra size parameter", "attachment; filename*=UTF-8''%E6%96%87%E6%A1%A3.pdf; size=4096", "文档.pdf"],
+  ["escaped quoted filename", 'attachment; filename="report \\"final\\".pdf"; size=4096', 'report "final".pdf'],
+]) {
+  const f = await setup();
+  const req = {
+    ...f.details,
+    requestId: `cd-${label}`,
+    responseHeaders: [
+      { name: "Content-Disposition", value: disposition },
+      { name: "Content-Type", value: "application/octet-stream" },
+      { name: "Content-Length", value: "4096" },
+      { name: "ETag", value: '"rfc6266"' },
+    ],
+  };
+  f.observe(req);
+  assert.equal((await f.intercept(req)).cancel, true, label);
+  const staged = f.calls.find(call => call.method === "addDownloads");
+  assert.equal(staged.params.items[0].suggestedFileName, expectedName, label);
+  f.ended("NS_ERROR_ABORT", req);
+  await f.settle();
+}
+
+{
+  const f = await setup();
+  const inlineReq = {
+    ...f.details,
+    requestId: "cd-inline",
+    responseHeaders: [
+      { name: "Content-Disposition", value: 'inline; filename="preview.pdf"' },
+      { name: "Content-Type", value: "application/pdf" },
+      { name: "Content-Length", value: "4096" },
+      { name: "ETag", value: '"inline"' },
+    ],
+  };
+  f.observe(inlineReq);
+  assert.equal(await f.intercept(inlineReq), undefined, "inline Content-Disposition must not trigger attachment pickup");
+  assert.equal(f.count("addDownloads"), 0);
+}
+
 console.log("PASS Firefox small attachment permission, cancellation, fallback, and restart recovery");

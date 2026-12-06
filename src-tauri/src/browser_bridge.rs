@@ -206,7 +206,7 @@ async fn process_request(
                 // [downloaded, length] pairs keep a full list of 32-connection transfers within the response limit.
                 "segments": record.segments.iter().map(|part| json!([part.downloaded_bytes, part.length])).collect::<Vec<_>>(),
                 "error": record.error.as_ref().map(|error| error.chars().take(300).collect::<String>())
-                ,"handoffCommitted":record.extra.get("handoffCommitted"), "handoffId":record.extra.get("handoffId"), "handoffDisposition":record.extra.get("handoffDisposition")
+                ,"handoffCommitted":record.extra.get("handoffCommitted"), "handoffId":record.extra.get("handoffId"), "handoffDisposition":record.extra.get("handoffDisposition"), "finalizingPhase":record.extra.get("finalizingPhase")
             })).collect::<Vec<_>>();
             NativeResponse::success(
                 request.id,

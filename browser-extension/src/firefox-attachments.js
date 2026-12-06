@@ -4,6 +4,52 @@ const firefoxResponseAttempts = new Map();
 const FIREFOX_ATTACHMENT_LIMIT = 512 * 1024;
 const FIREFOX_RESPONSE_WAIT = 3000;
 
+function attachmentFilename(disposition) {
+  if (!disposition) return "";
+  const parts = [];
+  let start = 0, quoted = false, escaped = false;
+  for (let i = 0; i < disposition.length; i++) {
+    const ch = disposition[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === "\\" && quoted) { escaped = true; continue; }
+    if (ch === '"') { quoted = !quoted; continue; }
+    if (ch === ";" && !quoted) { parts.push(disposition.slice(start, i)); start = i + 1; }
+  }
+  if (quoted || escaped) return "";
+  parts.push(disposition.slice(start));
+  if (parts[0].trim().toLowerCase() !== "attachment") return "";
+  let plainName = "";
+  for (let i = 1; i < parts.length; i++) {
+    const eq = parts[i].indexOf("=");
+    if (eq < 0) continue;
+    const param = parts[i].slice(0, eq).trim().toLowerCase();
+    const raw = parts[i].slice(eq + 1).trim();
+    if (!raw) continue;
+    if (param === "filename*") {
+      const value = raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2 ? raw.slice(1, -1) : raw;
+      const match = /^utf-8'[^']*'(.*)$/i.exec(value);
+      if (!match) continue;
+      try {
+        const decoded = decodeURIComponent(match[1]);
+        if (!/[\x00-\x1f\x7f]/.test(decoded)) {
+          const cleaned = cleanSuggestedName(decoded);
+          if (cleaned) return cleaned;
+        }
+      } catch {}
+    } else if (param === "filename") {
+      let unquoted;
+      if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+        unquoted = raw.slice(1, -1).replace(/\\(.)/g, "$1");
+      } else {
+        if (/[\s"]/.test(raw)) continue;
+        unquoted = raw;
+      }
+      if (!/[\x00-\x1f\x7f]/.test(unquoted)) plainName = cleanSuggestedName(unquoted) || "";
+    }
+  }
+  return plainName;
+}
+
 function smallFirefoxAttachment(details) {
   if (details.method !== "GET" || details.statusCode !== 200 || details.tabId < 0 || !/^https?:\/\//i.test(details.url)) return;
   const headers = Object.create(null);
@@ -16,7 +62,7 @@ function smallFirefoxAttachment(details) {
     headers[key] = value;
   }
   const disposition = headers["content-disposition"] ?? "";
-  const filename = cleanSuggestedName(/^attachment\s*;\s*filename\s*=\s*(?:"([^"\\]+)"|([^;\s]+))\s*$/i.exec(disposition)?.slice(1).find(Boolean));
+  const filename = attachmentFilename(disposition);
   const length = headers["content-length"] ?? "";
   const size = /^[1-9]\d*$/.test(length) ? Number(length) : 0;
   const mime = headers["content-type"] ?? "";

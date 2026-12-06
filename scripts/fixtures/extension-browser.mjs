@@ -6,7 +6,17 @@ import vm from "node:vm";
 export async function browserFixture(family = "chromium", faults = {}) {
   const saved = {}, session = {}, stages = new Map(), calls = [], actions = [], titles = [], timers = [];
   const events = new Map();
-  const event = name => ({ addListener(fn) { events.set(name, fn); } });
+  const event = name => ({
+    addListener(fn) { events.set(name, fn); },
+    removeListener(fn) { if (events.get(name) === fn) events.delete(name); },
+  });
+  const requestEvent = name => ({
+    ...event(name),
+    addListener(fn, filter, options) {
+      if (family === "firefox" && name === "requestError") assert.equal(options, undefined);
+      if (family === "firefox" || !faults.permission) events.set(name, fn);
+    },
+  });
   const item = { id: 42, url: "https://files.test/file.zip", finalUrl: "https://files.test/file.zip",
     startTime: new Date().toISOString(), state: "in_progress", danger: "safe", paused: false,
     bytesReceived: 1024, totalBytes: 8192, filename: "C:\\Downloads\\file.zip", mime: "application/zip", incognito: false };
@@ -17,7 +27,10 @@ export async function browserFixture(family = "chromium", faults = {}) {
       getManifest: () => family === "firefox" ? { browser_specific_settings: { gecko: { id: "fixture" } } } : {},
       onInstalled: event("installed"), onStartup: event("startup"), onMessage: event("message"),
       async getContexts() { return faults.panels ?? []; }, reload() { faults.reloads = (faults.reloads ?? 0) + 1; } },
-    permissions: { async contains() { return !faults.permission; }, onRemoved: event("permissionRemoved") },
+    permissions: {
+      async contains() { return !faults.permission; },
+      onAdded: event("permissionAdded"), onRemoved: event("permissionRemoved"),
+    },
     storage: { local: {
       async get(key) { return typeof key === "string" ? { [key]: structuredClone(saved[key]) } : structuredClone(saved); },
       async set(value) {
@@ -29,7 +42,7 @@ export async function browserFixture(family = "chromium", faults = {}) {
       async get(key) { return { [key]: structuredClone(session[key]) }; },
       async set(value) { Object.assign(session, structuredClone(value)); }, async remove(key) { delete session[key]; },
     }, onChanged: event("storage") },
-    webRequest: { onBeforeRequest: event("before"), onBeforeRedirect: event("redirect"), onSendHeaders: event("headers"), onResponseStarted: event("response"), onCompleted: event("completed"), onErrorOccurred: event("requestError") },
+    webRequest: { onBeforeRequest: requestEvent("before"), onBeforeRedirect: requestEvent("redirect"), onSendHeaders: requestEvent("headers"), onResponseStarted: requestEvent("response"), onCompleted: requestEvent("completed"), onErrorOccurred: requestEvent("requestError") },
     tabs: { onCreated: event("tabCreated"), onRemoved: event("tabRemoved"), onUpdated: event("tabUpdated"),
       async get(id) { if (!tabs.has(id)) throw Error("No tab"); return { ...tabs.get(id) }; },
       async query() { return [...tabs.values()]; },

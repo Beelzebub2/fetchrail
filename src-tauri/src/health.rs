@@ -407,6 +407,9 @@ struct Topology {
     hasher: std::collections::hash_map::RandomState,
     endpoint_overflow: bool,
     endpoint_unknown: u64,
+    tcp_connections: HashSet<u64>,
+    tcp_connection_overflow: bool,
+    tcp_connection_unknown: u64,
 }
 /// Local, source-free tail scheduling evidence. Child requests are a separate
 /// grain from canonical range attempts; these counters do not establish a gain.
@@ -468,6 +471,14 @@ pub struct Report {
     pub endpoint_count_lower_bound: bool,
     #[serde(default)]
     pub unknown_response_endpoints: u64,
+    #[serde(default)]
+    pub distinct_tcp_connections: usize,
+    #[serde(default)]
+    pub tcp_connection_count_lower_bound: bool,
+    #[serde(default)]
+    pub unknown_tcp_connections: u64,
+    #[serde(default)]
+    pub security_scan_ms: Option<u64>,
     #[serde(default)]
     pub policy_changes: Vec<PolicyChange>,
     #[serde(default)]
@@ -579,6 +590,7 @@ pub struct Health {
     timing_enabled: bool,
     assembly: Mutex<Option<(AssemblyMode, u64)>>,
     verification_route: Mutex<Option<VerificationRoute>>,
+    security_scan_ms: Mutex<Option<u64>>,
     accepted: std::sync::atomic::AtomicBool,
     spans: [Span; PHASE_COUNT],
     causes: [AtomicU64; CAUSES.len()],
@@ -609,6 +621,7 @@ impl Default for Health {
                 && std::env::var_os("FETCHRAIL_TEST_DISABLE_HEALTH_TIMING").is_some()),
             assembly: Mutex::new(None),
             verification_route: Mutex::new(None),
+            security_scan_ms: Mutex::new(None),
             accepted: false.into(),
             spans: std::array::from_fn(|_| Span::default()),
             causes: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -659,6 +672,7 @@ pub fn export(path: &std::path::Path, report: &Report, permission: bool) -> Resu
         || report.pool_responses.len() > 32
         || report.distinct_response_endpoints > 64
         || report.distinct_response_pools > 128
+        || report.distinct_tcp_connections > 128
         || report.engine_build.len() > 64
         || !report.engine_build.bytes().all(|b| b.is_ascii_hexdigit())
         || report.protocols.len() > 3
@@ -705,6 +719,32 @@ impl Health {
     }
     pub fn verification(&self, route: VerificationRoute) {
         *self.verification_route.lock().unwrap() = Some(route);
+    }
+    pub fn security_scan(&self, duration_ms: u64) {
+        *self.security_scan_ms.lock().unwrap() = Some(duration_ms);
+    }
+    pub fn response_socket(&self, local: Option<SocketAddr>, remote: Option<SocketAddr>) {
+        let mut topology = self.topology.lock().unwrap();
+        if let (Some(local), Some(remote)) = (local, remote) {
+            // Retain only per-transfer salted hashes in memory; reports contain counts only.
+            let key = topology.hasher.hash_one((local, remote));
+            if topology.tcp_connections.len() < 128 {
+                topology.tcp_connections.insert(key);
+            } else if !topology.tcp_connections.contains(&key) {
+                topology.tcp_connection_overflow = true;
+            }
+        } else {
+            topology.tcp_connection_unknown = topology.tcp_connection_unknown.saturating_add(1);
+        }
+    }
+    pub fn transport_counts(&self) -> (usize, bool, u64, u64) {
+        let topology = self.topology.lock().unwrap();
+        (
+            topology.tcp_connections.len(),
+            topology.tcp_connection_overflow,
+            self.protocols[0].load(Relaxed),
+            self.protocols[1].load(Relaxed),
+        )
     }
     pub fn response_identity(&self, pool_index: usize, endpoint: Option<SocketAddr>) {
         let mut topology = self.topology.lock().unwrap();
@@ -1069,6 +1109,7 @@ impl Health {
         *self.tail.lock().unwrap() = TailSummary::default();
         *self.assembly.lock().unwrap() = None;
         *self.verification_route.lock().unwrap() = None;
+        *self.security_scan_ms.lock().unwrap() = None;
         // Counters support the current operation; clearing makes historical coverage explicitly incomplete.
         self.accepted.store(false, Relaxed);
     }
@@ -1274,6 +1315,10 @@ impl Health {
             distinct_response_endpoints: topology.endpoints.len(),
             endpoint_count_lower_bound: topology.endpoint_overflow,
             unknown_response_endpoints: topology.endpoint_unknown,
+            distinct_tcp_connections: topology.tcp_connections.len(),
+            tcp_connection_count_lower_bound: topology.tcp_connection_overflow,
+            unknown_tcp_connections: topology.tcp_connection_unknown,
+            security_scan_ms: *self.security_scan_ms.lock().unwrap(),
             policy_changes,
             retry_evidence: self
                 .retry_evidence
@@ -1718,6 +1763,41 @@ mod tests {
             health.snapshot(false).diagnosis.confidence,
             Confidence::Unknown
         ));
+    }
+    #[test]
+    fn tcp_socket_pairs_distinguish_http2_multiplexing_from_http1_connections_and_cap_safely() {
+        let health = Health::default();
+        let remote: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let local_h2: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        for _ in 0..8 {
+            health.protocol(reqwest::Version::HTTP_2);
+            health.response_socket(Some(local_h2), Some(remote));
+        }
+        let report = health.snapshot(false);
+        assert_eq!(report.distinct_tcp_connections, 1);
+        assert!(!report.tcp_connection_count_lower_bound);
+        assert_eq!(health.transport_counts(), (1, false, 0, 8));
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("198.51.100.10"));
+
+        for port in 50002u16..50200 {
+            health.protocol(reqwest::Version::HTTP_11);
+            health.response_socket(Some(SocketAddr::from(([127, 0, 0, 1], port))), Some(remote));
+        }
+        health.response_socket(None, Some(remote));
+        health.security_scan(1420);
+        let overflowed = health.snapshot(false);
+        assert_eq!(overflowed.distinct_tcp_connections, 128);
+        assert!(overflowed.tcp_connection_count_lower_bound);
+        assert_eq!(overflowed.unknown_tcp_connections, 1);
+        assert_eq!(overflowed.security_scan_ms, Some(1420));
+
+        let root =
+            std::env::temp_dir().join(format!("fetchrail-tcp-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        export(&root.join("incident.json"), &overflowed, true).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

@@ -4,6 +4,7 @@ const HOST_NAME = "com.rrmtools.braid";
 const MENU_DOWNLOAD = "fetchrail.download";
 const MENU_DOWNLOAD_ALL = "fetchrail.downloadAll";
 const UPDATE_ALARM = "fetchrail.extensionUpdate";
+const websiteOrigins = ["http://*/*", "https://*/*"];
 let activeActions = 0;
 let checkingUpdate = false;
 const routingDownloads = new Set();
@@ -112,7 +113,7 @@ function saveRequests() {
 }
 async function ensureSessionPermission() {
   if (!useBrowserSession) return;
-  if (!api.permissions?.contains || !await api.permissions.contains({ origins: ["http://*/*", "https://*/*"] })) {
+  if (!api.permissions?.contains || !await api.permissions.contains({ origins: websiteOrigins })) {
     recentRequests.clear(); saveRequests();
     throw nativeError("SESSION_PERMISSION_REQUIRED", "Session access is missing or was revoked. Enable browser session access in the companion, then retry. This download stays in the browser.");
   }
@@ -123,6 +124,7 @@ async function ensureCaptureSession(expected) {
 }
 api.permissions?.onRemoved?.addListener((removed) => {
   if (removed && !removed.origins?.length) return;
+  if (!isFirefox && (!removed || includesWebsiteAccess(removed.origins))) stopRequestObservers?.();
   captureSessionGeneration++;
   recentRequests.clear(); saveRequests();
   if (useBrowserSession) void setBadge("!", "Fetchrail: browser session access changed. Regrant access in the companion before capturing private downloads.");
@@ -142,9 +144,18 @@ function rememberRequest(details) {
   }
   const context = useBrowserSession && previous?.url === details.url && !details.requestHeaders ? { ...previous.context } : {};
   if (useBrowserSession && details.requestHeaders) {
+    let cookieOverflow = false;
     for (const header of details.requestHeaders) {
       const name = { origin: "origin", cookie: "cookie", authorization: "authorization", referer: "referer", "user-agent": "userAgent" }[header.name.toLowerCase()];
-      if (name && header.value && utf8Bytes(header.value) <= 16384 && !/[\x00-\x1f\x7f]/.test(header.value)) context[name] = header.value;
+      if (!name || !header.value || /[\x00-\x1f\x7f]/.test(header.value)) continue;
+      if (name === "cookie") {
+        if (cookieOverflow) continue;
+        const combined = context.cookie ? `${context.cookie}; ${header.value}` : header.value;
+        if (utf8Bytes(combined) <= 16384) context.cookie = combined;
+        else { delete context.cookie; cookieOverflow = true; }
+      } else if (utf8Bytes(header.value) <= 16384) {
+        context[name] = header.value;
+      }
     }
   }
   for (const [id, trace] of recentRequests) if (now - trace.time > (trace.attachment ? 30 : 5) * 60 * 1000) recentRequests.delete(id);
@@ -186,22 +197,52 @@ async function observeRequest(details) {
   }
   rememberRequest(details);
 }
-if (api.webRequest) {
-  const filter = { urls: ["http://*/*", "https://*/*"] };
-  const headersEvent = api.webRequest.onSendHeaders ?? api.webRequest.onBeforeSendHeaders;
-  headersEvent?.addListener(queueRequest, filter, isFirefox ? ["requestHeaders"] : ["requestHeaders", "extraHeaders"]);
-  api.webRequest.onBeforeRequest?.addListener(details => {
-    queueRequest(details);
-    if (isFirefox && details.method === "GET" && details.type === "main_frame") {
-      void warmFirefoxPromptPort().catch(() => {});
+function observeRequestStart(details) {
+  queueRequest(details);
+  if (isFirefox && details.method === "GET" && details.type === "main_frame") {
+    void warmFirefoxPromptPort().catch(() => {});
+  }
+}
+function forgetFailedRequest(details) {
+  const trace = recentRequests.get(requestKey(details));
+  if (trace && !trace.attachment) { recentRequests.delete(requestKey(details)); saveRequests(); }
+}
+let stopRequestObservers;
+function registerRequestObservers() {
+  const request = api.webRequest;
+  if (!request || stopRequestObservers) return;
+  const filter = { urls: websiteOrigins };
+  const observers = [
+    [request.onSendHeaders ?? request.onBeforeSendHeaders, queueRequest, isFirefox ? ["requestHeaders"] : ["requestHeaders", "extraHeaders"]],
+    [request.onBeforeRequest, observeRequestStart],
+    [request.onBeforeRedirect, queueRequest],
+    [request.onResponseStarted, queueRequest, ["responseHeaders"]],
+    [request.onErrorOccurred, forgetFailedRequest],
+  ];
+  for (const [event, listener, options] of observers) {
+    if (options) event?.addListener(listener, filter, options);
+    else event?.addListener(listener, filter);
+  }
+  stopRequestObservers = () => {
+    for (const [event, listener] of observers) event?.removeListener(listener);
+    stopRequestObservers = undefined;
+  };
+}
+function includesWebsiteAccess(origins) {
+  return origins?.some(origin => origin === "<all_urls>" || /^(https?|\*):\/\//.test(origin)) ?? false;
+}
+// Chrome needs these listeners registered synchronously to observe the request
+// that wakes a stopped extension worker.
+registerRequestObservers();
+if (!isFirefox && api.webRequest) {
+  // Chrome rejects subscriptions before the first site grant. Re-register
+  // after consent, including when the same worker is still running.
+  api.permissions?.onAdded?.addListener(({ origins }) => {
+    if (includesWebsiteAccess(origins)) {
+      stopRequestObservers?.();
+      registerRequestObservers();
     }
-  }, filter);
-  api.webRequest.onBeforeRedirect?.addListener(queueRequest, filter);
-  api.webRequest.onResponseStarted?.addListener(queueRequest, filter, ["responseHeaders"]);
-  api.webRequest.onErrorOccurred?.addListener(details => {
-    const trace = recentRequests.get(requestKey(details));
-    if (trace && !trace.attachment) { recentRequests.delete(requestKey(details)); saveRequests(); }
-  }, filter);
+  });
 }
 
 let epochPromise;

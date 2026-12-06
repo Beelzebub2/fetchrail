@@ -230,8 +230,8 @@ textarea { flex: 1; min-width: 0; min-height: 32px; max-height: 96px; padding: 6
 .rails.starting .rail:nth-child(3) i { transition-delay: .24s; }
 .rails.starting .rail b, .offline:not(.open) .rail b { opacity: 0; animation: none; }
 footer { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px; height: 46px; padding: 0 8px 0 16px; border-top: 1px solid var(--line-soft); }
-.capture { display: flex; align-items: center; gap: 10px; color: var(--text-2); font-size: 12.5px; cursor: pointer; }
-#version { height: 28px; padding: 0 8px; font-family: var(--mono); font-size: 11.5px; font-weight: 400; }
+.capture { display: flex; align-items: center; gap: 10px; color: var(--text-2); font-size: 12.5px; white-space: nowrap; cursor: pointer; }
+#version { flex-shrink: 0; height: 28px; padding: 0 8px; font-family: var(--mono); font-size: 11px; font-weight: 400; white-space: nowrap; }
 .switch { appearance: none; position: relative; width: 34px; height: 20px; flex: none; margin: 0; border-radius: 10px; background: var(--track); cursor: pointer; transition: background .2s; }
 .switch::before { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 7px; background: var(--text-2); transition: transform .26s cubic-bezier(.3,1.4,.4,1), background .2s, width .16s; }
 .switch:active::before { width: 18px; }

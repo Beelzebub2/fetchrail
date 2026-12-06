@@ -22,6 +22,7 @@ let connecting = null;
 let polling = false;
 let loaded = false;
 let app = null;
+let extensionVersion = "";
 let dialog = null;
 let noticeTimer = 0;
 let preferredQueue = "Default";
@@ -109,6 +110,12 @@ function showStatus(state) {
 // The two are released separately, so the note reflects the compatibility check rather than comparing numbers.
 function versionDetails() {
   const state = connected ? "connected" : app?.outdated ? "outdated" : checked ? "offline" : "connecting";
+  const ext = extensionVersion ? `Ext v${extensionVersion}` : "Extension";
+  const appTag = connected && app?.version ? `App v${app.version}` : app?.outdated ? "Update app" : checked ? "App offline" : "";
+  $("#version").textContent = appTag ? `${ext} · ${appTag}` : ext;
+  $("#version").title = app?.version
+    ? `Version details — Extension ${extensionVersion || "unknown"} · App v${app.version}`
+    : "Version details";
   $("#app-version").textContent = app?.version ?? (checked ? "Not connected" : "Checking…");
   $("#version-note").textContent = {
     connected: "This extension works with your Fetchrail app.",
@@ -303,7 +310,7 @@ function renderDownloads(arrived = new Set(), instant = false) {
     if (open) renderLanes(card.querySelector(".lanes"), parts);
     const provisional = !!item.handoffId && !item.handoffCommitted;
     const label = provisional ? "Waiting for browser handoff" : item.status === "queued" ? "Waiting" : item.status[0].toUpperCase() + item.status.slice(1);
-    const status = merging ? (percent < 100 ? "Joining parts" : "Saving file…") : label;
+    const status = merging ? (item.finalizingPhase === "security_scan" ? "Windows security scan…" : percent < 100 ? "Joining parts" : "Saving file…") : label;
     const schedule = item.status === "scheduled" && item.scheduledFor ? " · " + new Date(item.scheduledFor).toLocaleString() : "";
     const downloading = item.status === "downloading";
     const sizes = bytes(item.downloadedBytes) + " of " + bytes(item.totalBytes);
@@ -833,9 +840,9 @@ document.addEventListener("keydown", (event) => {
 
 async function initialize() {
   // The extension's own version needs no connection, so it shows even when the app is closed.
-  const version = api?.runtime?.getManifest?.().version;
-  $("#version").textContent = version ? "Extension v" + version : "Extension";
-  $("#extension-version").textContent = version ?? "Unknown";
+  extensionVersion = api?.runtime?.getManifest?.().version ?? "";
+  $("#extension-version").textContent = extensionVersion || "Unknown";
+  versionDetails();
   $("#speed-history").append(...speedHistory.map(() => document.createElement("i")));
   try {
     const saved = await api.storage.local.get(["connections", "queue", "automaticDownloads", "useBrowserSession", "captureRules"]);

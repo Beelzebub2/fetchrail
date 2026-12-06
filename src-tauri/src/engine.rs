@@ -32,6 +32,7 @@ use uuid::Uuid;
 mod browser_ranges;
 mod grow;
 mod mirrors;
+mod plan;
 mod prompt_pins;
 mod remote_download;
 mod remote_transport;
@@ -308,8 +309,16 @@ async fn send_admitted_with_pool(
             }
         )?;
         if let Some(health) = health {
+            let http_info = response
+                .extensions()
+                .get::<hyper_util::client::legacy::connect::HttpInfo>();
+            let local_addr = http_info.map(|info| info.local_addr());
+            let remote_addr = http_info
+                .map(|info| info.remote_addr())
+                .or_else(|| response.remote_addr());
             health.protocol(response.version());
-            health.response_identity(pool_index, response.remote_addr());
+            health.response_identity(pool_index, remote_addr);
+            health.response_socket(local_addr, remote_addr);
         }
         if !matches!(
             response.status(),
@@ -6140,23 +6149,12 @@ impl DownloadManager {
             drop(record);
             self.persist_records().await?;
         }
-        let requested_connections = snapshot
-            .requested_connections
-            .unwrap_or(snapshot.connections)
-            .clamp(1, 32);
-        let connection_count = if let Some(total) = probe.total_bytes {
-            if probe.accepts_ranges && probe.validator.is_some() {
-                suggested_connection_count(
-                    total,
-                    requested_connections,
-                    settings.min_segment_size_mb * 1024 * 1024,
-                )
-            } else {
-                1
-            }
-        } else {
-            1
-        };
+        let (requested_connections, connection_count) = plan::plan_connections(
+            &probe,
+            snapshot.requested_connections,
+            snapshot.connections,
+            settings.min_segment_size_mb * 1024 * 1024,
+        );
 
         {
             // Filename changes and torrent storage claims share admission order.
@@ -6215,77 +6213,35 @@ impl DownloadManager {
         let total = probe.total_bytes;
         self.emit_record(&*task.record.read().await);
         let part_dir = self.part_dir(&task, task.record.read().await.id);
-        let planned_count = if remote_transport::is_remote_url(&url) && probe.accepts_ranges {
-            // FTP/SFTP starts a new authenticated session for every segment.
-            // Excess HTTP-style micro-ranges would waste SSH/TLS handshakes.
-            // Give very large transfers a small extra work queue to balance
-            // slow peers without paying hundreds of reconnection costs.
-            if total.is_some_and(|total| total >= 512 * 1024 * 1024) {
-                (connection_count * 2).min(32)
-            } else {
-                connection_count
-            }
-        } else if probe.accepts_ranges && probe.validator.is_some() {
-            queued_range_count(
-                total.unwrap_or(0),
-                connection_count,
-                settings.min_segment_size_mb * 1024 * 1024,
-            )
-        } else {
-            connection_count
-        };
         #[cfg(feature = "test-tools")]
-        let planned_count = if crate::platform::test_root()
+        let test_range_plan = if crate::platform::test_root()
             .map_err(EngineError::Message)?
             .is_some()
-            && probe.accepts_ranges
-            && probe.validator.is_some()
         {
-            match std::env::var("FETCHRAIL_TEST_RANGE_PLAN").as_deref() {
-                Ok("fixed") => connection_count,
-                Ok("double") => suggested_connection_count(
-                    total.unwrap_or(0),
-                    (connection_count * 2).min(32),
-                    settings.min_segment_size_mb * 1024 * 1024,
-                ),
-                Ok("64m") => (total.unwrap_or(0).div_ceil(64 * 1024 * 1024).min(512) as usize)
-                    .max(connection_count),
-                Ok("128m") => (total.unwrap_or(0).div_ceil(128 * 1024 * 1024).min(512) as usize)
-                    .max(connection_count),
-                Ok(plan) => plan
-                    .strip_prefix("ranges=")
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .filter(|count| (1..=512).contains(count))
-                    .unwrap_or(planned_count)
-                    .max(connection_count),
-                Err(_) => planned_count,
-            }
+            std::env::var("FETCHRAIL_TEST_RANGE_PLAN").ok()
         } else {
-            planned_count
+            None
         };
-        let mut ranges = match total {
-            Some(total) => split_ranges(total, planned_count),
-            None => vec![ByteRange {
-                start: 0,
-                end: u64::MAX,
-            }],
-        };
+        #[cfg(not(feature = "test-tools"))]
+        let test_range_plan: Option<String> = None;
 
         // A tuning change must never repartition or erase an existing resumable transfer.
-        if probe.total_bytes.is_some() && probe.validator.is_some() {
-            if let Ok(bytes) = fs::read(part_dir.join("transfer.json")).await {
-                if let Ok(saved) = serde_json::from_slice::<PartManifest>(&bytes) {
-                    if saved.total_bytes == probe.total_bytes
-                        && saved.validator == probe.validator
-                        && saved.accepts_ranges == probe.accepts_ranges
-                        && !saved.ranges.is_empty()
-                        && valid_manifest_ranges(&saved, probe.total_bytes.unwrap_or(0))
-                    {
-                        ranges = saved.ranges;
-                    }
-                }
-            }
-        }
+        let saved_manifest = if probe.total_bytes.is_some() && probe.validator.is_some() {
+            fs::read(part_dir.join("transfer.json"))
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PartManifest>(&bytes).ok())
+        } else {
+            None
+        };
+        let mut ranges = plan::plan_ranges(
+            &probe,
+            remote_transport::is_remote_url(&url),
+            connection_count,
+            settings.min_segment_size_mb * 1024 * 1024,
+            test_range_plan.as_deref(),
+            saved_manifest.as_ref(),
+        );
         let destination = PathBuf::from(task.record.read().await.destination.clone());
         let hardware = if settings.performance_auto
             && !snapshot.connections_manual
@@ -6533,6 +6489,7 @@ impl DownloadManager {
             record.extra.remove("retryAttempts");
             record.extra.remove("nextRetryAt");
             record.extra.remove("failureCategory");
+            record.extra.remove("finalizingPhase");
             record.finished_at = Some(Utc::now());
             record.clone()
         };
@@ -8116,6 +8073,20 @@ impl DownloadManager {
                 }),
             );
             record.extra.insert("etaScope".into(), json!("receiving"));
+            let (tcp_conns, tcp_lower_bound, http1_reqs, http2_streams) =
+                task.health.transport_counts();
+            record
+                .extra
+                .insert("tcpConnections".into(), json!(tcp_conns));
+            record
+                .extra
+                .insert("tcpConnectionsLowerBound".into(), json!(tcp_lower_bound));
+            record
+                .extra
+                .insert("http1Requests".into(), json!(http1_reqs));
+            record
+                .extra
+                .insert("http2Streams".into(), json!(http2_streams));
             record.segments = compact_segments(segments);
             record.speed_bps = if task.paused.load(Ordering::Acquire) {
                 0
@@ -8656,6 +8627,13 @@ impl DownloadManager {
             record.url.clone()
         };
         #[cfg(windows)]
+        let measured_scan_ms = Arc::new(AtomicU64::new(u64::MAX));
+        #[cfg(windows)]
+        if windows_attachment_check {
+            self.set_finalizing_phase(task, Some("security_scan"), None)
+                .await;
+        }
+        #[cfg(windows)]
         let overlapping = if windows_attachment_check && total >= 64 * 1024 * 1024 && {
             let enabled = true;
             #[cfg(feature = "test-tools")]
@@ -8675,9 +8653,10 @@ impl DownloadManager {
             let name = desired_name.to_owned();
             let runtime = tokio::runtime::Handle::current();
             let scan_health = task.health.clone();
+            let scan_elapsed = measured_scan_ms.clone();
             #[cfg(feature = "test-tools")]
             let scan_trace = task.trace.clone();
-            transfer_span!(
+            let result = transfer_span!(
                 task.trace.as_deref(),
                 ScanOverlap,
                 tokio::task::spawn_blocking(move || {
@@ -8693,7 +8672,8 @@ impl DownloadManager {
                         #[cfg(feature = "test-tools")]
                         scan_trace.clone(),
                         || {
-                            runtime.block_on(crate::platform::mark_download(
+                            let started = Instant::now();
+                            let outcome = runtime.block_on(crate::platform::mark_download(
                                 &path,
                                 &url,
                                 &name,
@@ -8702,13 +8682,24 @@ impl DownloadManager {
                                 Some(scan_health.clone()),
                                 #[cfg(feature = "test-tools")]
                                 scan_trace,
-                            ))
+                            ));
+                            let elapsed_ms = crate::health::ms(started.elapsed());
+                            scan_elapsed.store(elapsed_ms, Ordering::Release);
+                            outcome
                         },
                     )
                 })
                 .await
             )
-            .map_err(|error| EngineError::Message(error.to_string()))??
+            .map_err(|error| EngineError::Message(error.to_string()))??;
+            let recorded = measured_scan_ms.load(Ordering::Acquire);
+            if recorded != u64::MAX {
+                task.health.security_scan(recorded);
+                self.set_finalizing_phase(task, None, Some(recorded)).await;
+            } else if result.is_some() {
+                self.set_finalizing_phase(task, None, None).await;
+            }
+            result
         } else {
             None
         };
@@ -8718,21 +8709,30 @@ impl DownloadManager {
             verified
         } else {
             #[cfg(windows)]
-            transfer_span!(
-                task.trace.as_deref(),
-                Attachment,
-                crate::platform::mark_download(
-                    &temp_path,
-                    &attachment_source_url,
-                    desired_name,
-                    windows_attachment_check,
-                    cancel,
-                    Some(task.health.clone()),
-                    #[cfg(feature = "test-tools")]
-                    task.trace.clone(),
-                )
-                .await
-            )?;
+            {
+                let scan_started = Instant::now();
+                let outcome = transfer_span!(
+                    task.trace.as_deref(),
+                    Attachment,
+                    crate::platform::mark_download(
+                        &temp_path,
+                        &attachment_source_url,
+                        desired_name,
+                        windows_attachment_check,
+                        cancel,
+                        Some(task.health.clone()),
+                        #[cfg(feature = "test-tools")]
+                        task.trace.clone(),
+                    )
+                    .await
+                );
+                if windows_attachment_check {
+                    let scan_ms = crate::health::ms(scan_started.elapsed());
+                    task.health.security_scan(scan_ms);
+                    self.set_finalizing_phase(task, None, Some(scan_ms)).await;
+                }
+                outcome?;
+            }
             task.check_stopped(cancel)?;
             let path = temp_path.clone();
             let hash_cancel = cancel.clone();
@@ -8856,6 +8856,7 @@ impl DownloadManager {
             if record.status == DownloadStatus::Queued && matches!(error, EngineError::Cancelled) {
                 return;
             }
+            record.extra.remove("finalizingPhase");
             if task.cancelled.load(Ordering::Acquire) {
                 record.status = DownloadStatus::Cancelled;
                 record.error = None;
@@ -8914,6 +8915,31 @@ impl DownloadManager {
         self.emit_record(&snapshot);
     }
 
+    #[cfg(windows)]
+    async fn set_finalizing_phase(
+        &self,
+        task: &Arc<DownloadTask>,
+        phase: Option<&str>,
+        security_scan_ms: Option<u64>,
+    ) {
+        let snapshot = {
+            let mut record = task.record.write().await;
+            match phase {
+                Some(phase) => {
+                    record.extra.insert("finalizingPhase".into(), json!(phase));
+                }
+                None => {
+                    record.extra.remove("finalizingPhase");
+                }
+            }
+            if let Some(ms) = security_scan_ms {
+                record.extra.insert("securityScanMs".into(), json!(ms));
+            }
+            record.clone()
+        };
+        self.emit_record(&snapshot);
+    }
+
     async fn set_status(
         &self,
         task: &Arc<DownloadTask>,
@@ -8924,6 +8950,15 @@ impl DownloadManager {
         let snapshot = {
             let mut record = task.record.write().await;
             task.check_stopped(cancel)?;
+            if status != DownloadStatus::Merging {
+                record.extra.remove("finalizingPhase");
+            }
+            if matches!(
+                status,
+                DownloadStatus::Connecting | DownloadStatus::Downloading
+            ) {
+                record.extra.remove("securityScanMs");
+            }
             record.status = status;
             record.merged_bytes = 0;
             record.speed_bps = 0;

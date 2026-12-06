@@ -1,5 +1,30 @@
 import assert from "node:assert/strict";
 import { browserFixture } from "./fixtures/extension-browser.mjs";
+
+{
+  const faults = { permission: true };
+  const f = await browserFixture("chromium", faults);
+  assert.equal(f.events.has("headers"), false, "Chromium rejects webRequest observers before site access");
+  f.events.get("permissionAdded")({ permissions: ["storage"] });
+  assert.equal(f.events.has("headers"), false, "An unrelated grant cannot enable observation");
+
+  faults.permission = false;
+  f.events.get("permissionAdded")({ origins: ["http://*/*", "https://*/*"] });
+  for (const event of ["before", "headers", "redirect", "response", "requestError"]) {
+    assert.ok(f.events.has(event), `${event} is registered again after the host grant`);
+  }
+  f.events.delete("headers");
+  await f.boot();
+  assert.ok(f.events.has("headers"), "With host access already granted, register when the worker restarts");
+
+  f.events.get("permissionRemoved")({ origins: ["http://*/*", "https://*/*"] });
+  for (const event of ["before", "headers", "redirect", "response", "requestError"]) {
+    assert.equal(f.events.has(event), false, `${event} is detached when site access is removed`);
+  }
+  f.events.get("permissionAdded")({ origins: ["http://*/*", "https://*/*"] });
+  assert.ok(f.events.has("headers"), "Re-granting site access attaches observers cleanly after removal");
+}
+
 for (const family of ["chromium", "firefox"]) {
   for (const [label, rules, overrides] of [
     ["exact website", { excludedHosts: ["files.test"] }, {}],
@@ -34,11 +59,11 @@ for (const family of ["chromium", "firefox"]) {
   for (const incognito of [false,true]) {
     const f=await browserFixture(family); f.saved.useBrowserSession=true; f.item.incognito=incognito; await f.boot();
     f.events.get("headers")({ requestId:"one", url:f.item.url, tabId:1, incognito, method:"GET", frameId:3,
-      requestHeaders:[{name:"Cookie",value:"synthetic-session"},{name:"Origin",value:"https://files.test"},{name:"X-Unrelated",value:"never-forward"}] });
+      requestHeaders:[{name:"cookie",value:"synthetic-session=1"},{name:"Cookie",value:"extra=2"},{name:"Origin",value:"https://files.test"},{name:"X-Unrelated",value:"never-forward"}] });
     await new Promise(setImmediate); f.create(); f.create(); await f.settle();
     assert.deepEqual(f.actions,["pause","cancel","erase"]);
     const request=f.calls.find(c=>c.method==="addDownloads");
-    assert.deepEqual(request.params.items[0].requestContext,{cookie:"synthetic-session",origin:"https://files.test"});
+    assert.deepEqual(request.params.items[0].requestContext,{cookie:"synthetic-session=1; extra=2",origin:"https://files.test"});
     assert.equal(f.stages.size,1); assert.ok(!JSON.stringify(f.saved).includes("synthetic-session"));
     if(incognito) assert.ok(!JSON.stringify(f.session).includes("files.test"));
   }

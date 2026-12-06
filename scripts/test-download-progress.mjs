@@ -181,14 +181,14 @@ try {
     "Each switch resizes the window and is remembered for the next one.",
   );
   await page.evaluate(() => {
-    Object.assign(window.testRecord, {requestedConnections:16, receivingConnections:16, connectingConnections:0, plannedRanges:128});
+    Object.assign(window.testRecord, {requestedConnections:16, receivingConnections:16, connectingConnections:0, plannedRanges:128, tcpConnections:2, http2Streams:8});
     window.testEmit("fetchrail://download-updated", structuredClone(window.testRecord));
   });
-  await page.getByText("16 receiving · 16 max · 128 sections", {exact:true}).waitFor();
+  await page.getByText("16 receiving · 16 max · 128 sections · 2 TCP · 8 HTTP/2", {exact:true}).waitFor();
   await page.getByText("128 sections are shown in 4 groups. Requests can move between sections.", {exact:true}).waitFor();
   assert.equal(await page.locator("tbody tr").count(), 4);
   await page.evaluate(() => {
-    for(const key of ["receivingConnections", "connectingConnections", "plannedRanges"]) delete window.testRecord[key];
+    for(const key of ["receivingConnections", "connectingConnections", "plannedRanges", "tcpConnections", "http2Streams"]) delete window.testRecord[key];
     window.testRecord.requestedConnections=4;
     window.testEmit("fetchrail://download-updated", structuredClone(window.testRecord));
   });
@@ -241,10 +241,20 @@ try {
   await page.getByRole("button", { name: "Resume", exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.testRecord.status), "cancelled");
   await page.evaluate(() => {
+    window.testRecord.status = "merging";
+    window.testRecord.finalizingPhase = "security_scan";
+    window.testRecord.mergedBytes = window.testRecord.downloadedBytes;
+    window.testEmit("fetchrail://download-updated", structuredClone(window.testRecord));
+  });
+  await page.getByText("Windows security scan…", { exact: true }).first().waitFor();
+  await page.evaluate(() => {
     window.testRecord.status = "completed";
+    delete window.testRecord.finalizingPhase;
+    window.testRecord.securityScanMs = 1420;
     window.testRecord.segments = [];
     window.testEmit("fetchrail://download-updated", structuredClone(window.testRecord));
   });
+  await page.getByText("Completed · Windows security scan 1.42 s", { exact: true }).waitFor();
   await page.waitForFunction(() => window.testCalls.some(call => call.name === "plugin:window|set_title" && call.args.value === "100% · example-archive.rar"));
   const beforeOpen = await page.evaluate(() => window.testCalls.length);
   await page.getByRole("button", { name: "Open file", exact: true }).click();

@@ -52,6 +52,7 @@ try {
   });
   await page.goto(`http://127.0.0.1:${server.address().port}/panel.html`);
   await page.getByText("waiting.zip",{exact:true}).waitFor();
+  assert.equal(await page.locator("#version").textContent(), "Ext v0.8.2 · App v0.8.2");
   assert.equal(await page.locator('[data-action="resume"]').count(),0,"Provisional transfer has no Resume control");
   assert.equal(await page.locator('[data-action="cancel"]').count(),1);
   await page.locator("#urls").fill("https://fixture.test/first");await page.locator("#add").click();
@@ -118,6 +119,7 @@ try {
   });
   await offlinePage.goto(`http://127.0.0.1:${server.address().port}/panel.html`);
   await offlinePage.getByRole("heading",{name:"Can't reach Fetchrail"}).waitFor();
+  assert.equal(await offlinePage.locator("#version").textContent(), "Ext v0.9.3 · App offline");
   await offlinePage.getByText("Fetchrail could not be reached (1)").waitFor();
   await offlinePage.getByText("Several signed-in requests matched this download").waitFor();
   await offlinePage.getByRole("button",{name:"Return to browser"}).click();
