@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { readFile, writeFile, mkdir, cp, access } from "node:fs/promises";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium, firefox } from "@playwright/test";
 import { createFixture, executableName } from "./test-runtime.mjs";
@@ -17,6 +17,11 @@ await access(executable);
 const families = process.argv.includes("--chromium") ? ["chromium"] : process.argv.includes("--firefox") ? ["firefox"] : ["chromium", "firefox"];
 const reports = [];
 const generated = process.argv.includes("--generated");
+const ask = process.argv.includes("--ask");
+const formPost = process.argv.includes("--form-post");
+const previewSvg = formPost || process.argv.includes("--preview-svg");
+const cancelPrompt = process.argv.includes("--cancel-prompt");
+const headed = process.argv.includes("--headed");
 const burst = process.argv.includes("--burst");
 const coldBurst = burst && process.argv.includes("--cold");
 const instantBurst = burst && process.argv.includes("--instant");
@@ -41,12 +46,15 @@ for (const family of families) {
   if (/[\\/]brave\.exe$/i.test(process.env.FETCHRAIL_CHROMIUM_EXECUTABLE ?? "")) chromiumVendors.push("BraveSoftware\\Brave-Browser");
   if (/[\\/]msedge\.exe$/i.test(process.env.FETCHRAIL_CHROMIUM_EXECUTABLE ?? "")) chromiumVendors.push("Microsoft\\Edge");
   const registryKeys = family === "firefox" ? [`HKCU\\Software\\Mozilla\\NativeMessagingHosts\\${host}`] : chromiumVendors.map(vendor => `HKCU\\Software\\${vendor}\\NativeMessagingHosts\\${host}`);
+  let proposedFile;
   let browserContext, browserProcess, browserClient, browserDebugPort, socket, app, appBrowser, appDebugPort, report, claimed = false, ready = false, driverReady = false, firefoxLog = "", trace, progress, browserVersion;
   const fileRequests = [];
   const bodySize = 8 * 1024 * 1024;
   const bodies = Object.fromEntries(["normal", "private", "container1", "container2", "direct", "popup"].map((name, i) => [name, Buffer.alloc(bodySize, 0x31 + i)]));
   if (burst) for (let i = 0; i < 3; i++) bodies["burst-" + i] = Buffer.alloc(i === 0 ? bodySize : 256 * 1024, 0x41 + i);
-  if (generated) bodies.generated = Buffer.alloc(512 * 1024, 0x47);
+  if (generated) bodies.generated = Buffer.alloc(ask ? 54 : 512 * 1024, 0x47);
+  if (previewSvg) bodies.preview = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'.padEnd(4069));
+  const chosenFolder = join(fixture.root, "custom-folder");
   const server = createServer((request, response) => {
     const url = new URL(request.url, "http://fixture");
     if (family === "chromium" && url.pathname === "/click-popup") {
@@ -76,10 +84,19 @@ for (const family of families) {
         const prompt=prompts[0];
         const start = ids.length === 1 ? "Start download" : "Start downloads";
         if (ids.length > 1) await prompt.getByRole("heading",{name:"Download 3 files",exact:true}).waitFor();
-        await prompt.getByRole("button",{name:start,exact:true}).click();
+        if (ask && (generated || previewSvg)) {
+          const field = prompt.locator(".prompt-fields .path-input input");
+          await field.waitFor();
+          const expected = previewSvg ? "Images" : "Documents";
+          assert.equal(await prompt.locator(".prompt-grid select").inputValue(), expected);
+          assert.equal(basename(await field.inputValue()), expected);
+          proposedFile = join(await field.inputValue(), await prompt.locator(".prompt-grid input").inputValue());
+          if (generated && !cancelPrompt) await field.fill(chosenFolder);
+        }
+        await prompt.getByRole("button",{name:cancelPrompt ? "Cancel" : start,exact:true}).click();
         await prompt.waitForFunction(()=>!document.querySelector(".prompt h1"));
         // A late close/dismiss must preserve files already started by the group.
-        await prompt.evaluate(async ids=>{
+        if (!cancelPrompt) await prompt.evaluate(async ids=>{
           for(const id of ids)await window.__TAURI_INTERNALS__.invoke("dismiss_download_prompt",{id});
         },ids);
         response.setHeader("Content-Type","application/json");response.end(JSON.stringify({promptCount:prompts.length}));
@@ -91,11 +108,30 @@ for (const family of families) {
     if (url.pathname === "/claim") { response.setHeader("Content-Type", "application/json"); if (!ready) response.end('{"ready":false}'); else if (claimed) response.end('{"stop":true}'); else { claimed = true; response.end('{"ready":true}'); } return; }
     if (url.pathname === "/report") { let text = ""; request.on("data", bytes => { text += bytes; }); request.on("end", () => { report = JSON.parse(text); response.end("ok"); }); return; }
     if (url.pathname === "/login") { response.setHeader("Set-Cookie", "session=" + url.searchParams.get("session") + "; Path=/; SameSite=Lax"); response.setHeader("Content-Type", "text/html"); response.end("<!doctype html><title>Isolated signed-in fixture</title>Ready"); return; }
+    if (previewSvg && url.pathname === "/preview") {
+      response.setHeader("Content-Type", "text/html");
+      if (formPost) {
+        response.end('<!doctype html><form method="post" action="/preview.svg"></form><script>setTimeout(()=>document.forms[0].submit(),300)</script>');
+        return;
+      }
+      response.end(`<!doctype html><a href="/preview.svg" download="preview.svg">Save</a>
+        <img src="/preview.svg" onload="setTimeout(()=>document.querySelector('a').click(),200)">`);
+      return;
+    }
+    if (previewSvg && url.pathname === "/preview.svg") {
+      if (formPost) {
+        assert.equal(request.method, "POST");
+        response.setHeader("Content-Disposition", 'attachment; filename="preview.svg"');
+      }
+      response.writeHead(200, { "Content-Type": "image/svg+xml", "Cache-Control":"no-store", "Content-Length": bodies.preview.length });
+      response.end(bodies.preview);
+      return;
+    }
     if (generated && url.pathname === "/generated") {
       response.setHeader("Content-Type", "text/html");
-      response.end(`<!doctype html><a download="generated.bin">Download</a><script>
+      response.end(`<!doctype html><a download="generated.${ask ? "txt" : "bin"}">Download</a><script>
         const link = document.querySelector("a");
-        link.href = URL.createObjectURL(new Blob([new Uint8Array(512 * 1024).fill(0x47)], { type: "application/octet-stream" }));
+        link.href = URL.createObjectURL(new Blob([new Uint8Array(${bodies.generated.length}).fill(0x47)], { type: "application/octet-stream" }));
         setTimeout(() => { link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 0); }, 300);
       </script>`);
       return;
@@ -154,9 +190,9 @@ for (const family of families) {
     const openDriver = family === "firefox"
       ? `void (async()=>{for(let i=0;i<300;i++){const state=await fetch(${JSON.stringify(base + "/driver-ready")}).then(r=>r.text()).catch(()=>"");if(state==="ready"){await api.tabs.create({url:api.runtime.getURL("fixture-driver.html")});return;}await new Promise(done=>setTimeout(done,100));}throw Error("Firefox fixture driver was not enabled after installation");})();`
       : `void api.tabs.create({url:api.runtime.getURL("fixture-driver.html")});`;
-    await writeFile(backgroundPath, (await readFile(backgroundPath, "utf8")).replace('"com.rrmtools.braid"', JSON.stringify(host)) + `\nsetInterval(()=>void fetch(${JSON.stringify(base + "/trace")},{method:"POST",body:JSON.stringify([...recentRequests.values()].filter(t=>new URL(t.url).pathname==="/file.bin").map(t=>({...t,context:Object.keys(t.context)})))}),500);\n${openDriver}\n`);
+    await writeFile(backgroundPath, (await readFile(backgroundPath, "utf8")).replace('"com.rrmtools.braid"', JSON.stringify(host)) + `\nsetInterval(()=>void fetch(${JSON.stringify(base + "/trace")},{method:"POST",body:JSON.stringify([...recentRequests.values()].filter(t=>t.url && ["/file.bin","/preview.svg"].includes(new URL(t.url).pathname)).map(t=>({...t,context:Object.keys(t.context)})))}),500);\n${openDriver}\n`);
     await writeFile(join(extension, "fixture-driver.html"), '<!doctype html><title>Fetchrail qualification</title><script src="fixture-driver.js"></script>');
-    await writeFile(join(extension, "fixture-driver.js"), "const FETCHRAIL_BROWSER_FIXTURE = " + JSON.stringify({ family, base, generated, burst, coldBurst, normalOnly:process.argv.includes("--normal-only") }) + ";\n" + await readFile(new URL("./fixtures/extension-driver.js", import.meta.url), "utf8"));
+    await writeFile(join(extension, "fixture-driver.js"), "const FETCHRAIL_BROWSER_FIXTURE = " + JSON.stringify({ family, base, generated, ask, previewSvg, formPost, cancelPrompt, burst, coldBurst, normalOnly:process.argv.includes("--normal-only") }) + ";\n" + await readFile(new URL("./fixtures/extension-driver.js", import.meta.url), "utf8"));
     const nativeManifest = join(fixture.root, "native-host.json");
     await writeFile(nativeManifest, JSON.stringify({ name: host, description: "Isolated Fetchrail qualification host", path: executable, type: "stdio", ...(family === "firefox" ? { allowed_extensions: [manifest.browser_specific_settings.gecko.id] } : { allowed_origins: ["chrome-extension://fkmedfamaoejlhddajndhjemiedmnldh/"] }) }));
     for (const key of registryKeys) execFileSync("reg.exe", ["add", key, "/ve", "/t", "REG_SZ", "/d", nativeManifest, "/f"], { windowsHide: true, stdio: "pipe" });
@@ -247,12 +283,12 @@ for (const family of families) {
       // extension filename decisions. Exercise the real delegate in this profile.
       const preferencesPath=join(profile,"Default","Preferences");
       const preferences=JSON.parse(await readFile(preferencesPath,"utf8"));
-      preferences.download={...preferences.download,default_directory:downloads,prompt_for_download:false};
+      preferences.download={...preferences.download,default_directory:downloads,prompt_for_download:ask};
       await writeFile(preferencesPath,JSON.stringify(preferences));
       const listener=createTcpServer();await new Promise(done=>listener.listen(0,"127.0.0.1",done));const port=listener.address().port;await new Promise(done=>listener.close(done));
       ready=true;
       browserDebugPort = port;
-      browserProcess=spawn(process.env.FETCHRAIL_CHROMIUM_EXECUTABLE??chromium.executablePath(),["--headless","--no-first-run","--no-sandbox",`--user-data-dir=${profile}`,`--load-extension=${extension}`,`--disable-extensions-except=${extension}`,`--remote-debugging-port=${port}`],{env:fixture.env,windowsHide:true,stdio:"ignore"});
+      browserProcess=spawn(process.env.FETCHRAIL_CHROMIUM_EXECUTABLE??chromium.executablePath(),[...(headed ? [] : ["--headless"]),"--no-first-run","--disable-default-apps",`--user-data-dir=${profile}`,`--load-extension=${extension}`,`--disable-extensions-except=${extension}`,`--remote-debugging-port=${port}`],{env:fixture.env,windowsHide:true,stdio:"ignore"});
       let version;
       for(let n=0;n<100&&!version;n++){version=await fetch(`http://127.0.0.1:${port}/json/version`,{signal:AbortSignal.timeout(2000)}).then(r=>r.json()).catch(()=>null);if(!version)await delay(100);}
       assert.ok(version,"Chromium debugging endpoint unavailable");socket=await openSocket(version.webSocketDebuggerUrl);
@@ -304,10 +340,22 @@ for (const family of families) {
     assert.equal(report.ok, true, JSON.stringify(report));
     const rows = parseStateSnapshot(await readFile(join(fixture.stateDir, "downloads.json"), "utf8"));
     for (const result of report.cases.filter(c => c.state === "passed")) {
-      const row = rows.find(row => row.id === result.id); assert.ok(row);
+      const row = rows.find(row => row.id === result.id);
+      if (cancelPrompt) {
+        assert.ok(!row || row.status === "cancelled");
+        assert.ok(proposedFile);
+        await assert.rejects(access(proposedFile), { code: "ENOENT" });
+        continue;
+      }
+      assert.ok(row);
       assert.deepEqual(await readFile(row.destination), bodies[result.name]);
       const requests = fileRequests.filter(request => request.name === result.name);
+      if (result.name === "preview") {
+        assert.equal(basename(dirname(row.destination)), "Images");
+        continue;
+      }
       if (result.name === "generated") {
+        if (ask) assert.equal(dirname(row.destination), chosenFolder);
         assert.equal(fileRequests.length, 0, "Generated downloads must not be replayed as a network request");
         continue;
       }
@@ -318,7 +366,7 @@ for (const family of families) {
         assert.equal(requests.length, 2, "A validatorless file must finish on the verified native GET");
       }
     }
-    reports.push({ family, browserVersion, scope:generated?"generated file":burst?"normal website burst":process.argv.includes("--normal-only")?"normal only":"normal/private/containers where applicable", browser: family === "chromium" ? process.env.FETCHRAIL_CHROMIUM_EXECUTABLE ?? chromium.executablePath() : firefox.executablePath(), ...report });
+    reports.push({ family, browserVersion, scope:formPost?"form cancellation":previewSvg?"inline image download":generated?"generated file":burst?"normal website burst":process.argv.includes("--normal-only")?"normal only":"normal/private/containers where applicable", browser: family === "chromium" ? process.env.FETCHRAIL_CHROMIUM_EXECUTABLE ?? chromium.executablePath() : firefox.executablePath(), ...report });
     console.log("PASS actual " + family + ": " + report.cases.map(c => c.name + "=" + c.state).join(", "));
   } finally {
     if(firefoxLog) {await mkdir("artifacts/extension-browser",{recursive:true});await writeFile("artifacts/extension-browser/firefox.log",firefoxLog);}

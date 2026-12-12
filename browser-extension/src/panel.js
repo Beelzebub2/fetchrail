@@ -941,7 +941,7 @@ $("#capture-done").addEventListener("click", () => closeDialog());
 $("#capture-scrim").addEventListener("click", () => closeDialog());
 $("#capture-export").addEventListener("click", () => {
   const { outcomes, handoffs, pickup } = captureState;
-  const data = { version: 1, outcomes: outcomes.map(({state,code,time}) => ({state,code,time})), handoffs: handoffs.map(({phase,incognito}) => ({phase,private:!!incognito})), pickup };
+  const data = { version: 1, outcomes: outcomes.map(({state,code,reason,time}) => ({state,code,reason,time})), handoffs: handoffs.map(({phase,incognito}) => ({phase,private:!!incognito})), pickup };
   const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)], {type:"application/json"}));
   const link = document.createElement("a");
   link.href = url;
@@ -950,6 +950,15 @@ $("#capture-export").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 const captureReasons = { BROWSER_COMPLETE: "File and history preserved", COMMITTED: "Handoff completed", STAGE_REJECTED: "The app could not verify this file", STAGE_AUTH_REQUIRED: "Site requires sign-in (enable Use my browser session in Options)", STAGE_HTML_PAGE: "Link returned a web page instead of the file", STAGE_ENCODED: "Compressed response kept in browser", STAGE_MISMATCH: "File details changed outside browser", STAGE_UNVERIFIABLE: "Server gave no stable file identity", STAGE_TIMEOUT: "Verification timed out", STAGE_HTTP_ERROR: "Server error during verification", PROMPTS_FULL: "Too many files were waiting for confirmation", SESSION_PERMISSION_REQUIRED: "Browser session access needs permission", SESSION_UNAVAILABLE: "A matching signed-in request was unavailable", AMBIGUOUS_SESSION: "Several signed-in requests matched this download", SESSION_CHANGED: "Browser session access changed", RETURNED_TO_BROWSER: "Returned to the browser", ABORTED: "Returned to the browser", CANCEL_UNCONFIRMED: "Browser cancellation needs checking", BROWSER_CHANGED: "The browser download changed", UNSUPPORTED_METHOD: "This form download needs the browser", STORAGE_UNAVAILABLE: "Recovery storage is unavailable",
+  BLOB_SOURCE_UNKNOWN: "No single source tab matched this generated file",
+  BLOB_ACCESS_OFF: "Browser session access was off",
+  BLOB_UNSUPPORTED: "Direct transfer was unavailable",
+  BLOB_ACCESS_FAILED: "Could not verify access to the page or app",
+  BLOB_READ_FAILED: "The generated file was unavailable on the page",
+  BLOB_TIMEOUT: "The page took too long to respond",
+  BLOB_DISCONNECTED: "The source page disconnected",
+  BLOB_HANDOFF_FAILED: "The app could not take over the generated file",
+  BLOB_INJECTION_FAILED: "The browser restricted access to the page",
   STAGED_TRANSFER_DISCARDED: "Staged transfer discarded",
   AUTOMATIC_OFF: "Catch browser downloads is off", EXCLUDED_SITE: "Website excluded by a capture rule", EXCLUDED_TYPE: "File type excluded by a capture rule", BELOW_MINIMUM: "Smaller than the minimum size", UNKNOWN_SIZE: "Unknown size while a minimum size is set", NOT_HTTP: "Created by the page (blob or data link)", PAUSED_IN_BROWSER: "Paused in the browser first", ENDED_IN_BROWSER: "Finished or stopped before capture", UNSAFE_IN_BROWSER: "Not marked safe by the browser", OTHER_EXTENSION: "Started by another extension", NO_DATA: "No data arrived within 5 minutes", ALREADY_PENDING: "Already has a pending handoff", TRANSPORT: "Fetchrail could not be reached", TRANSPORT_TIMEOUT: "Fetchrail did not reply", APP_UNAVAILABLE: "Fetchrail could not be started", UPGRADE_REQUIRED: "Fetchrail needs an update" };
 async function refreshRecovery() {
@@ -1003,7 +1012,7 @@ function renderRecovery(state) {
     const detail = document.createElement("span");
     const label = document.createElement("strong");
     label.textContent = { accepted: "Accepted by Fetchrail", browser: "Continues in the browser", rejected: "Submission rejected", recovery: "Recovery required" }[outcome.state] ?? outcome.state;
-    detail.append(label, captureReasons[outcome.code] ?? (outcome.state === "accepted" ? "Handoff completed" : "Review this transfer in its browser window"));
+    detail.append(label, (outcome.state === "accepted" && outcome.reason ? "Via browser · " + (captureReasons[outcome.reason] ?? "File delivered by browser") : captureReasons[outcome.code]) ?? (outcome.state === "accepted" ? "Handoff completed" : "Review this transfer in its browser window"));
     row.append(detail);
     if (outcome.state !== "recovery") {
       const dismiss = document.createElement("button");

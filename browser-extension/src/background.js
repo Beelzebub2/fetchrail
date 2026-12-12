@@ -40,6 +40,7 @@ api.storage.onChanged?.addListener((changes, area) => {
   if (area === "local" && (changes.automaticDownloads || changes.captureRules || changes.browserBatch || changes.privateBatchState)) {
     capturePolicyGeneration++;
   }
+  if (area === "local" && (changes.useBrowserSession || changes.automaticDownloads)) updateBlobRegistration();
   if (area === "local" && changes.useBrowserSession) {
     captureSessionGeneration++;
     useBrowserSession = changes.useBrowserSession.newValue === true;
@@ -72,7 +73,26 @@ function matchingRequest(item) {
   if (pool.some(trace => trace.method === "GET")) pool = pool.filter(trace => trace.method !== "HEAD" && trace.method !== "OPTIONS");
   // A response attachment is stronger evidence than unrelated XHR traffic.
   const attachments = pool.filter(trace => trace.attachment);
-  if (attachments.length === 1 && pool.every(trace => trace === attachments[0] || (trace.responseTime && trace.mime && item.mime && trace.mime.split(";")[0] !== item.mime.split(";")[0]))) return attachments[0];
+  // Chromium reports <a download> as "other" even when the response is inline.
+  // Limit this case to one observed download alongside its own image previews.
+  const candidates = attachments.length ? attachments : pool.filter(trace =>
+    trace.type === "other" && trace.headersObserved && trace.responseTime
+    && trace.mime?.startsWith("image/") && trace.mime.split(";")[0] === item.mime?.split(";")[0]);
+  if (candidates.length === 1) {
+    const file = candidates[0];
+    const otherResource = trace => {
+      if (trace === file) return true;
+      if (!trace.responseTime) return false;
+      if (file.attachment && trace.mime && item.mime && trace.mime.split(";")[0] !== item.mime.split(";")[0]) return true;
+      // A displayed image and an explicit attachment can share a URL and MIME.
+      // Never choose between accounts, tabs or concurrent attachment requests.
+      return trace.type === "image" && trace.method === "GET" && file.type !== "image" && file.method === "GET"
+        && trace.tabId === file.tabId && file.tabId >= 0 && trace.url === file.url
+        && trace.context?.cookie === file.context?.cookie
+        && trace.context?.authorization === file.context?.authorization;
+    };
+    if (pool.every(otherResource)) return file;
+  }
   if (pool.length > 1) {
     const signature = trace => `${stripHash(trace.url)}|${trace.method}|${JSON.stringify(trace.context ?? {})}`;
     const first = signature(pool[0]);
@@ -140,6 +160,7 @@ async function ensureCaptureSession(expected) {
   if (captureSessionGeneration !== expected) throw nativeError("SESSION_CHANGED", "Browser session access changed during this download. Finish the file in the browser.");
 }
 api.permissions?.onRemoved?.addListener((removed) => {
+  updateBlobRegistration();
   const removedWebRequest = removed?.permissions?.includes("webRequest");
   if (removed && !removed.origins?.length && !removedWebRequest) return;
   if (!isFirefox && (!removed || removedWebRequest || includesWebsiteAccess(removed.origins))) stopRequestObservers?.();
@@ -268,6 +289,7 @@ registerRequestObservers();
 if (!isFirefox) {
   api.permissions?.onAdded?.addListener(({ origins, permissions }) => {
     if (includesWebsiteAccess(origins) || permissions?.includes("webRequest")) {
+      updateBlobRegistration();
       stopRequestObservers?.();
       registerRequestObservers();
     }
@@ -671,7 +693,7 @@ function checkCapabilities(app, capabilities) {
 let recoveryNotice = "";
 let recentOutcomes = [];
 async function recordOutcome(handoff, state, code) {
-  recentOutcomes = [{ id: handoff?.id ?? crypto.randomUUID(), browserId: handoff?.browserId, state, code, time: Date.now(), private: !!handoff?.incognito }, ...recentOutcomes.filter(o => o.id !== handoff?.id)].slice(0, 40);
+  recentOutcomes = [{ id: handoff?.id ?? crypto.randomUUID(), browserId: handoff?.browserId, state, code, ...(handoff?.deliveryReason ? { reason: handoff.deliveryReason } : {}), time: Date.now(), private: !!handoff?.incognito }, ...recentOutcomes.filter(o => o.id !== handoff?.id)].slice(0, 40);
   // No URLs, headers, filenames, or private-window records enter ordinary storage.
   await api.storage.local.set({ recentOutcomes: recentOutcomes.filter(o => !o.private) }).catch(() => {});
 }
@@ -809,7 +831,11 @@ function safeBrowserDownload(item) {
 function captureExclusion(item, rules, observedUrl) {
   if (!rules || typeof rules !== "object") return "";
   const sites = [item.finalUrl || item.url, item.url, item.referrer, observedUrl].flatMap(value => {
-    try { const url = new URL(value); return /^https?:$/.test(url.protocol) ? [url.hostname.toLowerCase()] : []; }
+    try {
+      const parsed = new URL(value);
+      const url = parsed.protocol === "blob:" ? new URL(parsed.origin) : parsed;
+      return /^https?:$/.test(url.protocol) ? [url.hostname.toLowerCase()] : [];
+    }
     catch { return []; }
   });
   const hosts = Array.isArray(rules.excludedHosts) ? rules.excludedHosts : [];
@@ -948,7 +974,7 @@ const BROWSER_DELIVERY_FALLBACK_CODES = new Set([
 ]);
 const STREAM_CHUNK_BYTES = 240 * 1024; // Multiple of 3; ~320 KB base64 safely within 512 KB native limit.
 const activeBrowserDeliveries = new Map();
-const pendingSaveAsWaits = new Map();
+const awaitingDestination = new Set();
 const activeStreamRelays = new Map();
 
 function bytesToBase64(bytes) {
@@ -1086,7 +1112,10 @@ async function tryDirectDataUrlCapture(item, batch = null, options = {}, countAt
       ...(options.connections != null ? { connections: options.connections } : {}),
       ...(options.speedLimitBps != null ? { speedLimitBps: options.speedLimitBps } : {}),
     });
-    if (reply.control === "cancel" || reply.status === "cancelled") return true;
+    if (reply.control === "cancel" || reply.status === "cancelled") {
+      await api.downloads.cancel(item.id).catch(() => {});
+      return true;
+    }
     await confirmBrowserCancellation(item);
     await api.downloads.erase({ id: item.id }).catch(() => {});
     cancelledBrowser = true;
@@ -1117,6 +1146,30 @@ async function tryDirectDataUrlCapture(item, batch = null, options = {}, countAt
   }
 }
 
+const clickedBlobs = new Map();
+const blobScriptId = "fetchrail-blob-click";
+let registration = Promise.resolve();
+function updateBlobRegistration() {
+  if (isFirefox || !api.scripting?.getRegisteredContentScripts) return;
+  registration = registration.then(async () => {
+    await captureReady;
+    const enabled = useBrowserSession && (await api.storage.local.get("automaticDownloads")).automaticDownloads !== false
+      && await api.permissions.contains({ origins: websiteOrigins, permissions: ["webRequest"] });
+    const ids = [blobScriptId];
+    const installed = (await api.scripting.getRegisteredContentScripts({ ids })).length > 0;
+    if (enabled && !installed) await api.scripting.registerContentScripts([{
+      id: blobScriptId, matches: websiteOrigins, js: ["blob-click.js"], runAt: "document_start", world: "ISOLATED",
+    }]);
+    if (!enabled) {
+      clickedBlobs.clear();
+      if (installed) await api.scripting.unregisterContentScripts({ ids });
+    }
+  }).catch(() => { /* An on-demand read remains available without the click listener. */ });
+}
+updateBlobRegistration();
+
+
+
 // Read only the requested blob, in an isolated context on its originating site.
 // A revoked URL or an ambiguous tab falls back to the browser's own file.
 async function blobSourceTab(item, rawUrl) {
@@ -1128,6 +1181,11 @@ async function blobSourceTab(item, rawUrl) {
   if (Number.isInteger(item.tabId) && item.tabId >= 0) {
     const tab = await api.tabs.get(item.tabId).catch(() => null);
     return matches(tab) ? tab.id : null;
+  }
+  const clicked = clickedBlobs.get(rawUrl);
+  if (clicked && Date.now() - clicked.time < 10000 && clicked.incognito === !!item.incognito) {
+    const tab = await api.tabs.get(clicked.id).catch(() => null);
+    if (matches(tab)) return tab.id;
   }
   const tabs = (await api.tabs.query({ url: websiteOrigins })).filter(matches);
   return tabs.length === 1 ? tabs[0].id : null;
@@ -1159,13 +1217,14 @@ if (api.runtime?.onConnect) {
 }
 
 async function tryBlobStreamCapture(item, rawUrl, reason) {
-  if (!useBrowserSession || !api.scripting?.executeScript || !api.runtime?.connectNative || !api.runtime?.onConnect) return false;
+  if (!useBrowserSession) return "BLOB_ACCESS_OFF";
+  if (!api.scripting?.executeScript || !api.runtime?.connectNative || !api.runtime?.onConnect) return "BLOB_UNSUPPORTED";
   const generation = captureSessionGeneration;
   await ensureCaptureSession(generation);
   const app = await requireCapabilities([]);
-  if (!app?.capabilities?.includes("browserStreamCapture")) return false;
+  if (!app?.capabilities?.includes("browserStreamCapture")) return "BLOB_UNSUPPORTED";
   const tabId = await blobSourceTab(item, rawUrl);
-  if (tabId == null) return false;
+  if (tabId == null) return "BLOB_SOURCE_UNKNOWN";
   await ensureCaptureSession(generation);
   const scriptTarget = { tabId };
   const channelId = crypto.randomUUID();
@@ -1179,7 +1238,7 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
     let seq = 0;
     let pumpQueue = Promise.resolve();
     let aborted = false;
-    let headTimer = setTimeout(() => failBeforeHead(), 15000);
+    const headTimer = setTimeout(() => failBeforeHead("BLOB_TIMEOUT"), 15000);
 
     const finishRelay = () => {
       clearTimeout(headTimer);
@@ -1187,11 +1246,11 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
       try { port?.disconnect(); } catch {}
       sender?.close();
     };
-    const failBeforeHead = () => {
+    const failBeforeHead = code => {
       if (!settledReady) {
         settledReady = true;
         finishRelay();
-        resolveReady(false);
+        resolveReady(code);
       }
     };
     const enqueue = fn => { pumpQueue = pumpQueue.then(fn, fn); };
@@ -1201,7 +1260,7 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
       incognito: !!item.incognito,
       attachPort(p) { port = p; },
       onDisconnect() {
-        if (!settledReady) failBeforeHead();
+        if (!settledReady) failBeforeHead("BLOB_DISCONNECTED");
         else if (!aborted) {
           aborted = true;
           enqueue(async () => {
@@ -1231,6 +1290,7 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
                 ...(reason ? { reason } : {}),
               });
               if (reply.control === "cancel" || reply.status === "cancelled") {
+                await api.downloads.cancel(item.id).catch(() => {});
                 aborted = true;
                 try { port?.postMessage({ type: "abort" }); } catch {}
                 if (!settledReady) { settledReady = true; resolveReady(true); }
@@ -1247,6 +1307,7 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
                   speedBps: 0,
                 });
                 if (reply.control === "cancel" || reply.status === "cancelled") {
+                  await api.downloads.cancel(item.id).catch(() => {});
                   aborted = true;
                   try { port?.postMessage({ type: "abort" }); } catch {}
                   await sender.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "USER_CANCELED" }).catch(() => {});
@@ -1272,7 +1333,7 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
                 if (!settledReady) { settledReady = true; resolveReady(true); }
               } else {
                 await sender?.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "Browser kept the download." }).catch(() => {});
-                failBeforeHead();
+                failBeforeHead("BLOB_HANDOFF_FAILED");
               }
               finishRelay();
             }
@@ -1320,7 +1381,7 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
         } else if (msg.type === "error") {
           if (!settledReady) {
             aborted = true;
-            failBeforeHead();
+            failBeforeHead("BLOB_READ_FAILED");
           } else if (!aborted) {
             aborted = true;
             enqueue(async () => {
@@ -1372,7 +1433,8 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
             };
             try {
               if (new URL(fetchUrl).origin !== location.origin) throw Error("Source page changed");
-              const res = await fetch(fetchUrl, { signal: ac.signal });
+              const res = await globalThis.fetchrailTakeClickedBlob?.(fetchUrl)
+                ?? await fetch(fetchUrl, { signal: ac.signal });
               if (!res.ok) throw Error("HTTP " + res.status);
               const ct = (res.headers.get("content-type") || expectedMime || "").toLowerCase();
               const len = Number(res.headers.get("content-length") || 0);
@@ -1429,33 +1491,9 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
           },
         });
       } catch {
-        failBeforeHead();
+        failBeforeHead("BLOB_INJECTION_FAILED");
       }
     })();
-  });
-}
-
-function pathDirectory(filePath) {
-  if (!filePath || typeof filePath !== "string") return "";
-  const sep = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
-  if (sep < 0) return "";
-  if (sep === 0) return "/";
-  if (sep === 2 && /^[A-Za-z]:[\\/]/.test(filePath)) return filePath.slice(0, 3);
-  return filePath.slice(0, sep);
-}
-
-function waitForSaveAsChange(id, timeoutMs) {
-  return new Promise(resolve => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      if (pendingSaveAsWaits.get(id) === finish) pendingSaveAsWaits.delete(id);
-      resolve();
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    pendingSaveAsWaits.set(id, finish);
   });
 }
 
@@ -1481,11 +1519,16 @@ function trackBrowserDelivery(handoff) {
   if (activeBrowserDeliveries.has(handoff.id)) return;
   let lastBytes = 0, lastAt = Date.now();
   const entry = { handoff, timer: null, running: false, stopped: false };
+  const releaseDecision = () => {
+    if (awaitingDestination.delete(handoff.browserId)) releaseFilename(handoff.browserId);
+  };
+  let failures = 0;
   activeBrowserDeliveries.set(handoff.id, entry);
   const cleanup = async (removeHandoff = true) => {
     if (entry.stopped) return;
     entry.stopped = true;
     clearTimeout(entry.timer);
+    releaseDecision();
     activeBrowserDeliveries.delete(handoff.id);
     if (removeHandoff) await saveHandoff(handoff, true).catch(() => {});
   };
@@ -1552,14 +1595,17 @@ function trackBrowserDelivery(handoff) {
           await recordOutcome(handoff, "browser", "ABORTED");
           await cleanup(); return;
         }
+        if (reply.confirmed) releaseDecision();
         if (reply.control === "pause" && !current.paused) {
           await api.downloads.pause(handoff.browserId).catch(() => {});
         } else if (reply.control === "resume" && current.paused) {
           await api.downloads.resume(handoff.browserId).catch(() => {});
         }
       }
+      failures = 0;
     } catch {
-      // Transient native disconnect keeps tracking alive until recovery or next tick.
+      // Keep tracking an interrupted native connection, but never block Brave indefinitely.
+      if (++failures >= 4) releaseDecision();
     } finally {
       entry.running = false;
       activeActions--;
@@ -1577,59 +1623,7 @@ function trackBrowserDelivery(handoff) {
   entry.timer = setTimeout(() => void step(), handoff.phase === "browser-awaiting-adoption" ? 1000 : 500);
 }
 
-function watchPendingSaveAs(item, reason, batch, options, countAttempt) {
-  if (pendingSaveAsWaits.has(item.id)) return;
-  const deadline = Date.now() + 15 * 60 * 1000;
-  let stopped = false, timer = null, checking = false;
-  const cleanup = () => {
-    if (stopped) return;
-    stopped = true;
-    clearTimeout(timer);
-    if (pendingSaveAsWaits.get(item.id) === wake) pendingSaveAsWaits.delete(item.id);
-  };
-  const step = async () => {
-    if (stopped || checking) return;
-    checking = true;
-    try {
-      const [latest] = await api.downloads.search({ id: item.id }).catch(() => []);
-      if (!latest || latest.state === "interrupted" || Date.now() > deadline) {
-        cleanup();
-        return;
-      }
-      if (!safeBrowserDeliveryItem(latest)
-        || !!latest.incognito !== !!item.incognito
-        || latest.cookieStoreId !== item.cookieStoreId) {
-        cleanup();
-        return;
-      }
-      if (latest.filename) {
-        cleanup();
-        const chosenDir = pathDirectory(latest.filename);
-        void adoptBrowserDelivered(
-          latest,
-          reason,
-          batch,
-          { ...options, ...(chosenDir ? { directory: chosenDir } : {}) },
-          false,
-          countAttempt,
-          true,
-        ).catch(() => {});
-        return;
-      }
-    } finally {
-      checking = false;
-      if (!stopped) {
-        clearTimeout(timer);
-        timer = setTimeout(() => void step(), 1000);
-      }
-    }
-  };
-  const wake = () => { void step(); };
-  pendingSaveAsWaits.set(item.id, wake);
-  timer = setTimeout(() => void step(), 1000);
-}
-
-async function adoptBrowserDelivered(item, reason, batch = null, options = {}, wasPaused = false, countAttempt = false, browserAlreadyPrompted = false) {
+async function adoptBrowserDelivered(item, reason, batch = null, options = {}, wasPaused = false, countAttempt = false) {
   let app;
   try {
     app = await requireCapabilities([]);
@@ -1637,29 +1631,16 @@ async function adoptBrowserDelivered(item, reason, batch = null, options = {}, w
     return false;
   }
   if (!app?.capabilities?.includes("browserDeliveredHandoff")) return false;
-  releaseFilename(item.id);
-  if (wasPaused || item.paused) {
-    await api.downloads.resume(item.id).catch(() => {});
-  }
-  let [current] = await api.downloads.search({ id: item.id }).catch(() => []);
-  if (!browserAlreadyPrompted && !isFirefox && current?.state === "in_progress" && !current.filename) {
-    await waitForSaveAsChange(item.id, 200);
-    [current] = await api.downloads.search({ id: item.id }).catch(() => []);
-    if (!current || current.state === "interrupted") return true;
-    if (current.state === "in_progress" && !current.filename) {
-      watchPendingSaveAs(current, reason, batch, options, countAttempt);
-      return true;
-    }
-  }
-  if (!safeBrowserDeliveryItem(current)
+  // Keep the filename callback until the desktop accepts a destination or cancels.
+  // A browser path is only a possible source file, never the chosen destination.
+  const [current] = await api.downloads.search({ id: item.id }).catch(() => []);
+  if (!safeBrowserDeliveryItem(current) || current.startTime !== item.startTime
     || !!current.incognito !== !!item.incognito
     || current.cookieStoreId !== item.cookieStoreId) {
-    return current?.state === "interrupted" && browserAlreadyPrompted;
+    return false;
   }
   if (countAttempt) void notePickup(current, "ATTEMPTED");
   if (batch) await changeBatch(async () => { batch.status = "capturing"; batch.browserDownloadId = item.id; await saveBatch(batch); await stopFollowingButtons(batch.tabIds); });
-  const chosenDir = browserAlreadyPrompted ? pathDirectory(current.filename) : "";
-  const effectiveOptions = chosenDir && !options.directory ? { ...options, directory: chosenDir } : options;
   const handoff = {
     id: crypto.randomUUID(),
     browserId: item.id,
@@ -1667,8 +1648,9 @@ async function adoptBrowserDelivered(item, reason, batch = null, options = {}, w
     incognito: !!current.incognito,
     cookieStoreId: current.cookieStoreId,
     browserDelivery: true,
+    deliveryReason: reason,
     source: batch ? "browserBatch" : "clickMonitor",
-    autoStart: browserAlreadyPrompted || (!!batch && !batch.options?.startPaused),
+    autoStart: !!batch && !batch.options?.startPaused,
     batchId: batch?.id,
     itemId: batch?.items[batch.index]?.id,
     attempt: batch?.attempt,
@@ -1688,10 +1670,10 @@ async function adoptBrowserDelivered(item, reason, batch = null, options = {}, w
     ...(current.mime ? { mime: current.mime } : {}),
     ...(reason ? { reason } : {}),
     ...(current.state === "complete" && current.filename ? { sourcePath: current.filename } : {}),
-    ...(effectiveOptions.directory ? { directory: effectiveOptions.directory } : {}),
-    ...(effectiveOptions.queue ? { queue: effectiveOptions.queue } : {}),
-    ...(effectiveOptions.connections != null ? { connections: effectiveOptions.connections } : {}),
-    ...(effectiveOptions.speedLimitBps != null ? { speedLimitBps: effectiveOptions.speedLimitBps } : {}),
+    ...(options.directory ? { directory: options.directory } : {}),
+    ...(options.queue ? { queue: options.queue } : {}),
+    ...(options.connections != null ? { connections: options.connections } : {}),
+    ...(options.speedLimitBps != null ? { speedLimitBps: options.speedLimitBps } : {}),
   };
   let reply;
   try {
@@ -1715,6 +1697,10 @@ async function adoptBrowserDelivered(item, reason, batch = null, options = {}, w
     handoff.phase = "browser-awaiting-adoption";
     await saveHandoff(handoff);
   }
+  if (current.state === "in_progress" && !reply.confirmed && !handoff.autoStart && filenameDecisions.has(item.id)) {
+    awaitingDestination.add(item.id);
+  }
+  if (wasPaused || item.paused) await api.downloads.resume(item.id).catch(() => {});
   trackBrowserDelivery(handoff);
   return true;
 }
@@ -2071,6 +2057,7 @@ void restoredWaits.then(async ids => {
   if (ids.length) savePickupState();
 });
 function releaseFilename(id) {
+  if (awaitingDestination.has(id)) return;
   tentativeFilenames.delete(id);
   const suggest = filenameDecisions.get(id);
   filenameDecisions.delete(id);
@@ -2161,18 +2148,20 @@ function considerDownload(item) {
         const { automaticDownloads, captureRules } = await readPickupInputs(item);
         const exclusion = automaticDownloads === false ? "AUTOMATIC_OFF" : captureExclusion({ ...item, filename: knownFilename(item) }, captureRules);
         if (exclusion) { void notePickup(item, exclusion); return; }
-        const reason = isNonHttp ? "NOT_HTTP" : "ENDED_IN_BROWSER";
+        let reason = isNonHttp ? "NOT_HTTP" : "ENDED_IN_BROWSER";
         const rawUrl = item.finalUrl || item.url || "";
         let handled = false;
         if (item.state !== "complete" && rawUrl.startsWith("data:")) {
           handled = await tryDirectDataUrlCapture(item, null, {}, true).catch(() => false);
         } else if (item.state !== "complete" && rawUrl.startsWith("blob:http")) {
-          handled = await tryBlobStreamCapture(item, rawUrl, reason).catch(() => false);
+          const result = await tryBlobStreamCapture(item, rawUrl, reason).catch(() => "BLOB_ACCESS_FAILED");
+          handled = result === true;
+          if (!handled) reason = result;
         }
         if (!handled) {
           handled = await adoptBrowserDelivered(item, reason, null, {}, false, true).catch(() => false);
         }
-        if (!handled) void notePickup(item, reason);
+        if (!handled) void notePickup(item, isNonHttp ? "NOT_HTTP" : reason);
       })().finally(async () => {
         releaseFilename(item.id);
         routingDownloads.delete(item.id);
@@ -2256,7 +2245,6 @@ async function reconcileBrowserTerminal(id) {
   });
 }
 api.downloads?.onChanged?.addListener(delta => {
-  pendingSaveAsWaits.get(delta.id)?.();
   for (const entry of activeBrowserDeliveries.values()) {
     if (entry.handoff.browserId === delta.id) entry.wake();
   }
@@ -2327,6 +2315,19 @@ api.contextMenus.onClicked.addListener((info, tab) => {
 
 let entryOperations = Promise.resolve();
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "clickedBlob") {
+    const url = message.url;
+    if (useBrowserSession && sender.id === api.runtime.id && sender.frameId === 0 && sender.tab
+        && typeof url === "string" && url.length < 2048 && url.startsWith("blob:http")
+        && new URL(url).origin === sender.origin && sender.origin !== "null") {
+      const entry = { id: sender.tab.id, incognito: !!sender.tab.incognito, time: Date.now() };
+      if (clickedBlobs.size >= 64) clickedBlobs.delete(clickedBlobs.keys().next().value);
+      clickedBlobs.set(url, entry);
+      setTimeout(() => { if (clickedBlobs.get(url) === entry) clickedBlobs.delete(url); }, 10000);
+    }
+    sendResponse({});
+    return false;
+  }
   // Injected followers can only ask to advance an active batch step, never read local data.
   if (message.type === "downloadStep" && sender.id === api.runtime.id && sender.tab) {
     void changeBatch(async () => {

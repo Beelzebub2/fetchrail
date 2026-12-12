@@ -40,16 +40,26 @@ async function run() {
     }
     step = "private access";
     const driverWindow = await browserApi.windows.getCurrent();
-    if (config.generated) {
-      step = "generated download";
-      await browserApi.tabs.create({ url: config.base + "/generated", windowId: driverWindow.id });
+    if (config.generated || config.previewSvg) {
+      if (config.family === "chromium" && config.ask) {
+        for (let i = 0; i < 50 && !(await browserApi.scripting.getRegisteredContentScripts()).length; i++) await wait(50);
+        if (!(await browserApi.scripting.getRegisteredContentScripts()).length) throw Error("No generated file listener after grant");
+      }
+      const fileName = config.previewSvg ? "preview.svg" : config.ask ? "generated.txt" : "generated.bin";
+      step = config.formPost ? "form submission" : config.previewSvg ? "inline image" : "generated download";
+      await browserApi.tabs.create({ url: config.base + (config.previewSvg ? "/preview" : "/generated"), windowId: driverWindow.id });
       let transfer;
       for (let i = 0; i < 300; i++) {
-        transfer = (await send("getDownloads")).downloads.find(row => row.fileName === "generated.bin");
+        transfer = (await send("getDownloads")).downloads.find(row => row.fileName === fileName);
         if (transfer) break;
         await wait(100);
       }
       if (!transfer) throw Error("No generated file reached the desktop");
+      if (config.ask) {
+        if (transfer.status !== "paused") throw Error("Expected Fetchrail to ask for a destination");
+        for (let i = 0; !config.formPost && i < 50 && (await browserApi.downloads.search({})).length; i++) await wait(50);
+        if (!config.formPost && (await browserApi.downloads.search({})).length) throw Error("Brave still owns the file while Fetchrail asks for a destination");
+      }
       if (transfer.status === "paused") {
         step = "generated file confirmation";
         const confirmation = await fetch(config.base + "/confirm", { method: "POST", body: JSON.stringify([transfer.id]) });
@@ -57,10 +67,12 @@ async function run() {
       }
       step = "generated file completion";
       for (let i = 0; i < 300; i++) {
-        const rows = (await send("getDownloads")).downloads.filter(row => row.fileName === "generated.bin");
-        const remaining = await browserApi.downloads.search({ state: "complete" });
-        if (rows.length === 1 && rows[0].status === "completed" && !remaining.length) {
-          cases.push({ name: "generated", state: "passed", id: transfer.id });
+        const rows = (await send("getDownloads")).downloads.filter(row => row.fileName === fileName);
+        const remaining = (await browserApi.downloads.search({})).filter(row => row.state !== "interrupted");
+        const finished = config.cancelPrompt ? !rows.length || (rows.length === 1 && rows[0].status === "cancelled")
+          : rows.length === 1 && rows[0].status === "completed";
+        if (finished && !remaining.length) {
+          cases.push({ name: config.previewSvg ? "preview" : "generated", state: "passed", id: transfer.id, action: config.cancelPrompt ? "cancel" : "save" });
           await fetch(config.base + "/report", { method: "POST", body: JSON.stringify({ ok: true, tuple, cases }) });
           return;
         }

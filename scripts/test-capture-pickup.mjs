@@ -30,6 +30,10 @@ for (const family of ["chromium", "firefox"]) {
   for (const [code, setup] of [
     ["AUTOMATIC_OFF", f => { f.saved.automaticDownloads = false; }],
     ["EXCLUDED_SITE", f => { f.saved.captureRules = { excludedHosts: ["files.test"] }; }],
+    ["EXCLUDED_SITE", f => {
+      f.item.url = f.item.finalUrl = "blob:https://files.test/generated";
+      f.saved.captureRules = { excludedHosts: ["files.test"] };
+    }],
     ["EXCLUDED_TYPE", f => { f.saved.captureRules = { excludedExtensions: ["zip"] }; }],
     ["BELOW_MINIMUM", f => { f.saved.captureRules = { minimumBytes: 16384 }; }],
     ["UNKNOWN_SIZE", f => { f.saved.captureRules = { minimumBytes: 1 }; f.item.totalBytes = -1; }],
@@ -79,6 +83,9 @@ for (const family of ["chromium", "firefox"]) {
     assert.equal(f.browserDeliveries.size, 1, `${family} ${label}: non-replayable download is adopted via syncBrowserDownload`);
     assert.deepEqual(kept(f), {}, `${family} ${label}: adopted download is not recorded as dropped`);
     assert.equal(f.saved.pickupStats.accepted, 1);
+    const saved = f.saved.recentOutcomes.find(row => row.state === "accepted");
+    assert.equal(saved.reason, label === "NOT_HTTP" ? "BLOB_ACCESS_OFF" : label,
+      "A browser-assisted transfer retains a redacted reason after completion");
   }
 
   // A prompt beyond the app's caps is refused before the browser pauses its
@@ -270,47 +277,34 @@ for (const family of ["chromium", "firefox"]) {
   assert.equal(selfExport.saved.pickupStats?.attempted ?? 0, 0, "Own extension export must not increment pickupStats.attempted");
 
   if (family === "chromium") {
-    // When Chrome/Brave "Ask where to save" (Save As) is open (empty filename past 200ms),
-    // do not pop a duplicate Fetchrail prompt; adopt in-place once the user picks a destination.
-    const saveAs = await browserFixture(family);
-    Object.assign(saveAs.item, {
-      url: "https://wetransfer.com/download/reject.zip",
-      finalUrl: "https://wetransfer.com/download/reject.zip",
-      filename: "",
-    });
-    saveAs.create();
-    saveAs.events.get("filename")({ ...saveAs.item }, () => {});
-    for (let i = 0; i < 15; i++) await new Promise(setImmediate);
-    await saveAs.tick();
-    assert.equal(saveAs.browserDeliveries.size, 0, "Do not send syncBrowserDownload before user finishes Save As");
-    assert.equal(saveAs.evaluate("pendingSaveAsWaits.size"), 1, "Open Save As waits for user destination");
-    saveAs.item.filename = "C:\\Users\\test\\Picked\\kit.zip";
-    saveAs.events.get("changed")({ id: saveAs.item.id, filename: { current: saveAs.item.filename } });
-    await saveAs.settle();
-    const delivery = [...saveAs.browserDeliveries.values()][0];
-    assert.ok(delivery, "Picking a file in Save As adopts via syncBrowserDownload");
-    assert.equal(delivery.autoStart, true);
-    assert.equal(delivery.directory, "C:\\Users\\test\\Picked");
-    assert.equal(delivery.suggestedFileName, "kit.zip");
-
-    // Cancelling the browser Save As dialog cleans up silently with zero syncBrowserDownload calls.
-    const cancelledSaveAs = await browserFixture(family);
-    Object.assign(cancelledSaveAs.item, {
-      url: "https://wetransfer.com/download/reject.zip",
-      finalUrl: "https://wetransfer.com/download/reject.zip",
-      filename: "",
-    });
-    cancelledSaveAs.create();
-    cancelledSaveAs.events.get("filename")({ ...cancelledSaveAs.item }, () => {});
-    for (let i = 0; i < 15; i++) await new Promise(setImmediate);
-    await cancelledSaveAs.tick();
-    assert.equal(cancelledSaveAs.browserDeliveries.size, 0);
-    cancelledSaveAs.item.state = "interrupted";
-    cancelledSaveAs.item.error = "USER_CANCELED";
-    cancelledSaveAs.events.get("changed")({ id: cancelledSaveAs.item.id, state: { current: "interrupted" } });
-    await cancelledSaveAs.settle();
-    assert.equal(cancelledSaveAs.browserDeliveries.size, 0);
-    assert.equal(cancelledSaveAs.evaluate("pendingSaveAsWaits.size"), 0);
+    // A filename decision belongs to Fetchrail until the user chooses or cancels.
+    for (const cancel of [true, false]) {
+      const fixture = await browserFixture(family);
+      const url = "https://files.test/reject.zip";
+      Object.assign(fixture.item, { url, finalUrl: url, filename: "", bytesReceived: 0 });
+      let releases = 0;
+      fixture.create();
+      fixture.events.get("filename")({ ...fixture.item, filename: "report.zip" }, () => releases++);
+      await fixture.settle();
+      const delivery = [...fixture.browserDeliveries.values()][0];
+      assert.ok(delivery, "Fetchrail prompts before Brave chooses its path");
+      assert.equal(delivery.autoStart, false);
+      assert.equal(delivery.directory, undefined);
+      assert.equal(delivery.suggestedFileName, "report.zip");
+      assert.equal(releases, 0);
+      if (cancel) delivery.control = "cancel";
+      else delivery.confirmed = true;
+      await fixture.tick();
+      assert.equal(releases, 1);
+      assert.equal(fixture.actions.includes("cancel"), cancel);
+      if (!cancel) {
+        fixture.item.filename = "C:/Browser/other.zip";
+        fixture.item.state = "complete";
+        await fixture.tick();
+        assert.equal(delivery.adopted, true);
+        assert.equal(delivery.suggestedFileName, "report.zip");
+      }
+    }
   }
 
   console.log(`PASS ${family}: explainable pickup reasons, pickup counts and restart-safe pickup state`);
