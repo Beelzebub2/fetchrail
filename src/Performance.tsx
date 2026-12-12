@@ -107,24 +107,24 @@ export function PerformancePage({ settings, draft, onChange, view, onViewChange 
         <button type="button" aria-pressed={view === "diagnostics"} disabled={running} onClick={() => onViewChange("diagnostics")}>Hardware diagnostics</button>
       </div>
     }>
-      {view === "calibration" ? "Measure this computer once, and downloads start with settings that suit it." : "Optional troubleshooting for the processor, memory, drive and connection."}
+      {view === "calibration" ? "Test this computer, then decide whether to apply the results." : "Optional troubleshooting for the processor, memory, drive and connection."}
     </PageHead>
     {view === "diagnostics" ? <>
       <div className="performance-note">
-        <p className="hint">Grades and short samples explain this test's own workload; they do not choose download settings. Download calibration measures what it needs by itself.</p>
+        <p className="hint">These tests describe your hardware. They leave your download settings unchanged.</p>
         <button type="button" className="ghost-button" disabled={diagnosticsActive || running} onClick={() => onViewChange("calibration")}>Go to download calibration</button>
       </div>
       <Diagnostics onActivityChange={setDiagnosticsActive} />
     </> : <>
     <div className="performance-layout">
       <section className="card rise d1" aria-labelledby="performance-test-title">
-        <div className="card-head"><h2 id="performance-test-title">Optimize downloads for this computer</h2><p>A short test measures your connection and download drive, then suggests settings. Nothing changes until you apply the result.</p></div>
+        <div className="card-head"><h2 id="performance-test-title">Download calibration</h2><p>A short test measures your connection and download drive, then suggests settings. Nothing changes until you apply the result.</p></div>
         {status?.running ? <div className="performance-progress" role="status"><strong>{status.phase}</strong><progress aria-label="Performance test progress" max={100} value={status.progress} /><p className="hint">Progress tracks measurement stages. You can leave this page and return; the test continues.</p><button type="button" className="secondary-button" disabled={busy} onClick={() => void action(() => invoke("cancel_calibration"))}><X size={15} /> Cancel test</button></div>
           : <div className="performance-start">
             <button type="button" className="primary-button" disabled={running || folderChanged || !status} onClick={() => void action(() => invoke("start_calibration", { options }))}><Play size={16} /> Start {options.deep ? "deep" : "quick"} test</button>
             <ul className="performance-budget" aria-label="This test uses">{budget.map(item => <li key={item}>{item}</li>)}</ul>
           </div>}
-        <p className="hint">Pause other downloads and torrent sharing first; new queued downloads wait while the test runs.</p>
+        <p className="hint">Pause downloads and torrent sharing first. New downloads wait until the test ends.</p>
         {folderChanged && <p role="status" className="extension-error">Save your new download folder before testing it.</p>}
         {(error || status?.error) && <p role="alert" className="extension-error">{error ?? status?.error}</p>}
         {note && <p role="status">{note}</p>}
@@ -152,9 +152,9 @@ export function PerformancePage({ settings, draft, onChange, view, onViewChange 
       </section>
       <section className="card rise d2" aria-labelledby="performance-auto-title">
         <div className="card-head"><h2 id="performance-auto-title">Automatic tuning</h2><p>Learns from your finished downloads. Works with or without a test.</p></div>
-        <label className="performance-toggle"><span>Use measured automatic tuning<small>Takes effect when you save settings; applying a calibration also turns it on. Connection counts you pick for a single download are left alone.</small></span><input className="switch" type="checkbox" checked={draft.performanceAuto ?? false} onChange={e => onChange({ performanceAuto: e.target.checked })} /></label>
+        <label className="performance-toggle"><span>Adjust connections automatically<small>Save to enable tuning. Applying a test result also turns it on. Per-download choices take priority.</small></span><input className="switch" type="checkbox" checked={draft.performanceAuto ?? false} onChange={e => onChange({ performanceAuto: e.target.checked })} /></label>
         {draft.performanceAuto && <p role="status" className="hint">{status?.appliedActive ? "An applicable calibration supplies a starting point. Each download still checks its server." : "No applicable calibration is active. Tuning uses normal defaults and qualifying download observations within your limits."}</p>}
-        <p className="performance-learned"><b className="mono">{status?.learnedHosts ?? 0}</b> saved server/count observations · <b className="mono">{status?.repeatableHosts ?? 0}</b> repeatable transfer profiles for the current engine, network and destination drive</p>
+        <p className="performance-learned"><b className="mono">{status?.learnedHosts ?? 0}</b> saved server observations · <b className="mono">{status?.repeatableHosts ?? 0}</b> matching transfer profiles</p>
         {status?.storageError && <p role="alert">{status.storageError}</p>}
         <details className="performance-more"><summary>How tuning works</summary>
           <p className="hint">Your connection and simultaneous-download limits remain ceilings. Healthy ranges drain naturally; verified bytes and resume checkpoints are preserved. Competing transfers, speed caps, resumes and mixed request-count runs do not train completion profiles. Final-tail samples do not choose request counts.</p>

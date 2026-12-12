@@ -33,16 +33,15 @@ import {
   Power,
   Puzzle,
   RotateCw,
-  Rss,
   Search,
   Settings,
   Settings2,
-  Share2,
   Sun,
   Trash2,
   X,
 } from "lucide-react";
 import "./App.css";
+import { changedSections, SettingsNav, type SettingsSection } from "./SettingsNav";
 import { PRESETS, accentColors, accentField, accentHex, accentSpot, distance, spotOf, type AccentSpot } from "./accent";
 import { INTERFACE_SCALES, useInterfaceScale } from "./interfaceScale";
 import { PageHead } from "./PageHead";
@@ -81,6 +80,8 @@ export type DownloadRecord = {
   handoffId?: string;
   handoffCommitted?: boolean;
   handoffDisposition?: string;
+  browserDelivery?: boolean;
+  browserDeliveryState?: string;
   finalizingPhase?: string | null;
   securityScanMs?: number | null;
   tcpConnections?: number;
@@ -266,19 +267,6 @@ const statusSections: [string, DownloadStatus[]][] = [
 type ListEntry =
   | { kind: "section"; id: string; title: string; count: number; note: string; tone: "live" | "failed" | "idle"; queue?: QueueRecord }
   | { kind: "row"; item: DownloadRecord };
-
-const settingsSections = [
-  ["general", "General", Settings2],
-  ["downloads", "Downloads", Download],
-  ["performance", "Performance", Activity],
-  ["queues", "Queues", CalendarClock],
-  ["automation", "Automation", Rss],
-  ["categories", "File categories", FolderOpen],
-  ["torrents", "Torrents", Share2],
-  ["browser", "Browser", Globe],
-  ["privacy", "Privacy", Monitor],
-] as const;
-type SettingsSection = (typeof settingsSections)[number][0];
 
 const connectionChoices = [0, 1, 2, 4, 8, 16, 32];
 
@@ -636,6 +624,7 @@ function App() {
   const [performanceView, setPerformanceView] = useState<PerformanceView>("calibration");
   // Unsaved settings are kept as changes on top of what is saved, so they outlive a visit to the downloads.
   const [edits, setEdits] = useState<Partial<DownloadSettings>>({});
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "done">("idle");
   const [organizing, setOrganizing] = useState<"sort" | "flatten" | null>(null);
   const saveTimer = useRef(0);
@@ -991,9 +980,11 @@ function App() {
   }
 
   async function saveSettings() {
-    if (!draft || !unsaved || organizing || savingSettings.current) return;
+    if (!draft || !unsaved || busy || organizing || savingSettings.current) return;
+    clearTimeout(saveTimer.current);
     savingSettings.current = draft;
     setBusy(true);
+    setSaveError(null);
     setSaveState("saving");
     setMessage(null);
     try {
@@ -1008,7 +999,7 @@ function App() {
       clearTimeout(saveTimer.current);
       saveTimer.current = window.setTimeout(() => setSaveState("idle"), 1300);
     } catch (error) {
-      setMessage(String(error));
+      setSaveError(String(error));
       setSaveState("idle");
     } finally {
       savingSettings.current = null;
@@ -1019,6 +1010,7 @@ function App() {
   // A change back to what is saved is dropped; kept, it would undo a value that is saved from elsewhere later.
   function editSettings(change: Partial<DownloadSettings>) {
     if (!settings) return;
+    if (!savingSettings.current) { setSaveState("idle"); setSaveError(null); }
     setEdits((current) => {
       if (savingSettings.current) return { ...current, ...change };
       const changed = Object.entries({ ...current, ...change }).filter(([key, value]) => differ(value, settings[key as keyof DownloadSettings]));
@@ -1074,7 +1066,7 @@ function App() {
   // The bar keeps its last message while it slides away, so it never reads "0 unsaved changes".
   if (unsaved) savedBar.current = { done: false, text: `${unsaved} unsaved ${unsaved === 1 ? "change" : "changes"}` };
   else if (saveState === "done") savedBar.current = { done: true, text: "Settings saved" };
-  const barShown = inSettings && settingsSection !== "privacy" && !(settingsSection === "performance" && performanceView === "diagnostics") && (unsaved > 0 || saveState !== "idle");
+  const barShown = inSettings && (unsaved > 0 || saveState !== "idle");
 
   const shown = (id: string) => !inSettings && activeFilter === id;
   const tabClass = (id: string) => (shown(id) ? "rail-tab active" : "rail-tab");
@@ -1114,7 +1106,7 @@ function App() {
   if (recovery) return <main className="app-shell" style={{ padding: 32 }}><h1>Recover saved downloads</h1><p role="alert">{recovery.error}</p><p>Your files and broken state were preserved. Restore a validated previous snapshot, or open the private state folder to export the broken files for repair.</p>{recovery.files.map(file => <p key={file.name}>{file.name} <button disabled={!file.backupAvailable} onClick={() => void invoke("restore_state_backup", { name: file.name }).catch(e => setMessage(String(e)))}>Restore last valid state</button></p>)}<button onClick={() => void invoke("open_recovery_files").catch(e => setMessage(String(e)))}>Open preserved files</button><button onClick={() => void invoke("restart_app").catch(e => setMessage(String(e)))}>Retry startup</button>{message && <p role="alert">{message}</p>}</main>;
 
   return (
-    <div className="app-shell">
+    <div className={inSettings ? "app-shell settings-open" : "app-shell"}>
       <AnalyticsPrompt settings={settings} onChoice={chooseAnalytics} />
       <header className="top-rail">
         <div className="rail-main">
@@ -1129,7 +1121,7 @@ function App() {
               <input
                 value={url}
                 onChange={(event) => setUrl(event.target.value)}
-                placeholder="Paste an HTTP, FTP, FTPES, SFTP, or magnet link"
+                placeholder={inSettings ? "Paste a link" : "Paste an HTTP, FTP, FTPES, SFTP, or magnet link"}
                 aria-label="Link to download"
                 type="url"
               />
@@ -1198,111 +1190,71 @@ function App() {
           </section>
         )}
 
-        <div className="rail-tabs" data-mode={inSettings ? "settings" : "downloads"} ref={glide.strip}>
-          {inSettings ? (
-            <>
-              <button className="back-chip" onClick={() => setShowSettings(false)}>
-                <ArrowLeft size={16} /> Downloads
+        {inSettings ? (
+          <div className="rail-tabs settings-nav" data-mode="settings" ref={glide.strip}>
+            <SettingsNav current={settingsSection} onSelect={setSettingsSection} edits={edits} onBack={() => setShowSettings(false)} />
+            <span className="tab-glide" ref={glide.bar} aria-hidden="true" />
+          </div>
+        ) : (
+          <div className="rail-tabs" data-mode="downloads" ref={glide.strip}>
+            <nav className="view-tabs" aria-label="Views">
+              <button className={tabClass("all")} onClick={() => show("all")}>
+                All downloads <span className="count">{downloads.length}</span>
+              </button>
+              <button className={tabClass("active")} onClick={() => show("active")}>
+                Active <span className="count">{overview.active + overview.queued}</span>
+              </button>
+              <button className={tabClass("completed")} onClick={() => show("completed")}>
+                Completed <span className="count">{overview.completed}</span>
+              </button>
+              <button className={tabClass("failed")} onClick={() => show("failed")}>
+                Failed <span className={overview.failed ? "count alert" : "count"}>{overview.failed}</span>
               </button>
               <span className="rail-divider" aria-hidden="true" />
-              <div
-                className="view-tabs"
-                role="tablist"
-                aria-label="Settings sections"
-                onKeyDown={(event) => {
-                  // Arrow keys, Home and End move between sections, as in any tab strip.
-                  const ids = settingsSections.map(([id]) => id);
-                  const at = ids.indexOf(settingsSection);
-                  const step = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: ids.length - 1 }[event.key];
-                  if (step === undefined) return;
-                  event.preventDefault();
-                  const next = ids[(step + ids.length) % ids.length];
-                  setSettingsSection(next);
-                  document.getElementById("settings-tab-" + next)?.focus();
-                }}
-              >
-                {settingsSections.map(([id, label, Icon]) => (
-                  <button
-                    key={id}
-                    role="tab"
-                    className="rail-tab"
-                    id={"settings-tab-" + id}
-                    aria-selected={settingsSection === id}
-                    aria-controls="settings-panel"
-                    tabIndex={settingsSection === id ? 0 : -1}
-                    onClick={() => setSettingsSection(id)}
-                  >
-                    <Icon size={16} />
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <span className={unsaved ? "save-state dirty" : "save-state"} role="status">
-                <i aria-hidden="true" />
-                {unsaved ? savedBar.current.text : "All changes saved"}
-              </span>
-            </>
-          ) : (
-            <>
-              <nav className="view-tabs" aria-label="Views">
-                <button className={tabClass("all")} onClick={() => show("all")}>
-                  All downloads <span className="count">{downloads.length}</span>
-                </button>
-                <button className={tabClass("active")} onClick={() => show("active")}>
-                  Active <span className="count">{overview.active + overview.queued}</span>
-                </button>
-                <button className={tabClass("completed")} onClick={() => show("completed")}>
-                  Completed <span className="count">{overview.completed}</span>
-                </button>
-                <button className={tabClass("failed")} onClick={() => show("failed")}>
-                  Failed <span className={overview.failed ? "count alert" : "count"}>{overview.failed}</span>
-                </button>
-                <span className="rail-divider" aria-hidden="true" />
-                <button className={tabClass("torrents")} onClick={() => show("torrents")}>
-                  Torrents <span className="count">{torrentCount}</span>
-                </button>
-                <button className={tabClass("seeding")} onClick={() => show("seeding")}>
-                  Seeding <span className="count">{overview.seeding}</span>
-                </button>
-                <button className={tabClass("paused")} onClick={() => show("paused")}>Paused</button>
-              </nav>
+              <button className={tabClass("torrents")} onClick={() => show("torrents")}>
+                Torrents <span className="count">{torrentCount}</span>
+              </button>
+              <button className={tabClass("seeding")} onClick={() => show("seeding")}>
+                Seeding <span className="count">{overview.seeding}</span>
+              </button>
+              <button className={tabClass("paused")} onClick={() => show("paused")}>Paused</button>
+            </nav>
 
-              <nav className="queue-pills" aria-label="Queues">
-                <span className="overline">Queues</span>
-                {queues.map((queue) => {
-                  const items = downloads.filter((item) => item.queue === queue.name);
-                  const id = "queue:" + queue.name;
-                  return (
-                    <button
-                      key={queue.name}
-                      className={shown(id) ? "queue-pill active" : "queue-pill"}
-                      onClick={() => show(shown(id) ? "all" : id)}
-                      title={queueWaitNote(queue) || undefined}
-                    >
-                      {queue.paused ? (
-                        <Pause size={12} />
-                      ) : (
-                        <span className={items.some((item) => runningStatuses.has(item.status)) ? "queue-dot live" : "queue-dot"} />
-                      )}
-                      {queue.name}
-                      {queue.paused && <small>paused</small>}
-                      <span className="count">{items.length}</span>
-                    </button>
-                  );
-                })}
-                <button
-                  className="icon-button small"
-                  onClick={() => openSettings("queues")}
-                  title="Add or manage queues"
-                  aria-label="Add or manage queues"
-                >
-                  <Plus size={16} />
-                </button>
-              </nav>
-            </>
-          )}
-          <span className="tab-glide" ref={glide.bar} aria-hidden="true" />
-        </div>
+            <nav className="queue-pills" aria-label="Queues">
+              <span className="overline">Queues</span>
+              {queues.map((queue) => {
+                const items = downloads.filter((item) => item.queue === queue.name);
+                const id = "queue:" + queue.name;
+                return (
+                  <button
+                    key={queue.name}
+                    className={shown(id) ? "queue-pill active" : "queue-pill"}
+                    onClick={() => show(shown(id) ? "all" : id)}
+                    title={queueWaitNote(queue) || undefined}
+                  >
+                    {queue.paused ? (
+                      <Pause size={12} />
+                    ) : (
+                      <span className={items.some((item) => runningStatuses.has(item.status)) ? "queue-dot live" : "queue-dot"} />
+                    )}
+                    {queue.name}
+                    {queue.paused && <small>paused</small>}
+                    <span className="count">{items.length}</span>
+                  </button>
+                );
+              })}
+              <button
+                className="icon-button small"
+                onClick={() => openSettings("queues")}
+                title="Add or manage queues"
+                aria-label="Add or manage queues"
+              >
+                <Plus size={16} />
+              </button>
+            </nav>
+            <span className="tab-glide" ref={glide.bar} aria-hidden="true" />
+          </div>
+        )}
       </header>
 
       <main className={inSettings ? "content" : "content transfers"} ref={content}>
@@ -1323,6 +1275,7 @@ function App() {
             onOrganizing={setOrganizing}
             onChange={editSettings}
             onSave={() => void saveSettings()}
+            onCheckUpdate={() => void invoke("check_for_update").catch(error => setUpdate({ state: "failed", message: String(error) }))}
             onRestart={() => void invoke("restart_app").catch((error) => setMessage(String(error)))}
             onAppearance={applySettings}
             onAnalytics={chooseAnalytics}
@@ -1406,17 +1359,25 @@ function App() {
         {!inSettings && torrentSelected && <TorrentInspector key={torrentSelected.id} item={torrentSelected} onClose={() => setSelectedTorrent(null)} command={command} onError={setMessage} />}
       </main>
 
+      {inSettings && unsaved > 0 && saveError && (
+        <div className="toast settings-error" role="alert">
+          <CircleX size={18} />
+          <span><strong>Settings weren’t saved.</strong> {saveError}</span>
+          <button type="button" className="icon-button" aria-label="Dismiss save error" onClick={() => setSaveError(null)}><X size={16} /></button>
+        </div>
+      )}
       <div className={barShown ? "save-dock shown" : "save-dock"} role="region" aria-label="Unsaved settings" inert={!barShown}>
         <span>
           {savedBar.current.done ? <Check size={18} /> : <i aria-hidden="true" />}
-          {savedBar.current.text}
+          <span role="status">{savedBar.current.text}</span>
+          {unsaved > 0 && <small>{changedSections(edits).map(([, label]) => label).join(", ")}</small>}
         </span>
         {!savedBar.current.done && (
           <>
-            <button type="button" className="ghost-button" disabled={busy || organizing !== null} onClick={() => setEdits({})}>
+            <button type="button" className="ghost-button" disabled={busy || organizing !== null} onClick={() => { setEdits({}); setSaveState("idle"); setSaveError(null); }}>
               Discard
             </button>
-            <button className="primary-button" form="settings-form" disabled={busy || organizing !== null} title="Save settings (Ctrl+S)" aria-keyshortcuts="Control+S">
+            <button type="submit" className="primary-button" form="settings-form" disabled={busy || organizing !== null} title="Save all pending settings (Ctrl+S)" aria-keyshortcuts="Control+S">
               {saveState === "saving" ? "Saving…" : "Save settings"}
             </button>
           </>
@@ -1830,7 +1791,9 @@ function DownloadRow({
   const count = (state: PartState) => state==="receiving" ? live.receiving : state==="connecting" ? live.connecting : parts.filter((part) => part.state === state).length;
   const requested = item.requestedConnections ?? item.connections;
   const summary =
-    item.status === "completed"
+    item.browserDelivery
+      ? "Via browser"
+      : item.status === "completed"
       ? (item.plannedRanges??item.connections) > 1
         ? `Completed ${item.plannedRanges??item.connections} sections`
         : "Single connection"
@@ -1947,8 +1910,8 @@ function DownloadRow({
         <div className="col-speed">
           {running && <span className="mono">{formatSpeed(item.speedBps)}</span>}
           {item.status === "downloading" && (
-            <small title={`${item.plannedRanges ?? parts.length} byte sections queued; requested up to ${requested} connections`}>
-              {live.receiving + live.connecting} of {item.connections} connections
+            <small title={item.browserDelivery ? "Downloading in your browser; Fetchrail will adopt it when complete" : `${item.plannedRanges ?? parts.length} byte sections queued; requested up to ${requested} connections`}>
+              {item.browserDelivery ? "Via browser" : `${live.receiving + live.connecting} of ${item.connections} connections`}
             </small>
           )}
           {item.status === "merging" && <small>{item.finalizingPhase === "security_scan" ? "Security scan" : "Disk write"}</small>}
@@ -1996,7 +1959,7 @@ function DownloadRow({
             <Ellipsis size={16} />
           </button>
           <div className="menu" popover="auto" id={menuId} style={{ positionAnchor: anchor }}>
-            {!provisional && ["paused", "failed"].includes(item.status) && <button popoverTarget={menuId} popoverTargetAction="hide" onClick={() => { setSourceDraft(""); setReuseVerifiedParts(false); setEditingSource(true); }}>Update download link…</button>}
+            {!provisional && !item.browserDelivery && ["paused", "failed"].includes(item.status) && <button popoverTarget={menuId} popoverTargetAction="hide" onClick={() => { setSourceDraft(""); setReuseVerifiedParts(false); setEditingSource(true); }}>Update download link…</button>}
             {item.status === "completed" && !item.torrent && item.fileName.toLowerCase().endsWith(".zip") && (
               <button popoverTarget={menuId} popoverTargetAction="hide"
                 disabled={["extracting", "complete"].includes(item.archiveExtraction?.state ?? "")}
@@ -2454,6 +2417,7 @@ function SettingsPage({
   onChange,
   onSave,
   onRestart,
+  onCheckUpdate,
   onAppearance,
   onAnalytics,
   onCreateQueue,
@@ -2480,6 +2444,7 @@ function SettingsPage({
   onChange: (change: Partial<DownloadSettings>) => void;
   onSave: () => void;
   onRestart: () => void;
+  onCheckUpdate: () => void;
   onAppearance: (look: Partial<Appearance>) => Promise<void>;
   onAnalytics: (enabled: boolean) => Promise<void>;
   onCreateQueue: (name: string) => Promise<boolean>;
@@ -2554,6 +2519,7 @@ function SettingsPage({
   async function openExtension(where: "chrome-store" | "firefox-store" | "chromium" | "firefox") {
     setOpeningExtension(true);
     setExtensionError(null);
+    setIntegrationNote(null);
     try {
       if (where === "chrome-store") await invoke("open_browser_extension_store", { browser: "chromium" });
       else if (where === "firefox-store") await invoke("open_browser_extension_store", { browser: "firefox" });
@@ -2576,11 +2542,13 @@ function SettingsPage({
       id="settings-form"
       onSubmit={(event) => {
         event.preventDefault();
-        onSave();
+        // Only the external Save button and Ctrl+S may commit the shared draft.
+        const submitter = (event.nativeEvent as SubmitEvent).submitter;
+        if (!submitter || submitter.getAttribute("form") === "settings-form") onSave();
       }}
     >
       {/* Keyed by section, so each one rises in when it is opened. */}
-      <div className="settings-panel" id="settings-panel" role="tabpanel" aria-labelledby={"settings-tab-" + section} key={section}>
+      <div className="settings-panel" id="settings-panel" tabIndex={0} role="tabpanel" aria-labelledby={"settings-tab-" + section} key={section}>
         {section === "performance" && <PerformancePage settings={settings} draft={draft} onChange={onChange} view={performanceView} onViewChange={onPerformanceView} />}
         {section === "privacy" && <PrivacySettings settings={settings} onChoice={onAnalytics} />}
         {section === "general" && (
@@ -2625,15 +2593,15 @@ function SettingsPage({
               <div className="card-stack minor">
                 <section className="card rise d2" aria-labelledby="background-settings-title">
                   <div className="card-head">
-                    <h2 id="background-settings-title">Background behavior</h2>
-                    <p>Keep scheduled downloads available with less interruption.</p>
+                    <h2 id="background-settings-title">Startup and updates</h2>
+                    <p>Save changes to apply these preferences.</p>
                   </div>
                   <div className="rows">
                     <label>
                       <span className="tile" aria-hidden="true"><Power size={18} /></span>
                       <span className="grow">
                         <strong>Launch when you sign in</strong>
-                        <small>{capabilities?.startup.reason ?? "Checking desktop startup support…"}</small>
+                        <small>{capabilities?.startup.available ? "Keep scheduled downloads available after a restart." : capabilities?.startup.reason ?? "Checking startup support…"}</small>
                       </span>
                       <input
                         className="switch"
@@ -2660,7 +2628,7 @@ function SettingsPage({
                       <span className="tile" aria-hidden="true"><ClipboardPaste size={18} /></span>
                       <span className="grow">
                         <strong>Suggest links copied to clipboard</strong>
-                        <small>Off by default. Only checks for download links and asks before adding. Never saves or uploads clipboard history. Linux requires wl-paste (Wayland) or xclip (X11).</small>
+                        <small>Review links before adding. Clipboard history stays private and isn’t saved.{capabilities?.os === "linux" && " Requires wl-paste (Wayland) or xclip (X11)."}</small>
                       </span>
                       <input
                         className="switch"
@@ -2702,7 +2670,7 @@ function SettingsPage({
                         type="button"
                         className="secondary-button"
                         disabled={["unmanaged", "checking", "downloading"].includes(update.state)}
-                        onClick={() => void invoke("check_for_update")}
+                        onClick={onCheckUpdate}
                       >
                         <RotateCw size={16} className={update.state === "checking" ? "spin" : undefined} /> Check for updates
                       </button>
@@ -2717,14 +2685,86 @@ function SettingsPage({
         {section === "downloads" && (
           <section aria-labelledby="download-settings-title">
             <PageHead id="download-settings-title" icon={Download} title="Downloads">
-              Where files land and how many connections Fetchrail opens.
+              Choose where files go and how much bandwidth to use. Save to apply changes.
             </PageHead>
-            <div className="board">
+            <div className="board download-options">
               <div className="card-stack major">
+                <section className="card rise d2" aria-labelledby="file-settings-title">
+                  <div className="card-head">
+                    <h2 id="file-settings-title">Files</h2>
+                    <p>Choose a folder for new downloads and what happens when you remove a download.</p>
+                  </div>
+                  <label>
+                    Default download folder
+                    <div className="path-input">
+                      <input
+                        value={draft.defaultDownloadDir}
+                        onChange={(e) => onChange({ defaultDownloadDir: e.target.value })}
+                      />
+                      <button type="button" className="secondary-button" onClick={chooseDefaultDirectory}>
+                        <FolderOpen size={16} /> Browse
+                      </button>
+                    </div>
+                  </label>
+                  <fieldset className="choice-field">
+                    <legend>
+                      Removing a download from the list
+                      <small>
+                        {draft.deleteFilesOnRemove == null
+                          ? "Asks what to do with its file"
+                          : draft.deleteFilesOnRemove
+                            ? "Deletes its file too, without asking"
+                            : "Leaves its file on disk, without asking"}
+                      </small>
+                    </legend>
+                    <div className="choices">
+                      {([[null, "Ask each time"], [false, "Keep the file"], [true, "Delete the file"]] as const).map(([choice, label]) => (
+                        <label key={label} className="choice">
+                          <input
+                            type="radio"
+                            name="remove-files"
+                            checked={(draft.deleteFilesOnRemove ?? null) === choice}
+                            onChange={() => onChange({ deleteFilesOnRemove: choice })}
+                          />
+                          {label}
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                  <label className="switch-label">
+                    <span>
+                      <strong>Automatically extract new ZIP downloads</strong>
+                      <small>Keep the original ZIP and extract new downloads into separate folders. Unsafe paths and oversized extractions are blocked.</small>
+                    </span>
+                    <input className="switch" type="checkbox" checked={draft.autoExtractZip === true} onChange={event => onChange({ autoExtractZip: event.target.checked })} />
+                  </label>
+                  {capabilities?.os === "windows" && (
+                    <div className="windows-check">
+                      <div className="windows-check-row">
+                        <label className="check">
+                          <input
+                            type="checkbox"
+                            checked={draft.windowsAttachmentCheck !== false}
+                            onChange={(event) => onChange({ windowsAttachmentCheck: event.target.checked })}
+                          />
+                          Check downloads with Windows security (recommended)
+                        </label>
+                        <details className="windows-check-info">
+                          <summary aria-label="About Windows download security checks" title="About Windows download security checks"><Info size={16} /></summary>
+                          <p>Windows can run antivirus and attachment-policy checks before saving. Large files can take longer and there is no fixed maximum. Turning this off skips Windows attachment approval. SHA-256 and Internet-origin marking stay on, and Defender real-time protection is unchanged.</p>
+                        </details>
+                      </div>
+                      {draft.windowsAttachmentCheck === false && (
+                        <p className="windows-check-warning" role="alert">Windows will no longer be asked to approve downloaded files before Fetchrail completes them. Unsafe files may reach your downloads folder.</p>
+                      )}
+                    </div>
+                  )}
+                </section>
+
                 <section className="card rise d1" aria-labelledby="connection-settings-title">
                   <div className="card-head">
                     <h2 id="connection-settings-title">Connections</h2>
-                    <p>Each file is split into parts that download side by side, then join into one file.</p>
+                    <p>Set how many files and parts can download at once.</p>
                   </div>
                   <div className="setting-grid">
                     <Stepper
@@ -2765,85 +2805,13 @@ function SettingsPage({
                     <p className="hint">A server that cannot send parts of a file gets a single connection.</p>
                   </div>
                 </section>
-
-                <section className="card rise d2" aria-labelledby="file-settings-title">
-                  <div className="card-head">
-                    <h2 id="file-settings-title">Files</h2>
-                    <p>Where new downloads are saved, and what happens to a file when you remove its download.</p>
-                  </div>
-                  <label>
-                    Default download folder
-                    <div className="path-input">
-                      <input
-                        value={draft.defaultDownloadDir}
-                        onChange={(e) => onChange({ defaultDownloadDir: e.target.value })}
-                      />
-                      <button type="button" className="secondary-button" onClick={chooseDefaultDirectory}>
-                        <FolderOpen size={16} /> Browse
-                      </button>
-                    </div>
-                  </label>
-                  <fieldset className="choice-field">
-                    <legend>
-                      Removing a download from the list
-                      <small>
-                        {draft.deleteFilesOnRemove == null
-                          ? "Asks what to do with its file"
-                          : draft.deleteFilesOnRemove
-                            ? "Deletes its file too, without asking"
-                            : "Leaves its file on disk, without asking"}
-                      </small>
-                    </legend>
-                    <div className="choices">
-                      {([[null, "Ask each time"], [false, "Keep the file"], [true, "Delete the file"]] as const).map(([choice, label]) => (
-                        <label key={label} className="choice">
-                          <input
-                            type="radio"
-                            name="remove-files"
-                            checked={(draft.deleteFilesOnRemove ?? null) === choice}
-                            onChange={() => onChange({ deleteFilesOnRemove: choice })}
-                          />
-                          {label}
-                        </label>
-                      ))}
-                    </div>
-                  </fieldset>
-                  <label className="switch-label" style={{ marginTop: 12 }}>
-                    <span>
-                      <strong>Automatically extract new ZIP downloads</strong>
-                      <small>Off by default. Only future completed ZIP files; keeps each original archive and creates a separate folder. Files with unsafe paths or excessive expansion are rejected.</small>
-                    </span>
-                    <input className="switch" type="checkbox" checked={draft.autoExtractZip === true} onChange={event => onChange({ autoExtractZip: event.target.checked })} />
-                  </label>
-                  {capabilities?.os === "windows" && (
-                    <div className="windows-check">
-                      <div className="windows-check-row">
-                        <label className="check">
-                          <input
-                            type="checkbox"
-                            checked={draft.windowsAttachmentCheck !== false}
-                            onChange={(event) => onChange({ windowsAttachmentCheck: event.target.checked })}
-                          />
-                          Check downloads with Windows security (recommended)
-                        </label>
-                        <details className="windows-check-info">
-                          <summary aria-label="About Windows download security checks" title="About Windows download security checks"><Info size={16} /></summary>
-                          <p>Windows can run antivirus and attachment-policy checks before saving. On this computer, ~20 GB files took 14–25 seconds to finalize in tests, including verification and publishing. Checks may take longer; there is no fixed maximum. Turning this off skips Windows attachment approval. SHA-256 and Internet-origin marking stay on, and Defender real-time protection is unchanged.</p>
-                        </details>
-                      </div>
-                      {draft.windowsAttachmentCheck === false && (
-                        <p className="windows-check-warning" role="alert">Windows will no longer be asked to approve downloaded files before Fetchrail completes them. Unsafe files may reach your downloads folder.</p>
-                      )}
-                    </div>
-                  )}
-                </section>
               </div>
 
               <section className="card minor rise d2" aria-labelledby="limit-settings-title">
                 <div className="card-head split tight">
                   <div>
                     <h2 id="limit-settings-title">Speed limit</h2>
-                    <p>Shared by every file and connection; applies when saved.</p>
+                    <p>One limit shared by all downloads.</p>
                   </div>
                   <strong className="limit-readout mono">{draft.speedLimitBps > 0 ? formatSpeed(draft.speedLimitBps) : "Unlimited"}</strong>
                 </div>
@@ -2870,14 +2838,14 @@ function SettingsPage({
               <section className="card minor rise d3" aria-labelledby="network-settings-title">
                 <div className="card-head">
                   <h2 id="network-settings-title">Network routing</h2>
-                  <p>Control requests to individual websites and optional desktop HTTP proxy routing.</p>
+                  <p>Limit requests per website or route HTTP and HTTPS downloads through a proxy.</p>
                 </div>
                 <label>
                   Maximum simultaneous HTTP requests per website
                   <input type="number" min={1} max={32} step={1}
                     value={draft.maxRequestsPerOrigin}
                     onChange={event => onChange({ maxRequestsPerOrigin: Number(event.target.value) })} />
-                  <small>1–32. Applies immediately across downloads. Servers' Retry-After limits remain in effect.</small>
+                  <small>Choose 1–32. After saving, the limit applies across all downloads. Server limits still apply.</small>
                 </label>
                 <div className="setting-grid">
                   <label>
@@ -2889,22 +2857,25 @@ function SettingsPage({
                       <option value="socks5">SOCKS5 (remote DNS)</option>
                     </select>
                   </label>
-                  <label>
-                    Proxy host
-                    <input type="text" spellCheck={false} autoComplete="off" placeholder="proxy.example.com"
-                      disabled={!draft.networkProxy || draft.networkProxy.mode === "none"}
-                      value={draft.networkProxy?.host ?? ""}
-                      onChange={event => onChange({ networkProxy: { ...(draft.networkProxy ?? { mode: "none", port: 0 }), host: event.target.value } })} />
-                  </label>
-                  <label>
-                    Proxy port
-                    <input type="number" min={1} max={65535} step={1}
-                      disabled={!draft.networkProxy || draft.networkProxy.mode === "none"}
-                      value={draft.networkProxy?.port ?? 0}
-                      onChange={event => onChange({ networkProxy: { ...(draft.networkProxy ?? { mode: "none", host: "" }), port: Number(event.target.value) } })} />
-                  </label>
+                  {draft.networkProxy && draft.networkProxy.mode !== "none" && <>
+                    <label>
+                      Proxy host
+                      <input type="text" spellCheck={false} autoComplete="off" placeholder="proxy.example.com"
+                        value={draft.networkProxy?.host ?? ""}
+                        onChange={event => onChange({ networkProxy: { ...(draft.networkProxy ?? { mode: "none", port: 0 }), host: event.target.value } })} />
+                    </label>
+                    <label>
+                      Proxy port
+                      <input type="number" min={1} max={65535} step={1}
+                        value={draft.networkProxy?.port ?? 0}
+                        onChange={event => onChange({ networkProxy: { ...(draft.networkProxy ?? { mode: "none", host: "" }), port: Number(event.target.value) } })} />
+                    </label>
+                  </>}
                 </div>
-                <p className="hint">Proxy changes take effect only after a complete application restart; until then, downloads still use the previously active network route. No automatic direct fallback occurs when a selected proxy fails. Authenticated proxies are not supported. FTP/SFTP and torrents have separate transport/proxy settings; this is not a VPN kill switch.</p>
+                <p className="hint">Restart Fetchrail after saving a proxy change. Until then, the current route stays active.</p>
+                <details className="settings-more"><summary>Proxy limits and other protocols</summary>
+                  <p>A failed proxy stops the request. Fetchrail won’t retry it directly. Proxy authentication is unavailable here. FTP, SFTP and torrents use separate settings. This does not block all traffic outside a VPN.</p>
+                </details>
               </section>
             </div>
           </section>
@@ -2938,7 +2909,7 @@ function SettingsPage({
                 </div>
               }
             >
-              Schedules start and stop a queue's transfers automatically, in your local time, while Fetchrail runs.
+              Schedules use local time and run while Fetchrail is open. Queue actions take effect immediately.
             </PageHead>
             <section className="card rise d1" aria-label="Queue schedules">
               <div>
@@ -3004,7 +2975,7 @@ function SettingsPage({
         {section === "categories" && (
           <section aria-labelledby="category-settings-title">
             <PageHead id="category-settings-title" icon={FolderOpen} title="File categories">
-              Sort downloads into folders by their file ending, and tidy up files you already have.
+              Save rules for new downloads. Moving existing files is a separate action.
             </PageHead>
             <div className="card-stack">
               <section className="card rise d1" aria-labelledby="category-rules-title">
@@ -3013,8 +2984,7 @@ function SettingsPage({
                   <div>
                     <h2 id="category-rules-title">Rules</h2>
                     <p>
-                      A file goes to the first category that lists its ending. A folder name is a folder inside your default
-                      download folder; a full path is used as it is.
+                      The first matching file extension wins. Enter a subfolder name or a full path.
                     </p>
                   </div>
                   <label className="switch-label sort-switch">
@@ -3079,6 +3049,13 @@ function SettingsPage({
                   >
                     <Plus size={16} /> Add category
                   </button>
+                </div>
+              </section>
+              <section className="card" aria-labelledby="existing-files-title">
+                <div className="card-head"><h2 id="existing-files-title">Existing files</h2>
+                  <p>These actions move files immediately using your saved rules.</p>
+                </div>
+                <div className="extension-actions">
                   <button type="button" className="secondary-button" disabled={busy || organizing !== null || folderSettingsChanged} onClick={() => void organizeExisting("sort")}>
                     <FolderOpen size={16} /> {organizing === "sort" ? "Organizing…" : "Organize existing files"}
                   </button>
@@ -3100,19 +3077,13 @@ function SettingsPage({
         {section === "browser" && (
           <section aria-labelledby="extension-settings-title">
             <PageHead id="extension-settings-title" icon={Globe} title="Browser companion">
-              Sends downloads from your browser to Fetchrail.
+              Send downloads to the desktop app. You control access in the extension.
             </PageHead>
-            <div className="board">
-              <section className="card major rise d1" aria-labelledby="companion-store-title">
-                <span className="overline">Recommended</span>
+            <div className="browser-setup">
+              <section className="card rise d1" aria-labelledby="companion-store-title">
                 <div className="card-head">
-                  <h2 id="companion-store-title">
-                    {companions.length > 1 ? "Install from your browser's store" : family === "firefox" ? "Install from Firefox Add-ons" : "Install from the Chrome Web Store"}
-                  </h2>
-                  <p>
-                    {defaultBrowser && companions.length === 1 ? "Chosen for your default browser. " : ""}Get the official companion; your browser installs
-                    approved updates by itself.
-                  </p>
+                  <h2 id="companion-store-title">Install the extension</h2>
+                  <p>Your browser handles updates when you install from its store.</p>
                 </div>
                 {defaultBrowser !== undefined && (
                   <div className="store-choices">
@@ -3131,45 +3102,50 @@ function SettingsPage({
                   </div>
                 )}
                 <div className="store-foot">
-                  <p className="hint">If you loaded the unpacked companion before, disable it when installing the store version to avoid duplicate download capture.</p>
+                  <p className="hint">Already using a manual copy? Disable it before installing another copy.</p>
                   <button type="button" className="ghost-button" aria-expanded={otherBrowsers} onClick={() => setOtherBrowsers(!otherBrowsers)}>
-                    {otherBrowsers ? "Show only my browser" : "Using another browser?"}
+                    {otherBrowsers ? "Show one browser" : "Using another browser?"}
                   </button>
                 </div>
+                <details className="settings-more">
+                  <summary>Manual installation without a store</summary>
+                  {defaultBrowser !== undefined &&
+                    companions.map((browser) => (
+                      <div key={browser} className="manual-browser">
+                        {companions.length > 1 && <strong className="manual-title">{browser === "firefox" ? "Firefox" : "Chrome and Chromium browsers"}</strong>}
+                        <ol className="steps">
+                          <li>
+                            <span className="mono" aria-hidden="true">1</span>
+                            <strong>{browser === "firefox" ? "Open the Firefox folder" : "Open the extension folder"}</strong>
+                            <button type="button" className="secondary-button" disabled={openingExtension} onClick={() => void openExtension(browser)}>
+                              <FolderOpen size={16} /> {browser === "firefox" ? "Firefox folder" : "Open extension folder"}
+                            </button>
+                          </li>
+                          <li>
+                            <span className="mono" aria-hidden="true">2</span>
+                            <strong>{browser === "firefox" ? "In Firefox, open about:debugging and choose This Firefox" : "In Chrome or another Chromium browser, enable Developer mode"}</strong>
+                          </li>
+                          <li>
+                            <span className="mono" aria-hidden="true">3</span>
+                            <strong>{browser === "firefox" ? "Choose Load Temporary Add-on and select manifest.json in this folder" : "Choose Load unpacked and select this folder"}</strong>
+                          </li>
+                        </ol>
+                      </div>
+                    ))}
+                  <p className="hint">
+                    Unpacked companions follow the version bundled with Fetchrail after their panels close.
+                    {companions.includes("firefox") ? " Firefox removes a temporary add-on when it restarts; the store version stays installed." : ""}
+                  </p>
+                </details>
               </section>
 
-              <section className="card minor rise d2" aria-labelledby="companion-manual-title">
+              <section className="card browser-permission rise d2" aria-labelledby="companion-permissions">
+                <Globe size={30} aria-hidden="true" />
                 <div className="card-head">
-                  <h2 id="companion-manual-title">Manual installation</h2>
-                  <p>Load the copy bundled with Fetchrail yourself, for a browser without store access.</p>
+                  <h2 id="companion-permissions">Optional website access</h2>
+                  <p>For files created on a page or behind a sign-in, open the extension and choose <strong>Options → Use my browser session</strong>. This requests access to all websites and can send sign-in cookies for a download to this app.</p>
+                  <p>You can still paste direct links without this access. Manage website permissions in your browser.</p>
                 </div>
-                {defaultBrowser !== undefined &&
-                  companions.map((browser) => (
-                    <div key={browser} className="manual-browser">
-                      {companions.length > 1 && <strong className="manual-title">{browser === "firefox" ? "Firefox" : "Chrome and Chromium browsers"}</strong>}
-                      <ol className="steps">
-                        <li>
-                          <span className="mono" aria-hidden="true">1</span>
-                          <strong>{browser === "firefox" ? "Open the Firefox folder" : "Open the extension folder"}</strong>
-                          <button type="button" className="secondary-button" disabled={openingExtension} onClick={() => void openExtension(browser)}>
-                            <FolderOpen size={16} /> {browser === "firefox" ? "Firefox folder" : "Open extension folder"}
-                          </button>
-                        </li>
-                        <li>
-                          <span className="mono" aria-hidden="true">2</span>
-                          <strong>{browser === "firefox" ? "In Firefox, open about:debugging and choose This Firefox" : "In Chrome or another Chromium browser, enable Developer mode"}</strong>
-                        </li>
-                        <li>
-                          <span className="mono" aria-hidden="true">3</span>
-                          <strong>{browser === "firefox" ? "Choose Load Temporary Add-on and select manifest.json in this folder" : "Choose Load unpacked and select this folder"}</strong>
-                        </li>
-                      </ol>
-                    </div>
-                  ))}
-                <p className="hint">
-                  Unpacked companions follow the version bundled with Fetchrail after their panels close.
-                  {companions.includes("firefox") ? " Firefox removes a temporary add-on when it restarts; the store version stays installed." : ""}
-                </p>
               </section>
 
               <section className="card rise d3" aria-labelledby="companion-repair-title">
@@ -3179,8 +3155,8 @@ function SettingsPage({
                     <p>Repair registers Fetchrail with your browsers again. Diagnostics leave out URLs, cookies, tokens and private paths.</p>
                   </div>
                   <div className="extension-actions">
-                    <button type="button" className="secondary-button" disabled={openingExtension} onClick={async () => { setOpeningExtension(true); setExtensionError(null); try { const status = await invoke<{reason:string}>("repair_browser_integration"); setIntegrationNote(status.reason); } catch(error) { setExtensionError(String(error)); } finally { setOpeningExtension(false); } }}>Repair integration</button>
-                    <button type="button" className="ghost-button" onClick={async () => { try { const diagnostics = await invoke("platform_diagnostics"); await navigator.clipboard.writeText(JSON.stringify(diagnostics, null, 2)); setIntegrationNote("Desktop diagnostics copied. URLs, cookies, tokens and private paths are excluded."); } catch(error) { setExtensionError(String(error)); } }}>Copy desktop diagnostics</button>
+                    <button type="button" className="secondary-button" disabled={openingExtension} onClick={async () => { setOpeningExtension(true); setExtensionError(null); setIntegrationNote(null); try { const status = await invoke<{reason:string}>("repair_browser_integration"); setIntegrationNote(status.reason); } catch(error) { setExtensionError(String(error)); } finally { setOpeningExtension(false); } }}>Repair integration</button>
+                    <button type="button" className="ghost-button" onClick={async () => { setExtensionError(null); setIntegrationNote(null); try { const diagnostics = await invoke("platform_diagnostics"); await navigator.clipboard.writeText(JSON.stringify(diagnostics, null, 2)); setIntegrationNote("Desktop diagnostics copied. URLs, cookies, tokens and private paths are excluded."); } catch(error) { setExtensionError(String(error)); } }}>Copy desktop diagnostics</button>
                   </div>
                 </div>
                 {extensionError && <p className="extension-error" role="alert">{extensionError}</p>}
@@ -3729,7 +3705,7 @@ export function DownloadPrompt({ id }: { id: string }) {
         <Logo size={34} />
         <div>
           <h1>{downloads.length > 1 ? "Download " + downloads.length + " files" : "Download file info"}</h1>
-          <p className="mono">{downloads.length > 1 ? "Review each file below, then start the group." : size + " · " + hostOf(item.url)}</p>
+          <p className="mono">{downloads.length > 1 ? "Review each file below, then start the group." : item.browserDelivery ? `${size} · ${item.browserDeliveryState === "ready" ? "Received via browser — ready to save here" : "Downloading via browser — saves here when complete"}` : size + " · " + hostOf(item.url)}</p>
         </div>
       </div>
       {downloads.length > 1 && <div className="prompt-files" role="group" aria-label="Captured files">

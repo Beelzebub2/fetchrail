@@ -50,21 +50,37 @@ api.storage.onChanged?.addListener((changes, area) => {
   }
 });
 
+function stripHash(url) {
+  if (!url) return "";
+  try { const parsed = new URL(url); parsed.hash = ""; return parsed.href; } catch { return url; }
+}
 function requestKey(details, url = details.url) {
   return JSON.stringify([!!details.incognito, details.cookieStoreId ?? "", details.requestId ?? `tab:${details.tabId}:${url}`]);
 }
 function matchingRequest(item) {
-  const url = item.finalUrl || item.url;
+  const url = stripHash(item.finalUrl || item.url);
+  const rawUrl = stripHash(item.url);
   const matches = [...recentRequests.values()].filter(trace => Date.now() - trace.time < (trace.attachment ? 30 : 5) * 60 * 1000
     && trace.incognito === !!item.incognito && trace.cookieStoreId === item.cookieStoreId
-    && (trace.url === url || trace.originalUrl === url)
+    && (stripHash(trace.url) === url || stripHash(trace.originalUrl) === url
+      || (rawUrl && (stripHash(trace.url) === rawUrl || stripHash(trace.originalUrl) === rawUrl))
+      || trace.redirectUrls?.some(hop => hop === url || (rawUrl && hop === rawUrl)))
     && (item.tabId == null || item.tabId < 0 || trace.tabId === item.tabId)
     && (!item.startTime || !trace.responseTime || Math.abs(Date.parse(item.startTime) - trace.responseTime) < 5 * 60 * 1000));
-  const pool = useBrowserSession && matches.some(trace => trace.headersObserved) ? matches.filter(trace => trace.headersObserved) : matches;
+  let pool = useBrowserSession && matches.some(trace => trace.headersObserved || trace.fromCache)
+    ? matches.filter(trace => trace.headersObserved || trace.fromCache) : matches;
+  if (pool.some(trace => trace.method === "GET")) pool = pool.filter(trace => trace.method !== "HEAD" && trace.method !== "OPTIONS");
   // A response attachment is stronger evidence than unrelated XHR traffic.
   const attachments = pool.filter(trace => trace.attachment);
   if (attachments.length === 1 && pool.every(trace => trace === attachments[0] || (trace.responseTime && trace.mime && item.mime && trace.mime.split(";")[0] !== item.mime.split(";")[0]))) return attachments[0];
-  if (pool.length > 1) throw nativeError("AMBIGUOUS_SESSION", "Several browser requests match this download. Finish it in the browser, or retry from one signed-in tab.");
+  if (pool.length > 1) {
+    const signature = trace => `${stripHash(trace.url)}|${trace.method}|${JSON.stringify(trace.context ?? {})}`;
+    const first = signature(pool[0]);
+    if (pool.every(trace => signature(trace) === first)) {
+      return pool.reduce((latest, trace) => trace.time >= latest.time ? trace : latest);
+    }
+    throw nativeError("AMBIGUOUS_SESSION", "Several browser requests match this download. Finish it in the browser, or retry from one signed-in tab.");
+  }
   return pool[0];
 }
 function consumeRequest(trace) {
@@ -81,7 +97,7 @@ async function observedDownloadRequest(item) {
   if (!useBrowserSession) return matchingRequest(item);
   const observed = () => {
     const trace = matchingRequest(item);
-    return trace?.headersObserved ? trace : null;
+    return trace && (trace.headersObserved || (trace.fromCache && trace.responseTime && trace.method === "GET")) ? trace : null;
   };
   if (observed()) return observed();
   // Download events can precede webRequest delivery. Wake on matching headers,
@@ -139,8 +155,12 @@ function rememberRequest(details) {
   if (details.redirectUrl) {
     // A redirect cannot authorize replay with the prior hop's credentials. Keep
     // only where the chain began: Firefox download items report that URL.
+    const redirectUrls = Array.isArray(previous?.redirectUrls) ? [...previous.redirectUrls] : [];
+    for (const hop of [stripHash(details.url), stripHash(details.redirectUrl)]) {
+      if (hop && !redirectUrls.includes(hop) && redirectUrls.length < 16) redirectUrls.push(hop);
+    }
     recentRequests.set(key, { incognito: !!details.incognito, cookieStoreId: details.cookieStoreId, tabId: details.tabId,
-      requestId: details.requestId, time: now, redirectFrom: previous?.originalUrl ?? details.url });
+      requestId: details.requestId, time: now, redirectFrom: previous?.originalUrl ?? details.url, redirectUrls });
     saveRequests();
     return;
   }
@@ -165,7 +185,9 @@ function rememberRequest(details) {
   const trace = { ...(sameUrl ? previous : {}), incognito: !!details.incognito, cookieStoreId: details.cookieStoreId, tabId: details.tabId,
     frameId: details.frameId, documentId: details.documentId, type: details.type, requestId: details.requestId,
     url: details.url, originalUrl: sameUrl ? previous.originalUrl : previous?.redirectFrom ?? previous?.originalUrl ?? previous?.url,
+    redirectUrls: previous?.redirectUrls ?? [],
     method: details.method, context, time: now,
+    fromCache: Boolean(details.fromCache || (sameUrl && previous?.fromCache)),
     headersObserved: useBrowserSession && (!!details.requestHeaders || (previous?.url === details.url && previous.headersObserved === true)) };
   if (details.responseHeaders) {
     const headers = Object.fromEntries(details.responseHeaders.map(h => [h.name.toLowerCase(), h.value ?? ""]));
@@ -189,19 +211,25 @@ function queueRequest(details) {
 async function observeRequest(details) {
   await captureReady;
   if (details.incognito == null) {
-    if (details.tabId < 0) return; // The browser did not provide a privacy scope.
-    // Chromium webRequest omits the private-window flag. Cache it before a
-    // short-lived popup can close and prevent an asynchronous tabs.get.
-    const tab = tabContexts.get(details.tabId) ?? await api.tabs.get(details.tabId).then(found => (rememberTab(found), found), () => null);
-    const previous = [...recentRequests.values()].find(t => t.requestId === details.requestId && t.tabId === details.tabId);
-    if (!tab && !previous) return; // Never persist an observation with unknown privacy scope.
-    details = { ...details, incognito: tab?.incognito ?? previous.incognito, cookieStoreId: details.cookieStoreId ?? tab?.cookieStoreId ?? previous?.cookieStoreId };
+    if (details.tabId < 0) {
+      // Service Worker or closed-popup requests omit tabId; only infer non-private when
+      // at least one known tab exists and none are private.
+      if (!tabContexts.size || [...tabContexts.values()].some(t => t.incognito)) return;
+      details = { ...details, incognito: false };
+    } else {
+      // Chromium webRequest omits the private-window flag. Cache it before a
+      // short-lived popup can close and prevent an asynchronous tabs.get.
+      const tab = tabContexts.get(details.tabId) ?? await api.tabs.get(details.tabId).then(found => (rememberTab(found), found), () => null);
+      const previous = [...recentRequests.values()].find(t => t.requestId === details.requestId && t.tabId === details.tabId);
+      if (!tab && !previous) return; // Never persist an observation with unknown privacy scope.
+      details = { ...details, incognito: tab?.incognito ?? previous.incognito, cookieStoreId: details.cookieStoreId ?? tab?.cookieStoreId ?? previous?.cookieStoreId };
+    }
   }
   rememberRequest(details);
 }
 function observeRequestStart(details) {
   queueRequest(details);
-  if (isFirefox && details.method === "GET" && details.type === "main_frame") {
+  if (isFirefox && details.method === "GET" && (details.type === "main_frame" || details.type === "sub_frame")) {
     void warmFirefoxPromptPort().catch(() => {});
   }
 }
@@ -234,8 +262,8 @@ function includesWebsiteAccess(origins) {
   return origins?.some(origin => origin === "<all_urls>" || /^(https?|\*):\/\//.test(origin)) ?? false;
 }
 // Register synchronously on worker startup so Chromium MV3 delivers the
-// webRequest event that wakes an idle service worker. Before optional
-// webRequest access is granted on Chromium, api.webRequest is undefined.
+// webRequest event that wakes an idle service worker. Website access
+// remains optional and Chrome restricts which events it delivers.
 registerRequestObservers();
 if (!isFirefox) {
   api.permissions?.onAdded?.addListener(({ origins, permissions }) => {
@@ -616,9 +644,14 @@ async function nativeRequest(method, params = {}, id = crypto.randomUUID()) {
     : ["addDownloads", "addTorrents"].includes(method) ? Number.isInteger(result.accepted) && Array.isArray(result.ids) && Array.isArray(result.errors)
     : method === "getDownloads" ? result.overview && Array.isArray(result.downloads) : true;
   if (!valid) throw nativeError("INVALID_RESPONSE", "The desktop app returned an invalid " + method + " result.");
+  if (method === "ping" && Array.isArray(result.capabilities)) {
+    cachedCapabilities.clear();
+    for (const cap of result.capabilities) cachedCapabilities.add(cap);
+  }
   if (method === "getDownloads") await setBadge(result.overview.active ? String(result.overview.active) : "", "Fetchrail Download Companion");
   return result;
 }
+const cachedCapabilities = new Set();
 let readinessProbe = null;
 async function requireCapabilities(capabilities) {
   // Each native message starts a new host process. One shared probe lets a burst
@@ -907,10 +940,789 @@ async function prepareFirefoxPrompt(item, id, inputs) {
   return { intent, origin, started, place };
 }
 
+const BROWSER_DELIVERY_FALLBACK_CODES = new Set([
+  "STAGE_HTTP_ERROR", "STAGE_AUTH_REQUIRED", "STAGE_HTML_PAGE", "STAGE_ENCODED",
+  "STAGE_MISMATCH", "STAGE_UNVERIFIABLE", "STAGE_TIMEOUT", "STAGE_REJECTED",
+  "SESSION_UNAVAILABLE", "AMBIGUOUS_SESSION",
+  "UNSUPPORTED_METHOD", "ENDED_IN_BROWSER",
+]);
+const STREAM_CHUNK_BYTES = 240 * 1024; // Multiple of 3; ~320 KB base64 safely within 512 KB native limit.
+const activeBrowserDeliveries = new Map();
+const pendingSaveAsWaits = new Map();
+const activeStreamRelays = new Map();
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function openNativeStreamSender() {
+  if (!api.runtime?.connectNative) {
+    return {
+      send: (method, params, id) => nativeRequest(method, params, id),
+      close: () => {},
+    };
+  }
+  const port = api.runtime.connectNative(HOST_NAME);
+  const pending = new Map();
+  let closedError = null;
+  port.onMessage.addListener(response => {
+    const waiter = pending.get(response?.id);
+    if (!waiter) return;
+    pending.delete(response.id);
+    if (!response || response.v !== 1 || typeof response.ok !== "boolean") {
+      waiter.reject(nativeError("INVALID_RESPONSE", "Invalid desktop response during stream capture."));
+      return;
+    }
+    if (!response.ok) {
+      waiter.reject(nativeError(response.error?.code ?? "NATIVE_ERROR", response.error?.message ?? "Desktop rejected stream capture."));
+      return;
+    }
+    waiter.resolve(response.result);
+  });
+  port.onDisconnect.addListener(() => {
+    closedError = nativeError("TRANSPORT", port.error?.message ?? "Native stream connection closed.");
+    for (const waiter of pending.values()) waiter.reject(closedError);
+    pending.clear();
+  });
+  return {
+    send(method, params = {}, id = crypto.randomUUID()) {
+      if (closedError) return Promise.reject(closedError);
+      const message = { v: 1, id, method, params };
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(nativeError("TRANSPORT_TIMEOUT", "Desktop stream request timed out."));
+        }, 40000);
+        pending.set(id, {
+          resolve(value) { clearTimeout(timer); resolve(value); },
+          reject(error) { clearTimeout(timer); reject(error); },
+        });
+        try {
+          port.postMessage(message);
+        } catch (error) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(nativeError("TRANSPORT", error.message));
+        }
+      });
+    },
+    close() {
+      for (const waiter of pending.values()) waiter.reject(nativeError("ABORTED", "Stream closed."));
+      pending.clear();
+      try { port.disconnect(); } catch {}
+    },
+  };
+}
+
+function isOwnExtensionExport(item) {
+  const ownOrigin = api.runtime.getURL("");
+  // Firefox starts explicit HTTP batches through downloads.download, with our own ID.
+  return Boolean((item?.byExtensionId === api.runtime.id && !browserHttpUrl(item))
+    || (item?.url && (item.url.startsWith(ownOrigin) || item.url.startsWith("blob:" + ownOrigin))));
+}
+
+async function confirmBrowserCancellation(item) {
+  await api.downloads.cancel(item.id);
+  const [latest] = await api.downloads.search({ id: item.id });
+  if (!latest || latest.startTime !== item.startTime || !cancelledBrowserDownload(latest)) {
+    throw Error("Browser cancellation was not confirmed.");
+  }
+}
+
+function decodeDataUrlBytes(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string" || !rawUrl.startsWith("data:")) return null;
+  const comma = rawUrl.indexOf(",");
+  if (comma < 0) return null;
+  const meta = rawUrl.slice(5, comma);
+  const payload = rawUrl.slice(comma + 1);
+  if (payload.length > 32 * 1024 * 1024) return null;
+  const mime = meta.split(";")[0]?.trim() || "application/octet-stream";
+  const isBase64 = /(?:^|;)base64(?:$|;)/i.test(meta);
+  if (isBase64) {
+    const bin = atob(payload.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return { mime, bytes };
+  }
+  const text = decodeURIComponent(payload);
+  return { mime, bytes: new TextEncoder().encode(text) };
+}
+
+async function tryDirectDataUrlCapture(item, batch = null, options = {}, countAttempt = false) {
+  const rawUrl = item?.finalUrl || item?.url;
+  const decoded = decodeDataUrlBytes(rawUrl);
+  if (!decoded) return false;
+  let app;
+  try {
+    app = await requireCapabilities([]);
+  } catch {
+    return false;
+  }
+  if (!app?.capabilities?.includes("browserStreamCapture")) return false;
+  if (countAttempt) void notePickup(item, "ATTEMPTED");
+  const sender = openNativeStreamSender();
+  const handoffId = crypto.randomUUID();
+  const suggested = cleanSuggestedName(knownFilename(item) || item.filename);
+  const source = batch ? "browserBatch" : "clickMonitor";
+  const autoStart = !!batch && !batch.options?.startPaused;
+  let cancelledBrowser = false;
+  try {
+    let reply = await sender.send("syncBrowserDownload", {
+      handoffId,
+      phase: "streamBegin",
+      source,
+      autoStart,
+      url: deliveryDisplayUrl(item),
+      ...(suggested ? { suggestedFileName: suggested } : {}),
+      ...(decoded.bytes.length > 0 ? { totalBytes: decoded.bytes.length } : {}),
+      mime: decoded.mime,
+      reason: "NOT_HTTP",
+      ...(options.directory ? { directory: options.directory } : {}),
+      ...(options.queue ? { queue: options.queue } : {}),
+      ...(options.connections != null ? { connections: options.connections } : {}),
+      ...(options.speedLimitBps != null ? { speedLimitBps: options.speedLimitBps } : {}),
+    });
+    if (reply.control === "cancel" || reply.status === "cancelled") return true;
+    await confirmBrowserCancellation(item);
+    await api.downloads.erase({ id: item.id }).catch(() => {});
+    cancelledBrowser = true;
+    releaseFilename(item.id);
+    if (batch) await changeBatch(async () => { batch.status = "capturing"; batch.browserDownloadId = item.id; await saveBatch(batch); await stopFollowingButtons(batch.tabIds); });
+    for (let offset = 0, seq = 0; offset < decoded.bytes.length; offset += STREAM_CHUNK_BYTES, seq++) {
+      const slice = decoded.bytes.subarray(offset, offset + STREAM_CHUNK_BYTES);
+      reply = await sender.send("syncBrowserDownload", {
+        handoffId,
+        phase: "streamChunk",
+        chunkSeq: seq,
+        chunkBase64: bytesToBase64(slice),
+        totalBytes: decoded.bytes.length,
+      });
+      if (reply.control === "cancel" || reply.status === "cancelled") {
+        await sender.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "USER_CANCELED" }).catch(() => {});
+        return true;
+      }
+    }
+    await sender.send("syncBrowserDownload", { handoffId, phase: "streamFinish", totalBytes: decoded.bytes.length });
+    void notePickup(item, "ACCEPTED");
+    return true;
+  } catch (error) {
+    await sender.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: error?.message ?? "Data capture failed" }).catch(() => {});
+    return cancelledBrowser;
+  } finally {
+    sender.close();
+  }
+}
+
+// Read only the requested blob, in an isolated context on its originating site.
+// A revoked URL or an ambiguous tab falls back to the browser's own file.
+async function blobSourceTab(item, rawUrl) {
+  const origin = new URL(rawUrl).origin;
+  if (!/^https?:\/\//.test(origin)) return null;
+  const matches = tab => tab && tab.id >= 0 && !!tab.incognito === !!item.incognito
+    && (!item.cookieStoreId || item.cookieStoreId === tab.cookieStoreId)
+    && tab.url && new URL(tab.url).origin === origin;
+  if (Number.isInteger(item.tabId) && item.tabId >= 0) {
+    const tab = await api.tabs.get(item.tabId).catch(() => null);
+    return matches(tab) ? tab.id : null;
+  }
+  const tabs = (await api.tabs.query({ url: websiteOrigins })).filter(matches);
+  return tabs.length === 1 ? tabs[0].id : null;
+}
+
+if (api.runtime?.onConnect) {
+  api.runtime.onConnect.addListener(port => {
+    if (port.name !== "fetchrail-stream") return;
+    if (port.sender?.id !== api.runtime.id || !port.sender?.tab) {
+      try { port.disconnect(); } catch {}
+      return;
+    }
+    let relay = null;
+    port.onMessage.addListener(msg => {
+      if (!relay) {
+        const entry = typeof msg?.channelId === "string" ? activeStreamRelays.get(msg.channelId) : null;
+        if (!entry || port.sender.frameId !== 0 || entry.tabId !== port.sender.tab.id || !!port.sender.tab.incognito !== entry.incognito) {
+          try { port.disconnect(); } catch {}
+          return;
+        }
+        relay = entry;
+        relay.attachPort(port);
+        return;
+      }
+      relay.onMessage(msg);
+    });
+    port.onDisconnect.addListener(() => relay?.onDisconnect());
+  });
+}
+
+async function tryBlobStreamCapture(item, rawUrl, reason) {
+  if (!useBrowserSession || !api.scripting?.executeScript || !api.runtime?.connectNative || !api.runtime?.onConnect) return false;
+  const generation = captureSessionGeneration;
+  await ensureCaptureSession(generation);
+  const app = await requireCapabilities([]);
+  if (!app?.capabilities?.includes("browserStreamCapture")) return false;
+  const tabId = await blobSourceTab(item, rawUrl);
+  if (tabId == null) return false;
+  await ensureCaptureSession(generation);
+  const scriptTarget = { tabId };
+  const channelId = crypto.randomUUID();
+  const handoffId = crypto.randomUUID();
+  const suggestedInitial = cleanSuggestedName(knownFilename(item) || item.filename);
+  return new Promise(resolveReady => {
+    let settledReady = false;
+    let port = null;
+    let sender = null;
+    let cancelledBrowser = false;
+    let seq = 0;
+    let pumpQueue = Promise.resolve();
+    let aborted = false;
+    let headTimer = setTimeout(() => failBeforeHead(), 15000);
+
+    const finishRelay = () => {
+      clearTimeout(headTimer);
+      activeStreamRelays.delete(channelId);
+      try { port?.disconnect(); } catch {}
+      sender?.close();
+    };
+    const failBeforeHead = () => {
+      if (!settledReady) {
+        settledReady = true;
+        finishRelay();
+        resolveReady(false);
+      }
+    };
+    const enqueue = fn => { pumpQueue = pumpQueue.then(fn, fn); };
+
+    activeStreamRelays.set(channelId, {
+      tabId,
+      incognito: !!item.incognito,
+      attachPort(p) { port = p; },
+      onDisconnect() {
+        if (!settledReady) failBeforeHead();
+        else if (!aborted) {
+          aborted = true;
+          enqueue(async () => {
+            await sender?.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "Browser tab closed during capture." }).catch(() => {});
+            finishRelay();
+          });
+        }
+      },
+      onMessage(msg) {
+        if (msg.type === "head") {
+          clearTimeout(headTimer);
+          enqueue(async () => {
+            if (aborted) return;
+            try {
+              sender = openNativeStreamSender();
+              await ensureCaptureSession(generation);
+              const suggested = suggestedInitial || cleanSuggestedName(msg.fileName || "");
+              let reply = await sender.send("syncBrowserDownload", {
+                handoffId,
+                phase: "streamBegin",
+                source: "clickMonitor",
+                autoStart: false,
+                url: deliveryDisplayUrl(item),
+                ...(suggested ? { suggestedFileName: suggested } : {}),
+                ...(msg.totalBytes > 0 ? { totalBytes: msg.totalBytes } : {}),
+                ...(msg.mime ? { mime: msg.mime } : {}),
+                ...(reason ? { reason } : {}),
+              });
+              if (reply.control === "cancel" || reply.status === "cancelled") {
+                aborted = true;
+                try { port?.postMessage({ type: "abort" }); } catch {}
+                if (!settledReady) { settledReady = true; resolveReady(true); }
+                finishRelay();
+                return;
+              }
+              if (msg.chunkBase64) {
+                reply = await sender.send("syncBrowserDownload", {
+                  handoffId,
+                  phase: "streamChunk",
+                  chunkSeq: seq++,
+                  chunkBase64: msg.chunkBase64,
+                  ...(msg.totalBytes > 0 ? { totalBytes: msg.totalBytes } : {}),
+                  speedBps: 0,
+                });
+                if (reply.control === "cancel" || reply.status === "cancelled") {
+                  aborted = true;
+                  try { port?.postMessage({ type: "abort" }); } catch {}
+                  await sender.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "USER_CANCELED" }).catch(() => {});
+                  if (!settledReady) { settledReady = true; resolveReady(true); }
+                  finishRelay();
+                  return;
+                }
+              }
+              await ensureCaptureSession(generation);
+              await confirmBrowserCancellation(item);
+              await api.downloads.erase({ id: item.id }).catch(() => {});
+              cancelledBrowser = true;
+              releaseFilename(item.id);
+              void notePickup(item, "ATTEMPTED");
+              settledReady = true;
+              resolveReady(true);
+              port?.postMessage({ type: "next" });
+            } catch {
+              aborted = true;
+              try { port?.postMessage({ type: "abort" }); } catch {}
+              if (cancelledBrowser) {
+                await sender?.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "Stream handoff failed." }).catch(() => {});
+                if (!settledReady) { settledReady = true; resolveReady(true); }
+              } else {
+                await sender?.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "Browser kept the download." }).catch(() => {});
+                failBeforeHead();
+              }
+              finishRelay();
+            }
+          });
+        } else if (msg.type === "chunk") {
+          enqueue(async () => {
+            if (aborted || !sender) return;
+            try {
+              const reply = await sender.send("syncBrowserDownload", {
+                handoffId,
+                phase: "streamChunk",
+                chunkSeq: seq++,
+                chunkBase64: msg.chunkBase64,
+                ...(msg.totalBytes > 0 ? { totalBytes: msg.totalBytes } : {}),
+                ...(msg.speedBps != null ? { speedBps: msg.speedBps } : {}),
+              });
+              if (reply.control === "cancel" || reply.status === "cancelled") {
+                aborted = true;
+                try { port?.postMessage({ type: "abort" }); } catch {}
+                await sender.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "USER_CANCELED" }).catch(() => {});
+                finishRelay();
+                return;
+              }
+              port?.postMessage({ type: "next" });
+            } catch {
+              aborted = true;
+              try { port?.postMessage({ type: "abort" }); } catch {}
+              await sender.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: "Stream chunk failed." }).catch(() => {});
+              finishRelay();
+            }
+          });
+        } else if (msg.type === "done") {
+          enqueue(async () => {
+            if (aborted) return;
+            aborted = true;
+            try {
+              if (sender) {
+                await sender.send("syncBrowserDownload", { handoffId, phase: "streamFinish" });
+                void notePickup(item, "ACCEPTED");
+              }
+            } finally {
+              finishRelay();
+            }
+          });
+        } else if (msg.type === "error") {
+          if (!settledReady) {
+            aborted = true;
+            failBeforeHead();
+          } else if (!aborted) {
+            aborted = true;
+            enqueue(async () => {
+              await sender?.send("syncBrowserDownload", { handoffId, phase: "streamAbort", error: msg.message || "Browser stream read failed." }).catch(() => {});
+              finishRelay();
+            });
+          }
+        }
+      },
+    });
+
+    void (async () => {
+      try {
+        await api.scripting.executeScript({
+          target: scriptTarget,
+          world: "ISOLATED",
+          args: [channelId, rawUrl, item.mime || "", STREAM_CHUNK_BYTES],
+          func: async (id, fetchUrl, expectedMime, chunkSize) => {
+            const port = chrome.runtime.connect({ name: "fetchrail-stream" });
+            port.postMessage({ channelId: id });
+            const ac = new AbortController();
+            let waiting = null;
+            let done = false;
+            const finishCtrl = abortedFlag => {
+              if (abortedFlag) {
+                done = true;
+                ac.abort();
+              }
+              const resume = waiting;
+              waiting = null;
+              resume?.(!abortedFlag);
+            };
+            port.onMessage.addListener(msg => {
+              if (msg?.type === "abort") finishCtrl(true);
+              else if (msg?.type === "next") finishCtrl(false);
+            });
+            port.onDisconnect.addListener(() => finishCtrl(true));
+            const emit = payload => { try { port.postMessage(payload); } catch { done = true; } };
+            const waitNext = () => new Promise(resolve => {
+              if (done) { resolve(false); return; }
+              waiting = resolve;
+            });
+            const toBase64 = bytes => {
+              let binary = "";
+              for (let i = 0; i < bytes.length; i += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+              }
+              return btoa(binary);
+            };
+            try {
+              if (new URL(fetchUrl).origin !== location.origin) throw Error("Source page changed");
+              const res = await fetch(fetchUrl, { signal: ac.signal });
+              if (!res.ok) throw Error("HTTP " + res.status);
+              const ct = (res.headers.get("content-type") || expectedMime || "").toLowerCase();
+              const len = Number(res.headers.get("content-length") || 0);
+              const totalBytes = Number.isFinite(len) && len > 0 ? len : 0;
+              let sentHead = false;
+              let pending = new Uint8Array(0);
+              let lastAt = Date.now();
+              const flushChunk = async slice => {
+                if (!sentHead) {
+                  sentHead = true;
+                  emit({ type: "head", mime: ct.split(";")[0], totalBytes, fileName: "", chunkBase64: slice.length ? toBase64(slice) : "" });
+                  return waitNext();
+                }
+                if (!slice.length) return true;
+                const now = Date.now();
+                const speedBps = Math.round(slice.length / Math.max(0.05, (now - lastAt) / 1000));
+                lastAt = now;
+                emit({ type: "chunk", totalBytes, speedBps, chunkBase64: toBase64(slice) });
+                return waitNext();
+              };
+              if (res.body?.getReader) {
+                const reader = res.body.getReader();
+                while (!done) {
+                  const { value, done: eof } = await reader.read();
+                  if (eof) break;
+                  if (value?.length) {
+                    const combined = new Uint8Array(pending.length + value.length);
+                    combined.set(pending, 0);
+                    combined.set(value, pending.length);
+                    pending = combined;
+                    while (pending.length >= chunkSize && !done) {
+                      const ok = await flushChunk(pending.subarray(0, chunkSize));
+                      pending = pending.subarray(chunkSize);
+                      if (!ok) { try { await reader.cancel(); } catch {} return; }
+                    }
+                  }
+                }
+              } else {
+                pending = new Uint8Array(await res.arrayBuffer());
+              }
+              while (pending.length > chunkSize && !done) {
+                const ok = await flushChunk(pending.subarray(0, chunkSize));
+                pending = pending.subarray(chunkSize);
+                if (!ok) return;
+              }
+              if (!done && (pending.length || !sentHead)) {
+                const ok = await flushChunk(pending);
+                if (!ok) return;
+              }
+              if (!done) emit({ type: "done" });
+            } catch (error) {
+              if (!done) emit({ type: "error", message: error?.message || "Isolated blob capture failed" });
+            }
+          },
+        });
+      } catch {
+        failBeforeHead();
+      }
+    })();
+  });
+}
+
+function pathDirectory(filePath) {
+  if (!filePath || typeof filePath !== "string") return "";
+  const sep = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+  if (sep < 0) return "";
+  if (sep === 0) return "/";
+  if (sep === 2 && /^[A-Za-z]:[\\/]/.test(filePath)) return filePath.slice(0, 3);
+  return filePath.slice(0, sep);
+}
+
+function waitForSaveAsChange(id, timeoutMs) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (pendingSaveAsWaits.get(id) === finish) pendingSaveAsWaits.delete(id);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    pendingSaveAsWaits.set(id, finish);
+  });
+}
+
+function deliveryDisplayUrl(item) {
+  const raw = browserHttpUrl(item) || item?.finalUrl || item?.url || "";
+  if (!raw) return "browser://download";
+  if (raw.startsWith("data:")) {
+    const mime = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)[;,]/i.exec(raw)?.[1] || "application/octet-stream";
+    return `data:${mime};browser-generated`;
+  }
+  if (raw.startsWith("blob:")) return "browser://generated";
+  const clean = stripHash(raw);
+  return utf8Bytes(clean) > 8192 ? clean.slice(0, 8192) : clean;
+}
+
+function safeBrowserDeliveryItem(item) {
+  return item && SAFE_DANGER_STATES.has(item.danger ?? "")
+    && (!item.byExtensionId || item.byExtensionId === api.runtime.id)
+    && (item.state === "in_progress" || item.state === "complete");
+}
+
+function trackBrowserDelivery(handoff) {
+  if (activeBrowserDeliveries.has(handoff.id)) return;
+  let lastBytes = 0, lastAt = Date.now();
+  const entry = { handoff, timer: null, running: false, stopped: false };
+  activeBrowserDeliveries.set(handoff.id, entry);
+  const cleanup = async (removeHandoff = true) => {
+    if (entry.stopped) return;
+    entry.stopped = true;
+    clearTimeout(entry.timer);
+    activeBrowserDeliveries.delete(handoff.id);
+    if (removeHandoff) await saveHandoff(handoff, true).catch(() => {});
+  };
+  const step = async () => {
+    if (entry.stopped || entry.running) return;
+    entry.running = true;
+    activeActions++;
+    try {
+      const [current] = await api.downloads.search({ id: handoff.browserId }).catch(() => []);
+      if (!current || current.startTime !== handoff.browserStartTime
+        || !!current.incognito !== !!handoff.incognito
+        || current.cookieStoreId !== handoff.cookieStoreId) {
+        await nativeRequest("syncBrowserDownload", { handoffId: handoff.id, phase: "failed", error: "The browser download is no longer available." }).catch(() => {});
+        await cleanup(); return;
+      }
+      if (current.state === "interrupted") {
+        await nativeRequest("syncBrowserDownload", { handoffId: handoff.id, phase: "failed", error: current.error || "INTERRUPTED" }).catch(() => {});
+        await recordOutcome(handoff, "browser", "ENDED_IN_BROWSER");
+        await cleanup(); return;
+      }
+      if (current.state === "complete" && !safeBrowserDeliveryItem(current)) {
+        await nativeRequest("syncBrowserDownload", { handoffId: handoff.id, phase: "failed", error: "File needs browser review." });
+        await recordOutcome(handoff, "browser", "UNSAFE_IN_BROWSER");
+        await cleanup();
+        return;
+      }
+      if (current.state === "complete") {
+        const reply = await nativeRequest("syncBrowserDownload", handoff.phase === "browser-awaiting-adoption"
+          ? { handoffId: handoff.id, phase: "status" }
+          : { handoffId: handoff.id, phase: "complete", sourcePath: current.filename,
+              ...(current.totalBytes > 0 ? { totalBytes: current.totalBytes } : {}),
+              downloadedBytes: current.bytesReceived ?? current.totalBytes ?? 0 });
+        if (reply.adopted) {
+          await api.downloads.erase({ id: handoff.browserId }).catch(() => {});
+          void notePickup(current, "ACCEPTED");
+          await cleanup(false);
+          await finishHandoff(handoff);
+          return;
+        }
+        if (reply.status === "cancelled" || reply.control === "cancel") {
+          await recordOutcome(handoff, "browser", "ABORTED");
+          await cleanup(); return;
+        }
+        if (handoff.phase !== "browser-awaiting-adoption") {
+          handoff.phase = "browser-awaiting-adoption";
+          await saveHandoff(handoff);
+        }
+      } else {
+        const now = Date.now(), dt = Math.max(0.1, (now - lastAt) / 1000);
+        const bytes = current.bytesReceived ?? 0;
+        const speedBps = bytes >= lastBytes ? Math.round((bytes - lastBytes) / dt) : 0;
+        lastBytes = bytes; lastAt = now;
+        const suggested = cleanSuggestedName(knownFilename(current));
+        const reply = await nativeRequest("syncBrowserDownload", {
+          handoffId: handoff.id,
+          phase: "progress",
+          downloadedBytes: bytes,
+          ...(current.totalBytes > 0 ? { totalBytes: current.totalBytes } : {}),
+          speedBps,
+          ...(suggested ? { suggestedFileName: suggested } : {}),
+        });
+        if (reply.control === "cancel" || reply.status === "cancelled") {
+          await api.downloads.cancel(handoff.browserId).catch(() => {});
+          await recordOutcome(handoff, "browser", "ABORTED");
+          await cleanup(); return;
+        }
+        if (reply.control === "pause" && !current.paused) {
+          await api.downloads.pause(handoff.browserId).catch(() => {});
+        } else if (reply.control === "resume" && current.paused) {
+          await api.downloads.resume(handoff.browserId).catch(() => {});
+        }
+      }
+    } catch {
+      // Transient native disconnect keeps tracking alive until recovery or next tick.
+    } finally {
+      entry.running = false;
+      activeActions--;
+      if (!entry.stopped) {
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => void step(), handoff.phase === "browser-awaiting-adoption" ? 1000 : 500);
+      }
+    }
+  };
+  entry.wake = () => {
+    if (entry.stopped) return;
+    clearTimeout(entry.timer);
+    void step();
+  };
+  entry.timer = setTimeout(() => void step(), handoff.phase === "browser-awaiting-adoption" ? 1000 : 500);
+}
+
+function watchPendingSaveAs(item, reason, batch, options, countAttempt) {
+  if (pendingSaveAsWaits.has(item.id)) return;
+  const deadline = Date.now() + 15 * 60 * 1000;
+  let stopped = false, timer = null, checking = false;
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(timer);
+    if (pendingSaveAsWaits.get(item.id) === wake) pendingSaveAsWaits.delete(item.id);
+  };
+  const step = async () => {
+    if (stopped || checking) return;
+    checking = true;
+    try {
+      const [latest] = await api.downloads.search({ id: item.id }).catch(() => []);
+      if (!latest || latest.state === "interrupted" || Date.now() > deadline) {
+        cleanup();
+        return;
+      }
+      if (!safeBrowserDeliveryItem(latest)
+        || !!latest.incognito !== !!item.incognito
+        || latest.cookieStoreId !== item.cookieStoreId) {
+        cleanup();
+        return;
+      }
+      if (latest.filename) {
+        cleanup();
+        const chosenDir = pathDirectory(latest.filename);
+        void adoptBrowserDelivered(
+          latest,
+          reason,
+          batch,
+          { ...options, ...(chosenDir ? { directory: chosenDir } : {}) },
+          false,
+          countAttempt,
+          true,
+        ).catch(() => {});
+        return;
+      }
+    } finally {
+      checking = false;
+      if (!stopped) {
+        clearTimeout(timer);
+        timer = setTimeout(() => void step(), 1000);
+      }
+    }
+  };
+  const wake = () => { void step(); };
+  pendingSaveAsWaits.set(item.id, wake);
+  timer = setTimeout(() => void step(), 1000);
+}
+
+async function adoptBrowserDelivered(item, reason, batch = null, options = {}, wasPaused = false, countAttempt = false, browserAlreadyPrompted = false) {
+  let app;
+  try {
+    app = await requireCapabilities([]);
+  } catch {
+    return false;
+  }
+  if (!app?.capabilities?.includes("browserDeliveredHandoff")) return false;
+  releaseFilename(item.id);
+  if (wasPaused || item.paused) {
+    await api.downloads.resume(item.id).catch(() => {});
+  }
+  let [current] = await api.downloads.search({ id: item.id }).catch(() => []);
+  if (!browserAlreadyPrompted && !isFirefox && current?.state === "in_progress" && !current.filename) {
+    await waitForSaveAsChange(item.id, 200);
+    [current] = await api.downloads.search({ id: item.id }).catch(() => []);
+    if (!current || current.state === "interrupted") return true;
+    if (current.state === "in_progress" && !current.filename) {
+      watchPendingSaveAs(current, reason, batch, options, countAttempt);
+      return true;
+    }
+  }
+  if (!safeBrowserDeliveryItem(current)
+    || !!current.incognito !== !!item.incognito
+    || current.cookieStoreId !== item.cookieStoreId) {
+    return current?.state === "interrupted" && browserAlreadyPrompted;
+  }
+  if (countAttempt) void notePickup(current, "ATTEMPTED");
+  if (batch) await changeBatch(async () => { batch.status = "capturing"; batch.browserDownloadId = item.id; await saveBatch(batch); await stopFollowingButtons(batch.tabIds); });
+  const chosenDir = browserAlreadyPrompted ? pathDirectory(current.filename) : "";
+  const effectiveOptions = chosenDir && !options.directory ? { ...options, directory: chosenDir } : options;
+  const handoff = {
+    id: crypto.randomUUID(),
+    browserId: item.id,
+    browserStartTime: current.startTime,
+    incognito: !!current.incognito,
+    cookieStoreId: current.cookieStoreId,
+    browserDelivery: true,
+    source: batch ? "browserBatch" : "clickMonitor",
+    autoStart: browserAlreadyPrompted || (!!batch && !batch.options?.startPaused),
+    batchId: batch?.id,
+    itemId: batch?.items[batch.index]?.id,
+    attempt: batch?.attempt,
+    phase: "browser-delivering",
+  };
+  await saveHandoff(handoff);
+  const suggested = cleanSuggestedName(knownFilename(current) || item.filename);
+  const startParams = {
+    handoffId: handoff.id,
+    phase: "start",
+    source: handoff.source,
+    autoStart: handoff.autoStart,
+    url: deliveryDisplayUrl(current),
+    ...(suggested ? { suggestedFileName: suggested } : {}),
+    ...(current.totalBytes > 0 ? { totalBytes: current.totalBytes } : {}),
+    downloadedBytes: current.bytesReceived ?? 0,
+    ...(current.mime ? { mime: current.mime } : {}),
+    ...(reason ? { reason } : {}),
+    ...(current.state === "complete" && current.filename ? { sourcePath: current.filename } : {}),
+    ...(effectiveOptions.directory ? { directory: effectiveOptions.directory } : {}),
+    ...(effectiveOptions.queue ? { queue: effectiveOptions.queue } : {}),
+    ...(effectiveOptions.connections != null ? { connections: effectiveOptions.connections } : {}),
+    ...(effectiveOptions.speedLimitBps != null ? { speedLimitBps: effectiveOptions.speedLimitBps } : {}),
+  };
+  let reply;
+  try {
+    reply = await nativeRequest("syncBrowserDownload", startParams);
+  } catch {
+    await saveHandoff(handoff, true).catch(() => {});
+    return false;
+  }
+  if (reply.adopted) {
+    await api.downloads.erase({ id: item.id }).catch(() => {});
+    void notePickup(current, "ACCEPTED");
+    await finishHandoff(handoff);
+    return true;
+  }
+  if (reply.status === "cancelled" || reply.control === "cancel") {
+    if (current.state === "in_progress") await api.downloads.cancel(item.id).catch(() => {});
+    await saveHandoff(handoff, true).catch(() => {});
+    return true;
+  }
+  if (current.state === "complete" && current.filename) {
+    handoff.phase = "browser-awaiting-adoption";
+    await saveHandoff(handoff);
+  }
+  trackBrowserDelivery(handoff);
+  return true;
+}
+
 async function routeBrowserDownload(item, earlyPrompt) {
   await captureReady;
   await observingRequests;
-  let handoff, captureBatch, paused = false, committed = false, uncertain = false, stageRequested = false, matchedTrace = null;
+  let handoff, captureBatch, captureOptions = {}, paused = false, committed = false, uncertain = false, stageRequested = false, matchedTrace = null;
   const captureSession = captureSessionGeneration;
   try {
     if (captureInitializationError) throw nativeError("STORAGE_UNAVAILABLE", "Capture recovery storage is unavailable. Finish this file in the browser.");
@@ -934,22 +1746,31 @@ async function routeBrowserDownload(item, earlyPrompt) {
         : trace && waitingBatch.tabIds.includes(trace.tabId);
       if (ownsDownload) batch = waitingBatch;
     }
-    if (trace && trace.method !== "GET") throw nativeError("UNSUPPORTED_METHOD", "Form downloads must finish in the browser.");
     captureBatch = batch;
+    if (batch) {
+      options = { ...batch.options, ...batch.items[batch.index].options };
+      captureOptions = options;
+    }
     if (!batch) {
       const exclusion = automaticDownloads === false ? "AUTOMATIC_OFF" : captureExclusion({ ...item, filename: knownFilename(item) }, captureRules, trace?.url);
       if (exclusion) { consumeRequest(trace); void notePickup(item, exclusion); return; }
     }
+    if (trace && trace.method !== "GET") {
+      void notePickup(item, "ATTEMPTED");
+      throw nativeError("UNSUPPORTED_METHOD", "Form downloads must finish in the browser.");
+    }
     if (!browserDownloadReady(item)) { void notePickup(item, "NO_DATA"); return; }
     await ensureCaptureSession(captureSession);
     const initialTorrent = isTorrentDownload(item);
-    if (useBrowserSession && !trace) throw nativeError("SESSION_UNAVAILABLE", "No unambiguous browser request was observed. Keep this file in the browser, or retry after granting session access.");
+    if (useBrowserSession && !trace) {
+      void notePickup(item, "ATTEMPTED");
+      throw nativeError("SESSION_UNAVAILABLE", "No unambiguous browser request was observed. Keep this file in the browser, or retry after granting session access.");
+    }
     const promptOrigin = new URL(trace?.url ?? browserHttpUrl(item)).origin;
     const prompt = !batch && !initialTorrent ? earlyPrompt : null;
     handoff = browserHandoffIntent(item, prompt?.id ?? crypto.randomUUID(), batch);
     void notePickup(item, "ATTEMPTED");
     if (batch) {
-      options = { ...batch.options, ...batch.items[batch.index].options };
       handoff.autoStart = !options.startPaused;
     }
     // A recovery record and prompt capacity must both be ready before pause().
@@ -972,25 +1793,31 @@ async function routeBrowserDownload(item, earlyPrompt) {
       : [await saveIntent, await reservePrompt()];
     if (place?.room === false) throw nativeError("PROMPTS_FULL", "Too many files are waiting for confirmation. This one continues in the browser.");
     if (batch) await changeBatch(async () => { batch.status = "capturing"; batch.browserDownloadId = item.id; await saveBatch(batch); await stopFollowingButtons(batch.tabIds); });
-    try { await api.downloads.pause(item.id); }
-    catch (error) {
-      const [ended] = await api.downloads.search({ id: item.id }).catch(() => []);
-      if (ended?.state === "complete") {
-        throw nativeError("ENDED_IN_BROWSER", "The browser finished this download before Fetchrail could take it.");
+    // Chromium's onDeterminingFilename already holds download completion.
+    // Skipping pause() there avoids breaking non-resumable streams on fallback.
+    const holdByFilename = !isFirefox && filenameDecisions.has(item.id);
+    if (!holdByFilename) {
+      try { await api.downloads.pause(item.id); }
+      catch (error) {
+        const [ended] = await api.downloads.search({ id: item.id }).catch(() => []);
+        if (ended?.state === "complete") {
+          throw nativeError("ENDED_IN_BROWSER", "The browser finished this download before Fetchrail could take it.");
+        }
+        throw error;
       }
-      throw error;
+      paused = true;
     }
-    paused = true;
     const [current] = await api.downloads.search({ id: item.id });
-    if (!safeBrowserDownload(current) || !current.paused
+    if (current?.state === "complete") throw nativeError("ENDED_IN_BROWSER", "The browser finished this download before Fetchrail could take it.");
+    if (!safeBrowserDownload(current) || (paused && !current.paused)
       || !!current.incognito !== handoff.incognito || current.cookieStoreId !== item.cookieStoreId) throw nativeError("BROWSER_CHANGED", "The browser download changed before verification.");
     // Hold every browser ID before a cold native startup or slow verification;
     // independent handoffs must not race their browser bodies to completion.
     const app = await requireCapabilities(["addDownloads", "getHandoff", "commitHandoff", "abortHandoff", "handoffReceipts"]);
     await observingRequests;
     await ensureCaptureSession(captureSession);
-    const currentUrl = browserHttpUrl(current);
-    const retained = currentUrl && (trace?.url === currentUrl || trace?.originalUrl === currentUrl) ? trace : null;
+    const currentUrl = stripHash(browserHttpUrl(current));
+    const retained = currentUrl && (stripHash(trace?.url) === currentUrl || stripHash(trace?.originalUrl) === currentUrl || trace?.redirectUrls?.includes(currentUrl)) ? trace : null;
     const latestTrace = matchingRequest(current);
     // Firefox can replace the stopped channel's observation with a partial GET.
     // Keep verified headers for that same URL and tab; redirects and ambiguity still win.
@@ -1002,7 +1829,7 @@ async function routeBrowserDownload(item, earlyPrompt) {
     const effectiveCurrent = { ...current, filename: knownFilename(current) || item.filename };
     const lateExclusion = !batch && captureExclusion(effectiveCurrent, captureRules, requestTrace?.url);
     if (lateExclusion) throw nativeError(lateExclusion, "Excluded by automatic capture rules.");
-    if (useBrowserSession && (!requestTrace?.headersObserved || requestTrace.method !== "GET")) throw nativeError("SESSION_UNAVAILABLE", "The browser request changed before session capture. Finish this file in the browser.");
+    if (useBrowserSession && (!requestTrace || (!requestTrace.headersObserved && !requestTrace.fromCache) || requestTrace.method !== "GET")) throw nativeError("SESSION_UNAVAILABLE", "The browser request changed before session capture. Finish this file in the browser.");
     const context = useBrowserSession ? requestTrace?.context : null;
     const torrent = initialTorrent || isTorrentDownload(effectiveCurrent);
     if (torrent) checkCapabilities(app, ["torrentOfferReceipts"]);
@@ -1033,7 +1860,8 @@ async function routeBrowserDownload(item, earlyPrompt) {
     handoff.phase = "staged"; await saveHandoff(handoff);
     await ensureCaptureSession(captureSession);
     const [latest] = await api.downloads.search({ id: item.id });
-    if (!safeBrowserDownload(latest) || !latest.paused
+    if (latest?.state === "complete") throw nativeError("ENDED_IN_BROWSER", "The browser finished this download before Fetchrail could take it.");
+    if (!safeBrowserDownload(latest) || (paused && !latest.paused)
       || !!latest.incognito !== handoff.incognito || latest.cookieStoreId !== item.cookieStoreId
       || browserHttpUrl(latest) !== browserHttpUrl(current)) throw nativeError("BROWSER_CHANGED", "The browser download changed during verification.");
     handoff.phase = "cancelling"; await saveHandoff(handoff);
@@ -1056,6 +1884,14 @@ async function routeBrowserDownload(item, earlyPrompt) {
     }
     if (handoff && !committed && !uncertain) await saveHandoff(handoff, true).catch(() => {});
     const code = error.code ?? "CAPTURE_FAILED";
+    if (!uncertain && !committed && BROWSER_DELIVERY_FALLBACK_CODES.has(code)) {
+      const adopted = await adoptBrowserDelivered(item, code, captureBatch, captureOptions, paused, false).catch(() => false);
+      if (adopted) {
+        paused = false;
+        consumeRequest(matchedTrace);
+        return;
+      }
+    }
     if (!uncertain && code !== "AMBIGUOUS_SESSION") consumeRequest(matchedTrace);
     await recordOutcome(handoff ?? { browserId: item.id, incognito: !!item.incognito }, uncertain ? "recovery" : committed ? "accepted" : "browser", code);
     if (!uncertain && !committed) void notePickup(item, code);
@@ -1124,11 +1960,22 @@ async function reconcileHandoffs() {
   const entries = (await api.storage.local.get("pendingHandoffs")).pendingHandoffs ?? {};
   let unresolved = false;
   for (const handoff of [...Object.values(entries), ...privateHandoffs.values()]) {
-    if (routingDownloads.has(handoff.browserId) || livePickupPreparation(handoff) || activeResponseHandoffs.has(handoff.id)) {
+    if (routingDownloads.has(handoff.browserId) || livePickupPreparation(handoff) || activeResponseHandoffs.has(handoff.id) || activeBrowserDeliveries.has(handoff.id)) {
       unresolved = true; continue;
     }
     const generation = captureSessionGeneration;
     try {
+      if (handoff.browserDelivery) {
+        const [browser] = await api.downloads.search({ id: handoff.browserId });
+        if (!browser || browser.startTime !== handoff.browserStartTime || !!browser.incognito !== !!handoff.incognito || browser.cookieStoreId !== handoff.cookieStoreId) {
+          await nativeRequest("syncBrowserDownload", { handoffId: handoff.id, phase: "failed", error: "The browser download is no longer available." }).catch(() => {});
+          await saveHandoff(handoff, true);
+        } else {
+          trackBrowserDelivery(handoff);
+          unresolved = true;
+        }
+        continue;
+      }
       if (handoff.phase === "manual") {
         const receipt = await nativeRequest("getHandoff", { handoffId: handoff.id });
         if (receipt.state === "staged") await nativeRequest("commitHandoff", { handoffId: handoff.id, autoStart: handoff.autoStart, source: "browserBatch" });
@@ -1218,8 +2065,8 @@ function savePickupState() {
 void restoredWaits.then(async ids => {
   await captureReady;
   for (const id of ids) {
-    const [latest] = eligibility.has(id) ? await api.downloads.search({ id }).catch(() => []) : [null];
-    if (latest) considerDownload(latest); else eligibility.delete(id);
+    const state = eligibility.get(id);
+    if (state) await pollWaitingDownload(id, state);
   }
   if (ids.length) savePickupState();
 });
@@ -1234,6 +2081,31 @@ function pickupPollInterval(start) {
   // This short window catches Firefox's first data before a small file can finish.
   if (isFirefox && age < 250) return 5;
   return age < 1000 ? 50 : 1000;
+}
+// An event can arrive before the browser exposes the item to downloads.search.
+// Retry brief gaps without acting on stale data or dropping a pending filename decision.
+async function pollWaitingDownload(id, state) {
+  const [latest] = await api.downloads.search({ id }).catch(() => []);
+  if (eligibility.get(id) !== state) return;
+  if (latest) {
+    state.misses = 0;
+    considerDownload(latest);
+  } else if ((state.misses ?? 0) < 4 && Date.now() - state.started < 5 * 60 * 1000) {
+    state.misses = (state.misses ?? 0) + 1;
+    schedulePickupPoll(id, state, 100 * 2 ** (state.misses - 1));
+  } else {
+    eligibility.delete(id);
+    releaseFilename(id);
+    savePickupState();
+    await clearUnusedPrompt(state.prompt).catch(() => {});
+  }
+}
+function schedulePickupPoll(id, state, delay = pickupPollInterval(state.started)) {
+  if (state.timer) return;
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    return pollWaitingDownload(id, state);
+  }, delay);
 }
 function considerDownload(item) {
   // The event that wakes a worker can precede the restore of what it already decided.
@@ -1263,10 +2135,55 @@ function considerDownload(item) {
     savePickupState();
     return;
   }
-  if ((item.url || item.finalUrl) && !browserHttpUrl(item)) return keep("NOT_HTTP");
+  if (item.state === "interrupted") return keep("ENDED_IN_BROWSER");
   if (item.paused) return keep("PAUSED_IN_BROWSER");
-  if (item.state === "complete" || item.state === "interrupted") return keep("ENDED_IN_BROWSER");
   if (item.byExtensionId && item.byExtensionId !== api.runtime.id) return keep("OTHER_EXTENSION");
+  if (isOwnExtensionExport(item)) {
+    processedDownloads.add(item.id);
+    releaseFilename(item.id);
+    savePickupState();
+    return;
+  }
+  const isNonHttp = Boolean((item.url || item.finalUrl) && !browserHttpUrl(item));
+  if (isNonHttp || item.state === "complete") {
+    if (!SAFE_DANGER_STATES.has(item.danger ?? "")) return keep("UNSAFE_IN_BROWSER");
+    const state = eligibility.get(item.id) ?? { started: Date.now() };
+    eligibility.set(item.id, state);
+    const ready = item.state === "complete" || browserDownloadReady(item);
+    if (ready) {
+      clearTimeout(state.timer); eligibility.delete(item.id);
+      processedDownloads.add(item.id);
+      routingDownloads.add(item.id); activeActions++;
+      void (async () => {
+        await captureReady;
+        await observingRequests;
+        if (captureInitializationError) { void notePickup(item, "STORAGE_UNAVAILABLE"); return; }
+        const { automaticDownloads, captureRules } = await readPickupInputs(item);
+        const exclusion = automaticDownloads === false ? "AUTOMATIC_OFF" : captureExclusion({ ...item, filename: knownFilename(item) }, captureRules);
+        if (exclusion) { void notePickup(item, exclusion); return; }
+        const reason = isNonHttp ? "NOT_HTTP" : "ENDED_IN_BROWSER";
+        const rawUrl = item.finalUrl || item.url || "";
+        let handled = false;
+        if (item.state !== "complete" && rawUrl.startsWith("data:")) {
+          handled = await tryDirectDataUrlCapture(item, null, {}, true).catch(() => false);
+        } else if (item.state !== "complete" && rawUrl.startsWith("blob:http")) {
+          handled = await tryBlobStreamCapture(item, rawUrl, reason).catch(() => false);
+        }
+        if (!handled) {
+          handled = await adoptBrowserDelivered(item, reason, null, {}, false, true).catch(() => false);
+        }
+        if (!handled) void notePickup(item, reason);
+      })().finally(async () => {
+        releaseFilename(item.id);
+        routingDownloads.delete(item.id);
+        try { await reconcileBrowserTerminal(item.id); } catch {}
+        activeActions--;
+      });
+    } else if (Date.now() - state.started >= 5 * 60 * 1000) {
+      keep(isNonHttp ? "NOT_HTTP" : "NO_DATA");
+    } else schedulePickupPoll(item.id, state);
+    return;
+  }
   const state = eligibility.get(item.id) ?? { started: Date.now() };
   eligibility.set(item.id, state);
   const eligible = safeBrowserDownload(item);
@@ -1289,27 +2206,21 @@ function considerDownload(item) {
     });
   } else if (Date.now() - state.started >= 5 * 60 * 1000) {
     keep(!SAFE_DANGER_STATES.has(item.danger ?? "") ? "UNSAFE_IN_BROWSER" : "NO_DATA");
-  } else if (!state.timer) {
-    state.timer = setTimeout(async () => {
-      state.timer = null;
-      const [latest] = await api.downloads.search({ id: item.id }).catch(() => []);
-      if (latest) considerDownload(latest);
-      else if (eligibility.get(item.id) === state) {
-        eligibility.delete(item.id);
-        savePickupState();
-        await clearUnusedPrompt(state.prompt).catch(() => {});
-      }
-    }, pickupPollInterval(state.started));
-  }
+  } else schedulePickupPoll(item.id, state);
 }
 if (!api.downloads?.onCreated) void setBadge("!", "Fetchrail: reload the extension to enable browser download capture.");
 api.downloads?.onCreated?.addListener(considerDownload);
 if (!isFirefox) api.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
   if (item?.filename) tentativeFilenames.set(item.id, item.filename);
   const routing = routingDownloads.has(item.id);
-  if ((!safeBrowserDownload(item) && !routing) || (item.paused && !routing) || (pickupRestored && processedDownloads.has(item.id) && !routing) || filenameDecisions.has(item.id)) {
+  const processed = pickupRestored && processedDownloads.has(item.id);
+  const rawUrl = item?.finalUrl || item?.url || "";
+  const streamHoldable = Boolean(api.runtime?.connectNative && api.scripting?.executeScript && /^(data:|blob:https?:)/i.test(rawUrl) && !isOwnExtensionExport(item));
+  const holdEligible = Boolean(browserHttpUrl(item)) || streamHoldable;
+  if (!holdEligible || (!safeActiveBrowserDownload(item) && !routing) || (item.paused && !routing) || (processed && !routing) || filenameDecisions.has(item.id)) {
     if (!routing) tentativeFilenames.delete(item.id);
     suggest();
+    if (!holdEligible && !routing && !processed && safeActiveBrowserDownload(item)) considerDownload(item);
     return;
   }
   filenameDecisions.set(item.id, suggest);
@@ -1345,9 +2256,13 @@ async function reconcileBrowserTerminal(id) {
   });
 }
 api.downloads?.onChanged?.addListener(delta => {
+  pendingSaveAsWaits.get(delta.id)?.();
+  for (const entry of activeBrowserDeliveries.values()) {
+    if (entry.handoff.browserId === delta.id) entry.wake();
+  }
   if (["complete", "interrupted"].includes(delta.state?.current)) void reconcileBrowserTerminal(delta.id).catch(() => {});
   if (!eligibility.has(delta.id)) return;
-  void api.downloads.search({ id: delta.id }).then(items => considerDownload(items[0]));
+  void api.downloads.search({ id: delta.id }).then(items => considerDownload(items[0])).catch(() => { /* The pending poll retries. */ });
 });
 
 async function collectLinks(tabId) {

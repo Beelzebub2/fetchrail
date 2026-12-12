@@ -19,7 +19,9 @@ for (const family of ["chromium", "firefox"]) {
     "Explicit browser batches bypass automatic capture exclusions");
   const firstNative=f.calls.find(c=>c.method==="addDownloads");
   for(const[key,value]of Object.entries(options))assert.equal(firstNative.params[key],value);
+  f.faults.noBrowserDelivery = true;
   await capture("https://files.test/reject.zip"); assert.equal(f.saved.browserBatch.status,"browser");assert.equal(f.saved.browserBatch.index,1);assert.equal(f.item.paused,false);
+  f.faults.noBrowserDelivery = false;
   assert.equal((await f.send({type:"browserBatchControl",action:"retry"})).ok,true); assert.equal(f.saved.browserBatch.browserDownloadId,undefined);assert.ok(f.saved.browserBatch.attempt>firstAttempt);
   await f.evaluate('finishHandoff('+JSON.stringify({id:firstNative.id,browserId:42,incognito:false,batchId,itemId:firstItem,attempt:firstAttempt,phase:"committed"})+')');
   assert.equal(f.saved.browserBatch.index,1,"A late receipt cannot advance a different item/attempt");

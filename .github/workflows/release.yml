@@ -180,10 +180,12 @@ jobs:
         run: node scripts/test-local-companion.mjs src-tauri/target/release/fetchrail.exe --test-tools
       - name: Install isolated browser qualification runtimes
         run: npx playwright install chromium firefox
-      - name: Qualify actual Chromium normal-session capture
-        run: node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --chromium --normal-only
+      - name: Qualify Chromium site access, worker restart and normal-session capture
+        run: node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --chromium --normal-only --runtime-hosts
       - name: Qualify actual Firefox regular, private and container capture
         run: node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --firefox
+      - name: Check generated file ownership and bytes in Chromium and Firefox
+        run: node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --generated --normal-only
       - name: Retain actual browser qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

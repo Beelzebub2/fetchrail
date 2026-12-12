@@ -41,6 +41,7 @@ type Choice = (allow: boolean) => Promise<void>;
 export function PrivacySettings({ settings, onChoice }: { settings: DownloadSettings; onChoice: Choice }) {
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<string | null>(null), [history, setHistory] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [operations, setOperations] = useState<Report[] | null>(null);
   const [qualityRelease, setQualityRelease] = useState<{ approved: boolean; noticeRevision: string } | null>(null);
   const [delivery, setDelivery] = useState<ReliabilityDelivery | null>(null);
@@ -98,14 +99,18 @@ export function PrivacySettings({ settings, onChoice }: { settings: DownloadSett
     try { await onChoice(allow); } catch (error) { setError(String(error)); } finally { setBusy(false); }
   }
   return <section aria-labelledby="privacy-title">
-    <PageHead id="privacy-title" icon={Monitor} title="Privacy">Your choice, saved immediately.</PageHead>
+    <PageHead id="privacy-title" icon={Monitor} title="Privacy">These choices save immediately. All download features work with sharing off.</PageHead>
     <section className="card rise privacy-card">
-      <div className="card-head"><h2>Optional improvement analytics</h2><p role="status">Analytics is {enabled(settings.analyticsConsent) ? "on" : "off"}.</p></div>
-      <label className="check"><input type="checkbox" checked={!!enabled(settings.analyticsConsent)} disabled={busy} onChange={event => void choose(event.target.checked)} />Allow optional improvement analytics</label>
-      <Details />
+      <div className="card-head"><h2>Usage analytics</h2><p role="status">Analytics is {enabled(settings.analyticsConsent) ? "on" : "off"}.</p></div>
+      <p>Share grouped feature counts and file size ranges with Fetchrail. Reports exclude URLs, file names and cookies. Cloudflare sees your IP in transit.</p>
+      <label className="privacy-switch"><input type="checkbox" className="switch" checked={!!enabled(settings.analyticsConsent)} disabled={busy} onChange={event => void choose(event.target.checked)} />Share grouped usage counts</label>
+      <details className="settings-more"><summary>Data collected, retention and opting out</summary><Details /></details>
     </section>
     <section className="card rise privacy-card">
-      <div className="card-head"><h2>Optional download reliability analytics</h2><p role="status">Reliability analytics is {qualityOn ? "on" : "off"}.</p></div>
+      <div className="card-head"><h2>Download reliability</h2><p role="status">Reliability analytics is {qualityOn ? "on" : "off"}.</p></div>
+      <p>Share grouped download outcomes, error types and timing ranges with Fetchrail. Reports exclude sources and sign-in details. Cloudflare sees your IP in transit.</p>
+      <label className="privacy-switch"><input type="checkbox" className="switch" checked={!!qualityAllowed} disabled={busy || !qualityRelease} onChange={e => void privacyAction("set_quality_consent", { enabled: e.target.checked })} />Share download reliability reports</label>
+      <details className="settings-more"><summary>Report contents, delivery and retention</summary>
       <p>This separate choice covers product-quality-v3. Earlier improvement or reliability choices do not enable it. Every download feature works with both choices off.</p>
       <p>If you allow it, Fetchrail sends app release, broad OS/architecture, combined HTTP/torrent admission and outcome counts, size bands, fixed retry/error categories and duration distributions. Completed HTTP downloads also contribute a coarse body delivery rate by size band. That rate includes processing, retries and speed limits; it does not measure your connection's capacity. HTTP durable completion follows verification, publication and saved catalog acknowledgement. Torrent selected-ready is a separate observation that does not claim disk durability.</p>
       <p><strong>Exactly what is excluded:</strong> sources, paths, credentials, arbitrary error text, exact client event times, exact byte/rate values, per-download records, and user/device/session/transfer IDs. Only newly admitted transfers in this consent period qualify. Reports carry a random number for each batch so retrying that same batch does not count twice, plus a declared production or controlled-test category. These fields are not user or device IDs and do not authenticate a caller.</p>
@@ -114,43 +119,58 @@ export function PrivacySettings({ settings, onChoice }: { settings: DownloadSett
         <p>Size bands are unknown, below 10 MiB, 10 MiB to below 1 GiB, 1–4 GiB, 4–16 GiB, 16–64 GiB and 64 GiB or more. HTTP end-to-end duration upper bounds are 1, 5, 10, 30, 60, 90, 120, 150, 180, 210, 240, 300, 600 and 1,800 seconds, then overflow. Body delivery rate upper bounds are 1, 5, 10, 20, 40, 60, 80, 100, 110, 120, 140, 180, 250 and 500 decimal MB/s, then overflow. Worker duration bounds remain 10, 100, 1,000, 10,000, 60,000, 300,000 and 1,800,000 milliseconds, then overflow; worker durations can overlap. Missing measurements and clipped counters are flagged. Preview shows the actual fields with a newly generated example batch number.</p>
       </details>
       <p>Recipient: Fetchrail/RRMTools on Cloudflare. Protected daily aggregates last 30 UTC days. Random batch receipts and their payload hashes last eight days for duplicate detection; no raw report is stored there. Recovery copies may retain deleted data for another 30 days. Cloudflare sees IPs in transit and may process security metadata internationally; EU-only processing and absolute anonymity are not promised. Groups below five report batches are suppressed; five batches do not mean five people. Contact support.fetchrail@rrmtools.uk for privacy requests.</p>
-      {!qualityRelease?.approved && <p>Expanded remote collection is disabled in this build. A saved choice alone does not activate it.</p>}
+      </details>
+      {qualityRelease && !qualityRelease.approved && <p>This build cannot send reliability reports, even with a saved choice.</p>}
       {settings.qualityConsent?.enabled && qualityRelease && !qualityAllowed && <p>Your previous reliability choice does not apply to the current notice. A fresh choice is required.</p>}
-      <label className="check"><input type="checkbox" checked={!!qualityAllowed} disabled={busy || !qualityRelease} onChange={e => void privacyAction("set_quality_consent", { enabled: e.target.checked })} />Allow optional download reliability analytics</label>
-      <button className="secondary-button" disabled={busy} onClick={() => void invoke("quality_preview").then(data => setPreview(data ? JSON.stringify(data, null, 2) : "No reliability payload: this purpose is off.")).catch(e => setError(String(e)))}>Preview reliability payload</button>
+      <div className="extension-actions">
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => void invoke("quality_preview").then(data => setPreview(data ? JSON.stringify(data, null, 2) : "No report to preview. Download reliability sharing is off.")).catch(e => setError(String(e)))}>Preview report</button>
+        <button type="button" className="secondary-button" disabled={busy} onClick={() => void invoke<ReliabilityDelivery>("quality_delivery_status").then(setDelivery).catch(() => setError("Could not read reliability delivery status. Please retry."))}>Refresh delivery status</button>
+      </div>
       {preview !== null && <pre className="health-preview" tabIndex={0}>{preview}</pre>}
-      <section aria-label="Reliability delivery status">
-        <h3>Delivery on this device</h3>
-        {delivery ? <>
+      <section aria-label="Reliability delivery status" className="delivery-status">
+        <h3>Report delivery</h3>
+        {delivery && !delivery.pendingBatches && !delivery.acknowledgedBatches && !delivery.attemptedBatches && !delivery.expiredBatches && !delivery.overflowDroppedBatches && !delivery.rejectedBatches && !delivery.storageError && !delivery.collecting
+          ? <p>No reports waiting or sent since your last choice.</p>
+          : delivery ? <>
           <p>{delivery.pendingBatches} batches pending ({Math.ceil(delivery.pendingBytes / 1024)} KiB); {delivery.acknowledgedBatches} acknowledged in this consent period.</p>
           <p>{delivery.attemptedBatches} delivery attempts; {delivery.expiredBatches} expired, {delivery.overflowDroppedBatches} dropped at the queue limit, {delivery.rejectedBatches} permanently rejected.</p>
           {delivery.oldestAgeSeconds !== null && <p>Oldest pending batch: about {Math.ceil(delivery.oldestAgeSeconds / 60)} minutes. Next attempt in about {Math.ceil((delivery.nextAttemptSeconds ?? 0) / 60)} minutes while Fetchrail is running.</p>}
           {delivery.collecting && !delivery.configured && <p role="alert">Private delivery storage is unavailable. Pending evidence may be lost on exit.</p>}
           {delivery.storageError && <p role="alert">{delivery.storageError}</p>}
         </> : <p>Delivery status is unavailable.</p>}
-        <button className="secondary-button" disabled={busy} onClick={() => void invoke<ReliabilityDelivery>("quality_delivery_status").then(setDelivery).catch(() => setError("Could not read reliability delivery status. Please retry."))}>Refresh reliability delivery status</button>
       </section>
     </section>
     <section className="card rise privacy-card">
       <h2>Local troubleshooting history</h2>
-      <p>Recent numeric operational evidence stays in memory for your downloads, including before you open Troubleshoot. It is lost on exit or a hard crash. This does not authorize remote analytics or support sharing.</p>
-      <p>Imports and browser handoffs may fail before a download exists. Their latest 20 source-free operation reports remain available here, separately from fleet counts.</p>
-      <button className="secondary-button" disabled={busy} onClick={() => void invoke<Report[]>("recent_operation_health").then(setOperations).catch(e => setError(String(e)))}>Inspect recent imports and browser handoffs</button>
+      <p>Recent troubleshooting data stays in memory until you quit. You can inspect the last 20 import and browser handoff reports here, even if a download never started.</p>
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => void invoke<Report[]>("recent_operation_health").then(setOperations).catch(e => setError(String(e)))}>View recent imports and browser transfers</button>
       {operations !== null && <section aria-label="Recent pre-admission observations">{operations.length ? operations.map((report, i) => <DownloadHealth key={i} initialReport={report} />) : <p>No import or browser handoff observations in this session.</p>}</section>}
-      <p>Optional crash breadcrumbs save sanitized checkpoints at most every 30 seconds: up to 20 reports for 7 days, protected with Windows account encryption or private Linux permissions. The final seconds before a crash may be missing. Inspect and delete below. This separate local choice is off by default.</p>
-      <label className="check"><input type="checkbox" checked={!!settings.localCrashHistory} disabled={busy} onChange={e => void privacyAction("set_local_crash_history", { enabled: e.target.checked })} />Keep optional local crash breadcrumbs</label>
+      <p>Keep up to 20 reports on this device for 7 days to troubleshoot crashes. Fetchrail saves at most once every 30 seconds, so the final seconds may be missing. Windows uses account encryption and Linux uses private file permissions.</p>
+      <label className="privacy-switch"><input type="checkbox" className="switch" checked={!!settings.localCrashHistory} disabled={busy} onChange={e => void privacyAction("set_local_crash_history", { enabled: e.target.checked })} />Save crash reports on this device</label>
       <section aria-label="Local history save status">
-        <p role="status">{!settings.localCrashHistory ? "Local crash breadcrumbs are off." : historyStatusUnavailable ? "Local history save status is unavailable." : !historySave ? "Checking local history save status…" : historySave.error ? "Local crash breadcrumbs need attention." : historySave.lastSuccessfulSaveAt == null ? "Local crash breadcrumbs are on; waiting for the first successful save in this session." : "Local crash breadcrumbs are on; a save has completed in this session."}</p>
+        <p role="status">{!settings.localCrashHistory ? "Crash reports are off." : historyStatusUnavailable ? "Local history save status is unavailable." : !historySave ? "Checking local history save status…" : historySave.error ? "Crash reports need attention." : historySave.lastSuccessfulSaveAt == null ? "Waiting for the first local save since launch." : "Crash reports are on. A report was saved during this session."}</p>
         {historySave?.lastSuccessfulSaveAt != null && <p>Last successful local history save: {new Date(historySave.lastSuccessfulSaveAt * 1000).toLocaleString()}. Later in-memory observations may not be saved yet.</p>}
         {historySave?.error && <p role="alert">{historyErrors[historySave.error] ?? "Local history storage needs attention. Inspect saved history before retrying."}</p>}
         {historyStatusUnavailable && <p role="alert">Could not confirm whether local history was saved. Refresh the status before relying on it.</p>}
-        <button className="secondary-button" disabled={busy} onClick={() => void refreshHistoryStatus()}>Refresh local history save status</button>
+        <button type="button" className="secondary-button" disabled={busy} onClick={() => void refreshHistoryStatus()}>Refresh save status</button>
       </section>
-      <button className="secondary-button" disabled={busy} onClick={() => void inspectHistory()}>Inspect saved local history</button>
-      <button className="secondary-button" disabled={busy} onClick={() => void privacyAction("clear_local_health_history").then(deleted => { if (deleted) { setHistory(null); setOperations(null); } })}>Delete local diagnostic history</button>
+      <div className="extension-actions">
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => void inspectHistory()}>View saved history</button>
+      <button type="button" className="ghost-button delete-history" disabled={busy} aria-expanded={confirmDelete} onClick={() => setConfirmDelete(!confirmDelete)}>Delete local diagnostic history</button>
+      </div>
+      {confirmDelete && <div role="group" className="confirm-history" aria-label="Confirm history deletion">
+        <p>Delete the diagnostic history on this device? This can’t be undone. Your downloaded files and sharing choices stay the same.</p>
+        <div className="extension-actions">
+          <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirmDelete(false)}>Keep history</button>
+          <button type="button" className="primary-button danger" disabled={busy} onClick={async () => {
+            setConfirmDelete(false);
+            if (await privacyAction("clear_local_health_history")) { setHistory(null); setOperations(null); }
+          }}>Confirm deletion</button>
+        </div>
+      </div>}
       {history !== null && <pre className="health-preview" tabIndex={0}>{history}</pre>}
     </section>
-    {error && <p role="alert" className="extension-error">{error}</p>}
+    {error && <p role="alert" className="extension-error privacy-error">{error}</p>}
   </section>;
 }
 

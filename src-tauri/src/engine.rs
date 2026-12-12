@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -29,6 +29,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
+mod browser_delivery;
 mod browser_ranges;
 mod grow;
 mod mirrors;
@@ -1640,6 +1641,7 @@ pub struct DownloadManager {
     dispatch_wake: tokio::sync::Notify,
     dispatch_suspended: AtomicBool,
     prompt_pins: prompt_pins::PromptPins,
+    dismissed_browser_deliveries: Mutex<VecDeque<String>>,
 }
 
 #[derive(Default)]
@@ -2078,6 +2080,7 @@ impl DownloadManager {
             bandwidth_broker: Mutex::new((Instant::now(), 0, (false, false), (0, 0))),
             dispatch_suspended: AtomicBool::new(false),
             prompt_pins: Default::default(),
+            dismissed_browser_deliveries: Mutex::new(VecDeque::new()),
             settings: RwLock::new(settings),
             queues: RwLock::new(queues),
             data_dir,
@@ -2446,6 +2449,9 @@ impl DownloadManager {
 
     pub(crate) async fn retry_browser_activations(self: &Arc<Self>) {
         for record in self.list().await {
+            if browser_delivery::is_browser_delivery(&record) {
+                continue;
+            }
             if record
                 .extra
                 .get("handoffActivationPending")
@@ -4223,8 +4229,18 @@ impl DownloadManager {
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
+        let is_attachment = response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"));
         if let Some(expected) = expected_mime.filter(|value| !value.trim().is_empty()) {
-            if !browser_mime_compatible(expected, mime) {
+            let expected_norm = normalize_browser_mime(expected);
+            let actual_norm = mime.map(normalize_browser_mime).unwrap_or_default();
+            let attachment_non_html =
+                is_attachment && !is_html_mime(&expected_norm) && !is_html_mime(&actual_norm);
+            if !attachment_non_html && !browser_mime_compatible(expected, mime) {
                 return Err(
                     "The server returned a different content type outside the browser session."
                         .into(),
@@ -4232,18 +4248,23 @@ impl DownloadManager {
             }
         }
         let validator = representation_validator(response.headers());
+        let mut etag_matched = false;
         if let Some(expected) = expected_etag
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
+            let actual_raw = response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim);
             let mismatch = if let Some(expected_strong) = strong_etag_value(expected) {
-                strong_etag(response.headers()).as_ref() != Some(&expected_strong)
+                let actual_strong = strong_etag(response.headers());
+                etag_matched = actual_strong.as_ref() == Some(&expected_strong);
+                !etag_matched
             } else {
-                response
-                    .headers()
-                    .get(header::ETAG)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|actual| actual.trim() != expected)
+                etag_matched = actual_raw.is_some_and(|actual| actual == expected);
+                actual_raw.is_some_and(|actual| actual != expected)
             };
             if mismatch {
                 return Err("The file identity changed outside the browser session. Finish it in the browser.".into());
@@ -4251,15 +4272,9 @@ impl DownloadManager {
         }
         let suggested_file_name = file_name_from_headers(response.headers());
         let known_matching_size = total.is_some_and(|n| n > 0) && total == expected_bytes;
-        let is_attachment = response
-            .headers()
-            .get(CONTENT_DISPOSITION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"));
         let verified_attachment =
             is_attachment && (total.is_some_and(|n| n > 0) || suggested_file_name.is_some());
-        if validator.is_none() && !known_matching_size && !verified_attachment {
+        if validator.is_none() && !etag_matched && !known_matching_size && !verified_attachment {
             return Err(
                 "This source has no stable file identity. Finish it in the browser.".into(),
             );
@@ -4514,6 +4529,11 @@ impl DownloadManager {
             record.status = DownloadStatus::Paused;
             record.speed_bps = 0;
             record.eta_seconds = None;
+            if browser_delivery::is_browser_delivery(&record) {
+                record
+                    .extra
+                    .insert("browserDeliveryControl".into(), json!("pause"));
+            }
             if let Some(torrent) = &mut record.torrent {
                 torrent.upload_speed_bps = 0;
             }
@@ -4532,6 +4552,10 @@ impl DownloadManager {
         let _dispatch = self.dispatch_lock.lock().await;
         self.reject_diagnostics()?;
         let task = self.task(id).await?;
+        if browser_delivery::is_browser_delivery(&*task.record.read().await) {
+            drop(_dispatch);
+            return self.resume_browser_delivery(id).await;
+        }
         let persist = self.persist_lock.lock().await;
         let previous = task.record.read().await.clone();
         let snapshot = {
@@ -4587,6 +4611,7 @@ impl DownloadManager {
                 .await?;
             task.running.store(false, Ordering::Release);
         }
+        let mut browser_stream_key: Option<String> = None;
         let snapshot = {
             let mut record = task.record.write().await;
             if matches!(
@@ -4601,6 +4626,23 @@ impl DownloadManager {
             record.status = DownloadStatus::Cancelled;
             record.extra.remove("handoffActivationPending");
             record.extra.remove("handoffDisposition");
+            if browser_delivery::is_browser_delivery(&record) {
+                record
+                    .extra
+                    .insert("browserDeliveryControl".into(), json!("cancel"));
+                record
+                    .extra
+                    .insert("browserDeliveryState".into(), json!("cancelled"));
+                record.extra.remove("browserDeliverySourcePath");
+                if let Some(key) = browser_delivery::browser_delivery_handoff_key(&record) {
+                    let key_owned = key.to_owned();
+                    browser_delivery::record_dismissed_delivery(
+                        &self.dismissed_browser_deliveries,
+                        &key_owned,
+                    );
+                    browser_stream_key = Some(key_owned);
+                }
+            }
             record.speed_bps = 0;
             record.eta_seconds = None;
             if let Some(torrent) = &mut record.torrent {
@@ -4609,6 +4651,9 @@ impl DownloadManager {
             record.finished_at = Some(Utc::now());
             record.clone()
         };
+        if let Some(key) = browser_stream_key {
+            browser_delivery::cleanup_browser_stream_file(&key).await;
+        }
         self.persist_records()
             .await
             .map_err(|error| error.to_string())?;
@@ -4715,6 +4760,16 @@ impl DownloadManager {
             return Err("Pause or cancel the download before removing it.".into());
         }
         let record = task.record.read().await.clone();
+        if browser_delivery::is_browser_delivery(&record) {
+            if let Some(key) = browser_delivery::browser_delivery_handoff_key(&record) {
+                let key_owned = key.to_owned();
+                browser_delivery::record_dismissed_delivery(
+                    &self.dismissed_browser_deliveries,
+                    &key_owned,
+                );
+                browser_delivery::cleanup_browser_stream_file(&key_owned).await;
+            }
+        }
         let part_dir = self.part_dir(&task, id);
         // Do this before discarding the only ownership proof. A failed cleanup
         // leaves both the history entry and checkpoints available for retry.
@@ -9656,6 +9711,17 @@ fn normalize_browser_mime(raw: &str) -> String {
             "application/x-apple-diskimage".into()
         }
         "audio/mp3" | "audio/x-mp3" => "audio/mpeg".into(),
+        "image/jpg" => "image/jpeg".into(),
+        "application/x-pdf" => "application/pdf".into(),
+        "video/x-m4v" => "video/mp4".into(),
+        "audio/x-m4a" | "audio/mp4a-latm" => "audio/mp4".into(),
+        "text/javascript" | "application/x-javascript" => "application/javascript".into(),
+        "application/x-json" => "application/json".into(),
+        "text/xml" | "application/x-xml" => "application/xml".into(),
+        "text/x-yaml" | "application/x-yaml" => "text/yaml".into(),
+        "application/x-csv" | "text/x-csv" => "text/csv".into(),
+        "application/x-debian-package" => "application/vnd.debian.binary-package".into(),
+        "application/x-redhat-package-manager" => "application/x-rpm".into(),
         _ => base,
     }
 }
@@ -9821,7 +9887,8 @@ fn record_is_dispatch_ready(
     paused_queues: &[String],
     now: DateTime<Utc>,
 ) -> bool {
-    if require_committed_handoff(record).is_err()
+    if browser_delivery::is_browser_delivery(record)
+        || require_committed_handoff(record).is_err()
         || !matches!(
             record.status,
             DownloadStatus::Queued | DownloadStatus::Scheduled

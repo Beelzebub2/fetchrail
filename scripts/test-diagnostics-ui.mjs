@@ -112,7 +112,8 @@ try {
   await page.getByRole("tab",{name:"Performance",exact:true}).click();
   await page.getByRole("button",{name:"Hardware diagnostics",exact:true}).click();
   await page.getByRole("heading",{name:"Diagnostics",exact:true}).waitFor();
-  assert.equal(await page.locator(".save-dock").evaluate(el => el.classList.contains("shown")),false);
+  assert.ok(await page.locator(".save-dock.shown").isVisible(), "A draft remains accessible across sections");
+  assert.ok(await page.evaluate(() => document.querySelector("main.content").getBoundingClientRect().bottom <= document.querySelector(".save-dock").getBoundingClientRect().top + 1), "Pending changes must not cover diagnostics");
   assert.equal(await page.evaluate(() => window.testCalls.filter(call=>call.name==="patch_settings").length),0);
   await page.waitForTimeout(600);
   const moving = selector => page.locator(selector).first().evaluate(el => getComputedStyle(el).animationName);
@@ -201,7 +202,7 @@ try {
   await page.locator(".content").evaluate(el=>el.scrollTop=0);
   await page.waitForTimeout(500);
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Report must fit the supported desktop minimum width");
-  assert.equal(await page.locator(".save-state i").evaluate(el=>el.getBoundingClientRect().width),7,"Save-state dot cannot shrink under the clipped narrow-layout label");
+  assert.equal(await page.locator("#settings-tab-general i").evaluate(el=>el.getBoundingClientRect().width),7,"Pending edits remain marked on General at minimum width");
   await page.screenshot({path:join(output,"diagnostics-report-desktop-minimum.png"),fullPage:true});
   await page.setViewportSize({width:1280,height:1000});
   await page.locator(".content").evaluate(el=>el.scrollTop=0);

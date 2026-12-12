@@ -36,6 +36,21 @@ pub enum NativeMethod {
     ControlDownload,
     ShowApp,
     ReservePrompt,
+    SyncBrowserDownload,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum BrowserDeliveryPhase {
+    Start,
+    Progress,
+    Complete,
+    Failed,
+    Status,
+    StreamBegin,
+    StreamChunk,
+    StreamFinish,
+    StreamAbort,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,6 +74,18 @@ pub struct NativeParams {
     pub download_id: Option<Uuid>,
     pub action: Option<DownloadAction>,
     pub speed_limit_bps: Option<u64>,
+    pub phase: Option<BrowserDeliveryPhase>,
+    pub url: Option<String>,
+    pub suggested_file_name: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: Option<u64>,
+    pub speed_bps: Option<u64>,
+    pub mime: Option<String>,
+    pub reason: Option<String>,
+    pub source_path: Option<String>,
+    pub chunk_base64: Option<String>,
+    pub chunk_seq: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,10 +363,132 @@ pub fn validate_request(request: &NativeRequest) -> Result<(), String> {
                 return Err("Download controls require a download id and an action.".into());
             }
         }
+        NativeMethod::SyncBrowserDownload => {
+            Uuid::parse_str(
+                request
+                    .params
+                    .handoff_id
+                    .as_deref()
+                    .ok_or("Handoff id is required.")?,
+            )
+            .map_err(|_| "Handoff id must be a UUID.")?;
+            let phase = request
+                .params
+                .phase
+                .ok_or("Browser delivery phase is required.")?;
+            if !request.params.items.is_empty() {
+                return Err("Browser delivery updates must not include session items.".into());
+            }
+            if let Some(url) = &request.params.url {
+                if url.len() > MAX_BROWSER_URL_BYTES || url.chars().any(char::is_control) {
+                    return Err("Invalid browser delivery URL.".into());
+                }
+                let parsed =
+                    Url::parse(url).map_err(|_| "Invalid browser delivery URL.".to_string())?;
+                if !matches!(
+                    parsed.scheme(),
+                    "http" | "https" | "blob" | "data" | "filesystem" | "browser"
+                ) {
+                    return Err("Unsupported browser delivery URL scheme.".into());
+                }
+            }
+            if request
+                .params
+                .suggested_file_name
+                .as_ref()
+                .is_some_and(|name| name.len() > 255 || name.chars().any(char::is_control))
+            {
+                return Err("Suggested file names can be at most 255 bytes.".into());
+            }
+            if request
+                .params
+                .mime
+                .as_ref()
+                .is_some_and(|mime| mime.len() > 255 || mime.chars().any(char::is_control))
+            {
+                return Err("Invalid browser content type.".into());
+            }
+            if request.params.reason.as_ref().is_some_and(|reason| {
+                reason.is_empty()
+                    || reason.len() > 40
+                    || !reason
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            }) {
+                return Err("Invalid browser delivery reason.".into());
+            }
+            if request.params.source_path.as_ref().is_some_and(|path| {
+                path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control)
+            }) {
+                return Err("Invalid browser delivery source path.".into());
+            }
+            if request
+                .params
+                .error
+                .as_ref()
+                .is_some_and(|err| err.len() > 500 || err.chars().any(char::is_control))
+            {
+                return Err("Invalid browser delivery error message.".into());
+            }
+            if request.params.queue.as_ref().is_some_and(|queue| {
+                queue.trim().is_empty()
+                    || queue.chars().count() > 48
+                    || queue.chars().any(char::is_control)
+            }) {
+                return Err("Invalid queue name.".into());
+            }
+            if matches!(
+                phase,
+                BrowserDeliveryPhase::Start | BrowserDeliveryPhase::StreamBegin
+            ) {
+                if !matches!(
+                    request.params.source,
+                    Some(BrowserSource::ClickMonitor | BrowserSource::BrowserBatch)
+                ) {
+                    return Err("Browser delivery start requires a captured browser source.".into());
+                }
+                if request.params.url.is_none() && request.params.suggested_file_name.is_none() {
+                    return Err("Browser delivery start requires a URL or filename.".into());
+                }
+            }
+            if phase == BrowserDeliveryPhase::Complete && request.params.source_path.is_none() {
+                return Err("Browser delivery completion requires a source path.".into());
+            }
+            if phase == BrowserDeliveryPhase::StreamChunk {
+                if request.params.chunk_seq.is_none() {
+                    return Err("Browser stream chunk requires a sequence number.".into());
+                }
+                match request.params.chunk_base64.as_deref() {
+                    Some(chunk)
+                        if !chunk.is_empty()
+                            && chunk.len() <= 360_000
+                            && !chunk.chars().any(char::is_control) => {}
+                    _ => return Err("Invalid browser stream chunk payload.".into()),
+                }
+            } else if request.params.chunk_base64.is_some() || request.params.chunk_seq.is_some() {
+                return Err("Stream chunk data is only accepted during streamChunk.".into());
+            }
+        }
+    }
+    if (request.params.phase.is_some()
+        || request.params.url.is_some()
+        || request.params.suggested_file_name.is_some()
+        || request.params.total_bytes.is_some()
+        || request.params.downloaded_bytes.is_some()
+        || request.params.speed_bps.is_some()
+        || request.params.mime.is_some()
+        || request.params.reason.is_some()
+        || request.params.source_path.is_some()
+        || request.params.chunk_base64.is_some()
+        || request.params.chunk_seq.is_some()
+        || request.params.error.is_some())
+        && request.method != NativeMethod::SyncBrowserDownload
+    {
+        return Err("Browser delivery fields are only accepted by syncBrowserDownload.".into());
     }
     if !matches!(
         request.method,
-        NativeMethod::AddDownloads | NativeMethod::AddTorrents
+        NativeMethod::AddDownloads | NativeMethod::AddTorrents | NativeMethod::SyncBrowserDownload
     ) && ((!request.params.items.is_empty() && request.method != NativeMethod::ReservePrompt)
         || (request.params.source.is_some() && request.method != NativeMethod::CommitHandoff)
         || request.params.connections.is_some()
@@ -376,7 +525,9 @@ pub fn validate_request(request: &NativeRequest) -> Result<(), String> {
     if request.params.directory.is_some() || request.params.expected_sha256.is_some() {
         if !matches!(
             request.method,
-            NativeMethod::AddDownloads | NativeMethod::AddTorrents
+            NativeMethod::AddDownloads
+                | NativeMethod::AddTorrents
+                | NativeMethod::SyncBrowserDownload
         ) {
             return Err("File options are only accepted by addDownloads.".into());
         }
@@ -410,11 +561,17 @@ pub fn validate_request(request: &NativeRequest) -> Result<(), String> {
                 | NativeMethod::CommitHandoff
                 | NativeMethod::AbortHandoff
                 | NativeMethod::ReservePrompt
+                | NativeMethod::SyncBrowserDownload
         )
     {
         return Err("Handoff id is only accepted by handoff controls.".into());
     }
-    if request.params.auto_start.is_some() && request.method != NativeMethod::CommitHandoff {
+    if request.params.auto_start.is_some()
+        && !matches!(
+            request.method,
+            NativeMethod::CommitHandoff | NativeMethod::SyncBrowserDownload
+        )
+    {
         return Err("Auto-start is only accepted by commitHandoff.".into());
     }
     Ok(())
@@ -568,5 +725,83 @@ mod tests {
         assert!(validate_request(&req).is_err());
         req.params = NativeParams::default();
         assert!(validate_request(&req).is_ok());
+    }
+
+    #[test]
+    fn validates_sync_browser_download_across_phases_and_rejects_bad_inputs() {
+        let mut req = NativeRequest {
+            v: NATIVE_PROTOCOL_VERSION,
+            id: Uuid::new_v4().to_string(),
+            method: NativeMethod::SyncBrowserDownload,
+            params: NativeParams {
+                handoff_id: Some(Uuid::new_v4().to_string()),
+                phase: Some(BrowserDeliveryPhase::Start),
+                source: Some(BrowserSource::ClickMonitor),
+                url: Some("blob:https://wetransfer.com/uuid-123".into()),
+                suggested_file_name: Some("kit.zip".into()),
+                reason: Some("STAGE_HTTP_ERROR".into()),
+                ..NativeParams::default()
+            },
+        };
+        assert!(validate_request(&req).is_ok());
+        req.params.url = Some("data:text/plain;base64,SGVsbG8=".into());
+        assert!(validate_request(&req).is_ok());
+        req.params.url = Some("file:///C:/secret.txt".into());
+        assert!(validate_request(&req).is_err());
+        req.params.url = Some("https://wetransfer.com/download/local-bartender".into());
+        req.params.reason = Some("bad reason".into());
+        assert!(validate_request(&req).is_err());
+        req.params.reason = Some("NOT_HTTP".into());
+        req.params.phase = Some(BrowserDeliveryPhase::Complete);
+        assert!(
+            validate_request(&req).is_err(),
+            "Complete requires sourcePath"
+        );
+        req.params.source_path = Some("C:\\Users\\test\\Downloads\\kit.zip".into());
+        assert!(validate_request(&req).is_ok());
+        req.params.source_path = Some("C:\\bad\npath".into());
+        assert!(validate_request(&req).is_err());
+        req.params.source_path = Some("C:\\Users\\test\\Downloads\\kit.zip".into());
+        req.method = NativeMethod::Ping;
+        assert!(validate_request(&req).is_err());
+
+        // Stream phases validation.
+        let mut stream_req = NativeRequest {
+            v: NATIVE_PROTOCOL_VERSION,
+            id: Uuid::new_v4().to_string(),
+            method: NativeMethod::SyncBrowserDownload,
+            params: NativeParams {
+                handoff_id: Some(Uuid::new_v4().to_string()),
+                phase: Some(BrowserDeliveryPhase::StreamBegin),
+                source: Some(BrowserSource::ClickMonitor),
+                url: Some("https://wetransfer.com/download/local-bartender".into()),
+                suggested_file_name: Some("kit.zip".into()),
+                ..NativeParams::default()
+            },
+        };
+        assert!(validate_request(&stream_req).is_ok());
+        stream_req.params.chunk_base64 = Some("QQ==".into());
+        assert!(
+            validate_request(&stream_req).is_err(),
+            "chunk data rejected outside StreamChunk"
+        );
+        stream_req.params.phase = Some(BrowserDeliveryPhase::StreamChunk);
+        assert!(
+            validate_request(&stream_req).is_err(),
+            "StreamChunk requires chunkSeq"
+        );
+        stream_req.params.chunk_seq = Some(0);
+        assert!(validate_request(&stream_req).is_ok());
+        stream_req.params.chunk_base64 = Some("a".repeat(360_001));
+        assert!(
+            validate_request(&stream_req).is_err(),
+            "oversized chunk rejected"
+        );
+        stream_req.params.chunk_base64 = None;
+        stream_req.params.chunk_seq = None;
+        stream_req.params.phase = Some(BrowserDeliveryPhase::StreamFinish);
+        assert!(validate_request(&stream_req).is_ok());
+        stream_req.params.phase = Some(BrowserDeliveryPhase::StreamAbort);
+        assert!(validate_request(&stream_req).is_ok());
     }
 }

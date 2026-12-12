@@ -379,7 +379,7 @@ try {
   await page.getByRole("button", { name: /Fresh queue/ }).waitFor();
   await page.goto(base);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("heading", { name: "Background behavior" }).waitFor();
+  await page.getByRole("heading", { name: "Startup and updates" }).waitFor();
   for (const width of [960, 1280, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     for (const state of ["failed", "ready"]) {
@@ -418,16 +418,16 @@ try {
   }
   await page.locator('[aria-label="Version and updates"]').getByRole("button", { name: "Restart to update" }).click();
   await page.getByRole("alert").filter({ hasText: "Could not restart Fetchrail: test launch failure" }).waitFor();
-  assert.equal(await page.getByRole("heading", { name: "Background behavior" }).isVisible(), true, "A failed relaunch must keep the app open and explain the error.");
+  assert.equal(await page.getByRole("heading", { name: "Startup and updates" }).isVisible(), true, "A failed relaunch must keep the app open and explain the error.");
   await page.getByRole("button", { name: "Dismiss error" }).click();
   await page.locator(".top-rail").getByRole("button", { name: /Restart to update/ }).click();
   await page.getByRole("alert").filter({ hasText: "Could not restart Fetchrail: test launch failure" }).waitFor();
   assert.equal(await page.evaluate(() => window.testCalls.filter((call) => call.name === "restart_app").length), 2);
 
-  // One navigation strip: the rail's second row swaps to the settings sections, and unsaved changes wait in a bar.
+  // The settings tab bar replaces the download tabs. Pending edits stay visible across sections.
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(base);
-  const rail = page.locator(".top-rail");
+  const rail = page.locator(".settings-nav");
   const gear = page.getByRole("button", { name: "Settings", exact: true });
   const dockShown = () => page.locator(".save-dock").evaluate((bar) => bar.classList.contains("shown"));
   const glide = () => page.locator(".tab-glide").evaluate((bar) => ({ opacity: bar.style.opacity, transform: bar.style.transform }));
@@ -518,7 +518,7 @@ try {
   assert.equal((await glide()).opacity, "0", "A queue filter has no tab to underline.");
   await page.getByRole("button", { name: /^Default/ }).click();
   assert.equal((await glide()).opacity, "1");
-  const underAll = (await glide()).transform;
+  assert.ok((await glide()).transform, "The active downloads view has an underline.");
   assert.equal(await page.locator(".download-row").first().evaluate((row) => getComputedStyle(row).borderTopLeftRadius), "14px", "Each download is its own card.");
   const thumb = () => page.locator(".segmented").evaluate((group) => getComputedStyle(group, "::before").transform);
   const thumbAtStatus = await thumb();
@@ -559,8 +559,8 @@ try {
   assert.equal(await page.getByRole("button", { name: /^All downloads/ }).count(), 0, "The view tabs give way to the settings sections.");
   assert.equal(await page.getByRole("heading", { name: "Settings", exact: true }).count(), 0, "There is no shared Settings page head.");
   assert.equal(await page.getByRole("button", { name: "Download options", exact: true }).count(), 1, "The paste field keeps its options button.");
-  assert.notEqual((await glide()).transform, underAll, "The same underline moves to the current settings section.");
-  await rail.getByRole("status").filter({ hasText: "All changes saved" }).waitFor();
+  assert.equal(await rail.locator("[aria-selected=true]").getAttribute("id"), "settings-tab-general", "The tab bar marks the active settings section.");
+  await page.waitForFunction(() => !document.querySelector(".settings-index i"));
   assert.equal(await dockShown(), false, "The save bar stays away until something changes.");
 
   await page.getByRole("button", { name: "Azure", exact: true }).click();
@@ -571,6 +571,8 @@ try {
   assert.equal(await dockShown(), false, "A look applies at once and never raises the save bar.");
   const saves = () => page.evaluate(() => window.testCalls.filter((call) => call.name === "patch_settings").length);
   const before = await saves();
+  assert.ok(await page.locator(".accent-field").isVisible(), "The color field is always available on General.");
+  await page.locator(".accent-field").scrollIntoViewIfNeeded();
   const field = await page.locator(".accent-field").boundingBox();
   await page.mouse.move(field.x + field.width * 0.2, field.y + field.height * 0.5);
   await page.mouse.down();
@@ -590,13 +592,13 @@ try {
   await page.waitForFunction((azure) => window.testSettings.accent === azure, savedAccent("azure"));
   const tray = page.getByRole("checkbox", { name: /^Minimize to tray on close/ });
   await tray.uncheck();
-  await rail.getByRole("status").filter({ hasText: "1 unsaved change" }).waitFor();
+  await rail.locator("#settings-tab-general i").waitFor();
   assert.equal(await dockShown(), true);
   await page.getByRole("checkbox", { name: /^Launch when you sign in/ }).check();
   await page.locator(".save-dock").getByText("2 unsaved changes", { exact: true }).waitFor();
   await page.screenshot({ path: join(output, "settings-unsaved.png") });
 
-  await page.getByRole("button", { name: "Downloads", exact: true }).click();
+  await page.getByRole("button", { name: "Back to downloads", exact: true }).click();
   await page.getByRole("button", { name: /^All downloads/ }).waitFor();
   assert.equal(await dockShown(), false);
   assert.equal(await gear.locator(".dot.on").count(), 1, "A closed Settings with unsaved changes marks the gear.");
@@ -612,7 +614,7 @@ try {
   await page.locator(".save-dock").getByText("Settings saved", { exact: true }).waitFor();
   assert.deepEqual(await page.evaluate(() => [window.testSettings.minimizeToTray, window.testSettings.launchOnStart, window.testSettings.accent]), [false, true, savedAccent("azure")]);
   await page.waitForFunction(() => !document.querySelector(".save-dock").classList.contains("shown"));
-  await rail.getByRole("status").filter({ hasText: "All changes saved" }).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".settings-index i"));
   assert.equal(await page.getByRole("heading", { name: "Connections", exact: true }).isVisible(), true, "Saving keeps Settings open.");
 
   const windowsCheck = page.getByRole("checkbox", { name: "Check downloads with Windows security (recommended)" });
@@ -648,12 +650,12 @@ try {
   await page.waitForFunction(() => !document.querySelector(".save-dock").classList.contains("shown"));
   await tray.check();
   await tray.uncheck();
-  await rail.getByRole("status").filter({ hasText: "All changes saved" }).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".settings-index i"));
   await page.evaluate(() => window.testEmit("fetchrail://settings-updated", { ...window.testSettings, minimizeToTray: true }));
   await page.waitForFunction(() => document.querySelectorAll('[aria-labelledby="background-settings-title"] .switch')[1].checked);
   assert.equal(await dockShown(), false, "A change undone by hand must not come back when the setting is saved elsewhere.");
   await page.emulateMedia({ reducedMotion: "reduce" });
-  assert.deepEqual(await page.evaluate(() => [".rail-tab", ".tab-glide", ".card", ".save-dock"].map((selector) => getComputedStyle(document.querySelector(selector)).transitionDuration)), ["0s", "0s", "0s", "0s"], "Reduced motion covers the new transitions.");
+  assert.deepEqual(await page.evaluate(() => [".settings-index button", ".settings-finder", ".card", ".save-dock"].map((selector) => getComputedStyle(document.querySelector(selector)).transitionDuration)), ["0s", "0s", "0s", "0s"], "Reduced motion covers the new transitions.");
   await page.emulateMedia({ reducedMotion: null });
   await gear.click();
   await page.getByRole("button", { name: /^All downloads/ }).waitFor();
@@ -716,9 +718,9 @@ try {
   await content.evaluate((element) => element.scrollTo({ top: element.scrollHeight }));
   assert.ok(await content.evaluate((element) => element.scrollTop > 0), "File categories scrolls in a short window.");
   await rail.getByRole("tab", { name: "File categories", exact: true }).focus();
-  await page.keyboard.press("ArrowRight");
-  await page.getByRole("heading", { name: "Torrents", exact: true }).waitFor();
-  assert.equal(await rail.getByRole("tab", { name: "Torrents", exact: true }).evaluate((tab) => document.activeElement === tab && tab.tabIndex === 0), true);
+  await page.keyboard.press("ArrowLeft");
+  await page.getByRole("heading", { name: "Automatic discovery", exact: true }).waitFor();
+  assert.equal(await rail.getByRole("tab", { name: "Automation", exact: true }).evaluate((tab) => document.activeElement === tab && tab.tabIndex === 0), true);
   assert.equal(await content.evaluate((element) => element.scrollTop), 0, "A section opens at its top.");
   await page.keyboard.press("End");
   assert.equal(await rail.getByRole("tab", { name: "Privacy", exact: true }).getAttribute("aria-selected"), "true");
@@ -742,7 +744,7 @@ try {
     const companion = page.locator('[aria-labelledby="extension-settings-title"]');
     const store = companion.getByRole("button", { name: "Get from Chrome Web Store", exact: true });
     await store.waitFor();
-    assert.equal(await companion.getByText("Recommended", { exact: true }).count(), 1);
+    assert.equal(await companion.getByRole("heading", {name:"Optional website access"}).count(), 1);
     assert.equal(await companion.getByRole("button", { name: "Get from Firefox Add-ons", exact: true }).count(), 0, "Without Firefox as the default browser, only the Chromium companion is offered.");
     await page.evaluate(() => { window.testCalls = []; });
     await store.click();
@@ -753,7 +755,7 @@ try {
     await store.click();
     await companion.getByRole("alert").filter({ hasText: "Could not open the Chrome Web Store" }).waitFor();
     assert.equal(await store.isEnabled(), true, "A failed store launch must allow retry and manual installation.");
-    await companion.getByRole("heading", { name: "Manual installation", exact: true }).waitFor();
+    await companion.getByText("Manual installation without a store",{exact:true}).click();
     await page.evaluate(() => { window.testOpenError = null; });
     await companion.getByRole("button", { name: "Using another browser?", exact: true }).click();
     await companion.getByRole("button", { name: "Get from Firefox Add-ons", exact: true }).click();
@@ -772,6 +774,7 @@ try {
   const firefoxCompanion = page.locator('[aria-labelledby="extension-settings-title"]');
   await firefoxCompanion.getByRole("button", { name: "Get from Firefox Add-ons", exact: true }).waitFor();
   await firefoxCompanion.getByText("Default browser", { exact: true }).waitFor();
+  await firefoxCompanion.getByText("Manual installation without a store",{exact:true}).click();
   await firefoxCompanion.getByRole("button", { name: "Firefox folder", exact: true }).waitFor();
   assert.equal(await firefoxCompanion.getByRole("button", { name: "Get from Chrome Web Store", exact: true }).count(), 0, "A Firefox default hides the Chromium companion.");
   assert.equal(await firefoxCompanion.getByRole("button", { name: "Open extension folder", exact: true }).count(), 0);
@@ -823,7 +826,7 @@ try {
   await page.getByRole("heading", {name:"Diagnostics",exact:true}).waitFor();
   assert.equal(await page.getByRole("button", {name:"Start quick test",exact:true}).count(),0);
   await page.getByRole("button", {name:"Go to download calibration",exact:true}).click();
-  await page.getByRole("heading", {name:"Optimize downloads for this computer",exact:true}).waitFor();
+  await page.getByRole("heading", {name:"Download calibration",exact:true}).waitFor();
   assert.equal(await page.getByRole("button", {name:"Start quick test",exact:true}).isVisible(),true,"The easy path is one button with sensible defaults.");
   assert.equal(await page.getByRole("button", {name:"Deep",exact:true}).isVisible(),false,"Test options wait behind Advanced.");
   await page.getByText("Advanced test options", {exact:true}).click();
@@ -957,7 +960,7 @@ try {
   assert.deepEqual(await page.evaluate(() => window.testCalls.find((call) => call.name === "setup_uninstall").args), { removeData: true });
   assert.deepEqual(errors, []);
   console.log("PASS: setup walks through location, look and install, retries a failed install, and still updates and uninstalls");
-  console.log("PASS: one rail strip for views and settings, a gliding underline, a save bar that counts, confirms and survives leaving Settings");
+  console.log("PASS: download view strip, settings tab bar, a save bar that counts, confirms and survives leaving Settings");
   console.log("PASS: one combined speed with its details, compact file endings with 120+ entries, Ctrl+S, section tabs by keyboard, sections open at their top");
   console.log("PASS: Linux policy restrictions and connection selection block unsupported actions; saved actions remain clearable after capability loss");
   console.log("PASS: live progress, connection details, pause/resume/cancel, speed limits, completion settings, keyboard tabs, themes, completion actions, close behavior, and prompt handoff");

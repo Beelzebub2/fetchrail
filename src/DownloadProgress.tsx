@@ -170,7 +170,7 @@ export function DownloadProgress({ id }: { id: string }) {
               <dt>Downloaded</dt><dd>{formatBytes(item.downloadedBytes, true)}{item.totalBytes ? ` (${Math.min(100, item.downloadedBytes / item.totalBytes * 100).toFixed(2)}%)` : ""}</dd>
               <dt>Transfer rate</dt><dd>{formatSpeed(item.speedBps)}</dd>
               <dt>{item.torrent ? "Time left" : "Time to receive bytes"}</dt><dd>{complete ? "Done" : formatEta(item.etaSeconds)}{!item.torrent && !complete && <small> · verification and final save follow</small>}</dd>
-              <dt>Resume capability</dt><dd>{item.resumeSupported == null ? "Checking…" : item.resumeSupported ? "Yes" : "No"}</dd>
+              <dt>Resume capability</dt><dd>{item.browserDelivery ? "Via browser" : item.resumeSupported == null ? "Checking…" : item.resumeSupported ? "Yes" : "No"}</dd>
               <dt>Save to</dt><dd className="transfer-destination" title={item.destination}>{item.destination}</dd>
             </dl>
             {item.error && <p className="extension-error" role="alert">{item.error}</p>}
@@ -231,7 +231,7 @@ export function DownloadProgress({ id }: { id: string }) {
             </div>
           </div>
           {details && <section className="transfer-connections" id="transfer-connections" aria-label="Connection details">
-            <div className="transfer-connections-head"><span><Activity size={14} />Byte sections and progress</span><small>{connectionCounts(item).receiving} receiving · {item.requestedConnections??item.connections} max · {item.plannedRanges??item.segments.length} sections{transportBits.length ? ` · ${transportBits.join(" · ")}` : ""}</small></div>
+            <div className="transfer-connections-head"><span><Activity size={14} />Byte sections and progress</span><small>{item.browserDelivery ? "Via browser" : <>{connectionCounts(item).receiving} receiving · {item.requestedConnections??item.connections} max · {item.plannedRanges??item.segments.length} sections{transportBits.length ? ` · ${transportBits.join(" · ")}` : ""}</>}</small></div>
             <Strands parts={parts} />
             {item.plannedRanges!=null && item.plannedRanges>item.segments.length && item.segments.length>0 && <p className="hint">{item.plannedRanges} sections are shown in {item.segments.length} groups. Requests can move between sections.</p>}
             <div className="transfer-table-scroll">

@@ -77,6 +77,9 @@ svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; s
 header { display: flex; flex: none; align-items: center; gap: 10px; padding: 12px 10px 10px 16px; }
 .brand { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; min-width: 0; }
 #open-app { margin-left: auto; }
+#capture-history { position: relative; gap: 6px; padding: 0 6px; }
+#capture-history.pending::after { content: ""; position: absolute; top: 2px; right: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+@media (max-width: 379px) { #capture-history span { display: none; } }
 .status { display: inline-flex; align-items: center; gap: 6px; padding: 0; border-radius: 4px; color: var(--text-3); font-size: 11.5px; }
 .status:hover { color: var(--text); }
 .status:disabled { opacity: 1; }
@@ -109,12 +112,39 @@ textarea { flex: 1; min-width: 0; min-height: 32px; max-height: 96px; padding: 6
 .options-row span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .options-row b { color: var(--accent-text); font-weight: 600; }
 #browser-batch { flex: none; }
+#downloads-view { overflow-y: auto; }
+#downloads { min-height: 76px; }
+body:not(.expanded) .site-access:not([hidden]) ~ #downloads .empty {
+  margin: 0;
+  padding: 20px 16px;
+  border: 0;
+}
+.site-access {
+  flex: none;
+  margin: 8px 16px 0;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 23%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.site-access-art { float: right; width: 60px; height: 55px; margin: 1px 0 4px 12px; color: var(--accent-text); }
+.site-access h2 { font-size: 17px; line-height: 21px; }
+.site-access p { margin: 5px 0 12px; font-size: 13px; line-height: 18px; color: var(--text-2); }
+.site-access strong { font-weight: 600; color: var(--text); }
+.site-access-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; clear: both; }
+.site-access-actions button { padding: 0 12px; height: 32px; border-radius: 8px; font-size: 13px; font-weight: 600; }
+#enable-full-pickup { background: var(--accent-soft); color: var(--tip); }
+#enable-full-pickup:not(:disabled):hover { background: var(--accent); color: var(--accent-ink); }
+@media (max-width: 359px) { .site-access-art { display: none; } }
 .batch-card { margin: 8px 16px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
-.capture-recovery { max-height: 220px; overflow: auto; font-size: 12px; }
-.capture-recovery:empty { display: none; }
-.capture-recovery h3 { margin: 0 0 8px; font-size: 13px; }
-.capture-recovery p { margin: 8px 0; overflow-wrap: anywhere; }
-.capture-recovery button { margin: 2px 4px 2px 0; }
+#capture-sheet .capture-recovery { display: block; font-size: 13px; line-height: 1.5; }
+.capture-recovery p { color: var(--text-2); overflow-wrap: anywhere; }
+.capture-recovery .capture-entry { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line-soft); font-size: 12px; }
+.capture-entry strong { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
+.capture-recovery > :not(.capture-entry) { margin-bottom: 12px; }
+.capture-recovery button { flex: none; color: var(--accent-text); padding-inline: 8px; }
+.capture-actions { border-top: 1px solid var(--line); padding: 12px 18px; }
+.capture-actions button { gap: 8px; color: var(--text); }
 .batch-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .batch-head strong { font-size: 12.5px; font-weight: 600; }
 #batch-count { color: var(--text-2); font-family: var(--mono); font-size: 11px; white-space: nowrap; }
@@ -211,7 +241,6 @@ textarea { flex: 1; min-width: 0; min-height: 32px; max-height: 96px; padding: 6
 #browse-selected { height: 40px; padding: 0 12px; }
 /* The unreachable screen covers the tabs and views; the header and footer stay usable. */
 .offline { position: absolute; inset: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 16px 24px 24px; background: var(--bg); text-align: center; opacity: 0; visibility: hidden; transition: opacity .3s, visibility 0s linear .3s; }
-.offline .capture-recovery { width: 100%; margin: 10px 0 0; text-align: left; }
 .offline.open { opacity: 1; visibility: visible; transition: opacity .3s, visibility 0s; }
 .offline h2 { font-size: 20px; }
 .offline p { color: var(--text-2); line-height: 1.5; overflow-wrap: anywhere; }

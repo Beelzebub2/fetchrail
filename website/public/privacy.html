@@ -13,15 +13,16 @@
   <main class="wrap legal">
     <a href="/">Fetchrail home</a>
     <h1>Fetchrail privacy policy</h1>
-    <p>Last updated: 25 November 2026.</p>
+    <p>Last updated: 12 December 2026.</p>
     <p>RRMTools, Portugal, is the Fetchrail project operator responsible for optional analytics (the data controller). Privacy contact: <a href="mailto:support.fetchrail@rrmtools.uk">support.fetchrail@rrmtools.uk</a>.</p>
     <p>Fetchrail Browser Integration connects your browser to the Fetchrail download manager installed on your Windows or Linux computer. It processes the information needed to select, route and control downloads. The desktop app separately offers optional improvement analytics with user consent, described below.</p>
     <h2>Information processed</h2>
     <ul>
       <li><strong>Downloads:</strong> file URLs, referring page URLs, filenames, file sizes, content types, progress and the transfer options you choose.</li>
       <li><strong>Page content:</strong> when you choose “This page” or a page batch, the extension reads relevant links, media URLs, labels and download controls on those pages.</li>
+      <li><strong>Browser transfers:</strong> When browser capture is on, Fetchrail can track a download in the browser and move its completed file into your chosen folder. The browser sends the local file path and progress to the desktop app. For downloads generated on a page, the extension can send file contents directly to the app through native messaging. Reading a page’s generated file requires optional website access. Downloads encoded in a data URL can be transferred without reading a page. After a successful handoff the extension can remove the browser’s download entry. Turn off Catch browser downloads to leave new downloads in the browser.</li>
       <li><strong>Browsing activity:</strong> with optional website access, the extension temporarily observes HTTP(S) request URLs, request methods and tab identifiers to associate a file request with its download page, including redirects and popups. It does not sell or use browsing activity for advertising.</li>
-      <li><strong>Authentication information:</strong> only when you explicitly enable “Use browser session for captured files”, the extension may capture the final request's Cookie, Authorization, Origin, Referer and User-Agent headers to let Fetchrail download a file using your existing website session.</li>
+      <li><strong>Authentication information:</strong> only when you explicitly enable “Use my browser session”, the extension may capture the final request's Cookie, Authorization, Origin, Referer and User-Agent headers to let Fetchrail download a file using your existing website session.</li>
       <li><strong>Local preferences:</strong> routing choices, session support, queues, connection counts, speed limits, schedules and page-batch state.</li>
     </ul>
     <h2>Where information goes</h2>

@@ -1786,4 +1786,66 @@ async fn browser_verification_accepts_non_strong_etags_known_sizes_and_streamed_
     .err()
     .expect("403 must be rejected");
     assert_eq!(crate::engine::stage_error_code(&err), "STAGE_AUTH_REQUIRED");
+
+    // 8. Matching unquoted/weak ETag on unknown-length response is admitted as single-stream.
+    let matching_unquoted = serve_once(
+        "200 OK",
+        &[
+            ("Content-Type", "application/zip"),
+            ("Transfer-Encoding", "chunked"),
+            ("ETag", "3d0aeaa9e232e82bab6640a09591bae3fb76c085"),
+        ],
+        b"5\r\nhello\r\n0\r\n\r\n",
+    )
+    .await;
+    let verified = DownloadManager::verify_browser_response(
+        fetch(matching_unquoted).await,
+        None,
+        Some("application/zip"),
+        Some("3d0aeaa9e232e82bab6640a09591bae3fb76c085"),
+        &health,
+    )
+    .expect("matching unquoted ETag must be admitted on single verified stream");
+    assert!(verified.probe.validator.is_none());
+
+    // 9. Content-Disposition: attachment with non-HTML MIME difference is admitted,
+    // while HTML error pages remain rejected.
+    let attachment_sniff_diff = serve_once(
+        "200 OK",
+        &[
+            ("Content-Type", "application/pdf"),
+            ("Content-Disposition", "attachment; filename=\"doc.pdf\""),
+            ("Content-Length", "5"),
+        ],
+        b"%PDF-",
+    )
+    .await;
+    assert!(DownloadManager::verify_browser_response(
+        fetch(attachment_sniff_diff).await,
+        Some(5),
+        Some("text/plain"),
+        None,
+        &health,
+    )
+    .is_ok());
+
+    for (left, right) in [
+        ("image/jpg", "image/jpeg"),
+        ("application/x-pdf", "application/pdf"),
+        ("video/x-m4v", "video/mp4"),
+        ("audio/x-m4a", "audio/mp4"),
+        ("text/javascript", "application/javascript"),
+        ("application/x-json", "application/json"),
+        ("text/xml", "application/xml"),
+        ("text/x-yaml", "text/yaml"),
+        ("application/x-csv", "text/csv"),
+        (
+            "application/x-debian-package",
+            "application/vnd.debian.binary-package",
+        ),
+        ("application/x-redhat-package-manager", "application/x-rpm"),
+    ] {
+        assert!(crate::engine::browser_mime_compatible(left, Some(right)));
+        assert!(crate::engine::browser_mime_compatible(right, Some(left)));
+    }
 }
