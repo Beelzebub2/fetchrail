@@ -92,11 +92,11 @@ export function AutomationPage({ queues, onReview }: { queues: string[]; onRevie
 
   return <section className="automation-settings" aria-labelledby="automation-settings-title">
     <PageHead id="automation-settings-title" icon={Rss} title="Automatic discovery">
-      Subscribe to RSS/Atom feeds or watch a folder for download links. New items go to your review list, not straight to the downloader.
+      Changes take effect immediately. You review each new item before downloading.
     </PageHead>
     <div className="automation-grid">
       <section className="card" aria-labelledby="automation-feeds-title">
-        <div className="card-head"><h2 id="automation-feeds-title">RSS and Atom feeds</h2><p>Only explicit downloadable enclosures are considered. The first scan establishes a baseline.</p></div>
+        <div className="card-head"><h2 id="automation-feeds-title">RSS and Atom feeds</h2><p>The first scan marks existing items as seen. Later scans find new file attachments.</p></div>
         <label>
           Feed URL
           <input type="url" spellCheck={false} placeholder="https://example.com/feed.xml" autoComplete="off"
@@ -136,7 +136,7 @@ export function AutomationPage({ queues, onReview }: { queues: string[]; onRevie
         </div> : <p className="hint">No feeds subscribed.</p>}
       </section>
       <section className="card" aria-labelledby="automation-folder-title">
-        <div className="card-head"><h2 id="automation-folder-title">Watched folders</h2><p>Inspect only direct .txt, .urls and .torrent files in an explicitly selected folder.</p></div>
+        <div className="card-head"><h2 id="automation-folder-title">Watched folders</h2><p>Look for .txt, .urls and .torrent files in the folder you choose. Subfolders are skipped.</p></div>
         <button type="button" className="secondary-button" disabled={busy} onClick={() => void chooseFolder()}>
           <FolderOpen size={16} /> Choose folder to watch
         </button>
@@ -158,7 +158,7 @@ export function AutomationPage({ queues, onReview }: { queues: string[]; onRevie
       </section>
     </div>
     <section className="card" aria-labelledby="automation-review-title">
-      <div className="card-head"><h2 id="automation-review-title">Review newly discovered items</h2><p>Nothing is downloaded until you approve each item. Check that the source is trustworthy.</p></div>
+      <div className="card-head"><h2 id="automation-review-title">Ready for review</h2><p>Nothing is downloaded until you approve each item. Check that the source is trustworthy.</p></div>
       {state?.pending.length ? <div className="automation-list">
         {state.pending.map(pending => <div className="automation-source automation-pending" key={pending.id}>
           <div className="grow"><strong title={pending.target}>{pending.note || (pending.kind === "torrent" ? "Torrent file" : "Download link")}</strong>

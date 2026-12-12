@@ -175,7 +175,7 @@ async fn process_request(
                     "appVersion": env!("CARGO_PKG_VERSION"),
                     "frontendReady": frontend_ready,
                     "frontendUrl": frontend_url,
-                    "capabilities": ["addDownloads", "addTorrents", "getDownloads", "controlDownload", "showApp", "queues", "scheduling", "connections", "speedLimits", "browserSessions", "getHandoff", "commitHandoff", "abortHandoff", "handoffReceipts", "stableItems", "browserRequestClaims", "torrentOfferReceipts", "sessionHeaders", "sha256", "browserSessionRequests", "reservePrompt"],
+                    "capabilities": ["addDownloads", "addTorrents", "getDownloads", "controlDownload", "showApp", "queues", "scheduling", "connections", "speedLimits", "browserSessions", "getHandoff", "commitHandoff", "abortHandoff", "handoffReceipts", "stableItems", "browserRequestClaims", "torrentOfferReceipts", "sessionHeaders", "sha256", "browserSessionRequests", "reservePrompt", "syncBrowserDownload", "browserDeliveredHandoff", "browserStreamCapture"],
                     "speedLimitBps": settings.speed_limit_bps,
                     "connectionsPerDownload": settings.connections_per_download,
                     "maxConcurrentDownloads": settings.max_concurrent_downloads,
@@ -206,7 +206,7 @@ async fn process_request(
                 // [downloaded, length] pairs keep a full list of 32-connection transfers within the response limit.
                 "segments": record.segments.iter().map(|part| json!([part.downloaded_bytes, part.length])).collect::<Vec<_>>(),
                 "error": record.error.as_ref().map(|error| error.chars().take(300).collect::<String>())
-                ,"handoffCommitted":record.extra.get("handoffCommitted"), "handoffId":record.extra.get("handoffId"), "handoffDisposition":record.extra.get("handoffDisposition"), "finalizingPhase":record.extra.get("finalizingPhase")
+                ,"handoffCommitted":record.extra.get("handoffCommitted"), "handoffId":record.extra.get("handoffId"), "handoffDisposition":record.extra.get("handoffDisposition"), "finalizingPhase":record.extra.get("finalizingPhase"), "browserDelivery":record.extra.get("browserDelivery"), "browserDeliveryState":record.extra.get("browserDeliveryState")
             })).collect::<Vec<_>>();
             NativeResponse::success(
                 request.id,
@@ -263,6 +263,12 @@ async fn process_request(
             {
                 Ok(room) => NativeResponse::success(request.id, json!({ "room": room })),
                 Err(error) => NativeResponse::failure(request.id, "BAD_REQUEST", error),
+            }
+        }
+        NativeMethod::SyncBrowserDownload => {
+            match manager.sync_browser_download(app, request.params).await {
+                Ok(result) => NativeResponse::success(request.id, result),
+                Err(error) => NativeResponse::failure(request.id, "BROWSER_DELIVERY_FAILED", error),
             }
         }
         NativeMethod::GetHandoff | NativeMethod::AbortHandoff => {

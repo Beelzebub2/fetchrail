@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import vm from "node:vm";
 
 export async function browserFixture(family = "chromium", faults = {}) {
-  const saved = {}, session = {}, stages = new Map(), calls = [], actions = [], titles = [], timers = [];
+  const saved = {}, session = {}, stages = new Map(), browserDeliveries = new Map(), calls = [], actions = [], titles = [], timers = [];
   let webRequestRegistrations = 0;
   const events = new Map();
   const event = name => ({
@@ -66,7 +66,11 @@ export async function browserFixture(family = "chromium", faults = {}) {
       async erase({ id }) { actions.push("erase"); downloadActions.push({ action:"erase", id }); },
     },
   };
-  const capabilities = ["addDownloads", "getDownloads", "getHandoff", "commitHandoff", "abortHandoff", "handoffReceipts", "browserRequestClaims", "torrentOfferReceipts"];
+  const capabilities = [
+    "addDownloads", "getDownloads", "getHandoff", "commitHandoff", "abortHandoff",
+    "handoffReceipts", "browserRequestClaims", "torrentOfferReceipts",
+    ...(faults.noBrowserDelivery ? [] : ["syncBrowserDownload", "browserDeliveredHandoff"]),
+  ];
   const native = async (_host, request) => {
     calls.push(structuredClone(request));
     if (faults.offline) throw Error("Specified native messaging host not found.");
@@ -96,6 +100,57 @@ export async function browserFixture(family = "chromium", faults = {}) {
       if (faults.commitLost) { faults.commitLost = false; throw Error("commit reply lost"); }
     } else if (request.method === "getDownloads") result = { overview: { active: 0 }, downloads: [] };
     else if (request.method === "reservePrompt") result = { room: true };
+    else if (request.method === "syncBrowserDownload") {
+      if (faults.noBrowserDelivery) throw Error("Unsupported method syncBrowserDownload");
+      const { handoffId, phase } = request.params;
+      let delivery = browserDeliveries.get(handoffId);
+      if (phase === "start") {
+        if (!delivery) {
+          const confirmed = Boolean(request.params.autoStart || faults.autoAdopt);
+          const ready = Boolean(request.params.sourcePath);
+          const adopted = confirmed && ready;
+          delivery = {
+            id: randomUUID(),
+            handoffId,
+            ...request.params,
+            confirmed,
+            control: "continue",
+            adopted,
+            status: adopted ? "completed" : request.params.autoStart ? "downloading" : "paused",
+          };
+          browserDeliveries.set(handoffId, delivery);
+        }
+        result = { id: delivery.id, status: delivery.status, control: delivery.control, adopted: delivery.adopted, confirmed: delivery.confirmed };
+      } else if (phase === "progress") {
+        assert.ok(delivery, "progress requires active browser delivery");
+        Object.assign(delivery, {
+          ...(request.params.downloadedBytes != null ? { downloadedBytes: request.params.downloadedBytes } : {}),
+          ...(request.params.totalBytes != null ? { totalBytes: request.params.totalBytes } : {}),
+          ...(request.params.speedBps != null ? { speedBps: request.params.speedBps } : {}),
+          ...(request.params.suggestedFileName ? { suggestedFileName: request.params.suggestedFileName } : {}),
+        });
+        result = { id: delivery.id, status: delivery.status, control: delivery.control, adopted: delivery.adopted, confirmed: delivery.confirmed };
+      } else if (phase === "complete") {
+        assert.ok(delivery, "complete requires active browser delivery");
+        delivery.sourcePath = request.params.sourcePath;
+        if (faults.autoAdopt) delivery.confirmed = true;
+        if (delivery.confirmed) {
+          delivery.adopted = true;
+          delivery.status = "completed";
+        }
+        result = { id: delivery.id, status: delivery.status, control: delivery.control, adopted: delivery.adopted, confirmed: delivery.confirmed };
+      } else if (phase === "failed") {
+        if (delivery) {
+          delivery.status = "failed";
+          delivery.error = request.params.error;
+        }
+        result = { id: delivery?.id ?? null, status: "failed", control: "continue", adopted: false, confirmed: !!delivery?.confirmed };
+      } else if (phase === "status") {
+        result = delivery
+          ? { id: delivery.id, status: delivery.status, control: delivery.control, adopted: delivery.adopted, confirmed: delivery.confirmed }
+          : { status: "cancelled", control: "cancel", adopted: false, confirmed: false };
+      } else throw Error("Unknown syncBrowserDownload phase " + phase);
+    }
     else if (["controlDownload", "showApp"].includes(request.method)) result = {};
     else throw Error("Unexpected method " + request.method);
     const response = { v: 1, id: request.id, ok: true, result: structuredClone(result) };
@@ -120,6 +175,6 @@ export async function browserFixture(family = "chromium", faults = {}) {
   const sendAs = (message, sender) => new Promise(resolve => { if (!events.get("message")(message, sender, resolve)) resolve({ refused: true }); });
   const send = message => sendAs(message, { id: api.runtime.id, url: api.runtime.getURL("panel.html") });
   await boot();
-  return { api, item, items, downloadActions, faults, saved, session, stages, calls, actions, titles, timers, events, tabs, boot, settle, send, sendAs, evaluate: code => vm.runInContext(code, context), get webRequestRegistrations() { return webRequestRegistrations; },
+  return { api, item, items, downloadActions, faults, saved, session, stages, browserDeliveries, calls, actions, titles, timers, events, tabs, boot, settle, send, sendAs, evaluate: code => vm.runInContext(code, context), get webRequestRegistrations() { return webRequestRegistrations; },
     create(download = item) { items.set(download.id,download); events.get("created")({ ...download }); }, async tick() { const timer = timers.shift(); if (timer) await timer.fn(); await settle(); } };
 }

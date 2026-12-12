@@ -40,6 +40,34 @@ async function run() {
     }
     step = "private access";
     const driverWindow = await browserApi.windows.getCurrent();
+    if (config.generated) {
+      step = "generated download";
+      await browserApi.tabs.create({ url: config.base + "/generated", windowId: driverWindow.id });
+      let transfer;
+      for (let i = 0; i < 300; i++) {
+        transfer = (await send("getDownloads")).downloads.find(row => row.fileName === "generated.bin");
+        if (transfer) break;
+        await wait(100);
+      }
+      if (!transfer) throw Error("No generated file reached the desktop");
+      if (transfer.status === "paused") {
+        step = "generated file confirmation";
+        const confirmation = await fetch(config.base + "/confirm", { method: "POST", body: JSON.stringify([transfer.id]) });
+        if (!confirmation.ok) throw Error(await confirmation.text());
+      }
+      step = "generated file completion";
+      for (let i = 0; i < 300; i++) {
+        const rows = (await send("getDownloads")).downloads.filter(row => row.fileName === "generated.bin");
+        const remaining = await browserApi.downloads.search({ state: "complete" });
+        if (rows.length === 1 && rows[0].status === "completed" && !remaining.length) {
+          cases.push({ name: "generated", state: "passed", id: transfer.id });
+          await fetch(config.base + "/report", { method: "POST", body: JSON.stringify({ ok: true, tuple, cases }) });
+          return;
+        }
+        await wait(100);
+      }
+      throw Error("Expected one completed desktop file and no browser duplicate");
+    }
     if (config.burst) {
       const login = await browserApi.tabs.create({url:config.base + "/login?session=normal",windowId:driverWindow.id});
       await loaded(login.id);

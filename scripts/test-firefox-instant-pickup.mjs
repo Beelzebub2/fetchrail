@@ -16,7 +16,7 @@ async function setup(faults = {}) {
   f.api.webRequest.onHeadersReceived = {
     hasListener(fn) { return listener === fn; },
     addListener(fn, filter, options) {
-      assert.deepEqual([...filter.types], ["main_frame"]);
+      assert.deepEqual([...filter.types], ["main_frame", "sub_frame"]);
       assert.deepEqual([...options], ["blocking", "responseHeaders"]);
       listener = fn;
     },

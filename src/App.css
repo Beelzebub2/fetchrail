@@ -124,10 +124,6 @@ h1, h2, p { margin: 0; }
 .back-chip:hover { background: var(--raised); }
 .back-chip svg { transition: transform 200ms var(--ease); }
 .back-chip:hover svg { transform: translateX(-2px); }
-.save-state { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; padding: 6px; color: var(--text-3); font-size: 12.5px; }
-.save-state i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--mute); transition: background 200ms; }
-.save-state.dirty { color: var(--text); }
-.save-state.dirty i { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
 .count { color: var(--text-3); font-family: var(--mono); font-size: 12px; font-weight: 400; }
 .count.alert { color: var(--danger); }
 .queue-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; padding: 8px 0; }
@@ -681,7 +677,6 @@ dialog.modal-backdrop::backdrop { background: var(--backdrop); }
   .add-bar { flex-basis: 340px; }
   .throughput { padding-left: 14px; }
   .throughput svg { display: none; }
-  .save-state { width: 19px; overflow: hidden; white-space: nowrap; }
   .content { padding: 20px 20px 24px; }
   .category { grid-template-columns: 120px minmax(0, 1fr) 20px minmax(0, 180px) 36px 36px; }
 }

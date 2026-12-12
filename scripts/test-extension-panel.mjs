@@ -25,19 +25,21 @@ try {
     let permissionGesture=false;
     document.addEventListener("change", event=>{ if(["browser-session","firefox-instant-toggle"].includes(event.target.id))permissionGesture=true; },true);
     window.addEventListener("change", ()=>{ permissionGesture=false; });
+    document.addEventListener("click", event=>{ if(event.target.id==="enable-full-pickup")permissionGesture=true; },true);
+    window.addEventListener("click", ()=>{ permissionGesture=false; });
     const tabs=[{id:1,title:"Fixture source",url:"https://fixture.test",incognito:false}];
     window.chrome={
       // Extension storage completes in a later task, never within the gesture.
       storage:{local:{async get(){await new Promise(resolve=>setTimeout(resolve));return {...saved};},async set(values){if(window.failSave)throw Error("Save failed");Object.assign(saved,values);listener?.(Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{newValue}])),"local");}},onChanged:{addListener(fn){listener=fn;}}},
-      permissions:{async contains({permissions}){return permissions ? !!window.hasBlockingAccess : !!window.hasWebsiteAccess;},async request(options){
+      permissions:{async contains({permissions}){return permissions?.includes("webRequestBlocking") ? !!window.hasBlockingAccess : !!window.hasWebsiteAccess;},async request(options){
         window.permissionRequests.push({options,permissionGesture});
         if(!permissionGesture)throw Error("Permission must be requested during the initiating gesture");
-        if(options.permissions) return window.hasBlockingAccess=window.grantBlockingAccess;
+        if(options.permissions?.includes("webRequestBlocking")) return window.hasBlockingAccess=window.grantBlockingAccess;
         window.hasWebsiteAccess=window.grantWebsiteAccess;
         return window.grantWebsiteAccess;
       },async remove(){window.hasBlockingAccess=false;return true;}},
       tabs:{async query(){return tabs;},async get(){return tabs[0];},async getCurrent(){return {id:2};}},
-      runtime:{getManifest:()=>({version:"0.8.2",optional_permissions:window.firefox?['webRequestBlocking']:[]}),getURL:p=>location.origin+"/"+p,async sendMessage(m){
+      runtime:{getManifest:()=>({version:"0.8.2",optional_permissions:window.firefox?['webRequestBlocking']:["webRequest"]}),getURL:p=>location.origin+"/"+p,async sendMessage(m){
         window.calls.push(m);let result={};
         if(m.type==="ping")result={appVersion:"0.8.2",capabilities:["getDownloads"],connectionsPerDownload:4,maxConcurrentDownloads:3,minSegmentSizeMb:1,queues:[{name:"Default"}]};
         if(m.type==="sourceTabs")result=tabs;
@@ -55,6 +57,35 @@ try {
   assert.equal(await page.locator("#version").textContent(), "Ext v0.8.2 · App v0.8.2");
   assert.equal(await page.locator('[data-action="resume"]').count(),0,"Provisional transfer has no Resume control");
   assert.equal(await page.locator('[data-action="cancel"]').count(),1);
+  const promptCard = page.locator("#full-pickup-card");
+  const enable = page.locator("#enable-full-pickup");
+  await promptCard.waitFor();
+  assert.match(await promptCard.textContent(), /all websites.*sign-in cookies/s);
+  await page.setViewportSize({width:400,height:600});
+  await page.locator("#automatic-downloads").click();
+  await promptCard.waitFor({state:"hidden"});
+  await page.locator("#automatic-downloads").click();
+  await promptCard.waitFor();
+  await page.evaluate(()=>window.grantWebsiteAccess=false);
+  await enable.click();
+  await page.getByText(/Website access declined/).waitFor();
+  assert.equal(await page.locator("#browser-session").isChecked(),false);
+  assert.equal(await promptCard.isVisible(),true);
+  assert.equal(await enable.evaluate(button=>button===document.activeElement),true);
+  await page.evaluate(()=>window.grantWebsiteAccess=true);
+  await enable.click();
+  await promptCard.waitFor({state:"hidden"});
+  assert.equal(await page.locator("#browser-session").isChecked(),true);
+  assert.deepEqual(await page.evaluate(()=>window.permissionRequests.splice(0)),Array.from({length:2},()=>({
+    options:{permissions:["webRequest"],origins:["http://*/*","https://*/*"]},permissionGesture:true
+  })));
+  await page.evaluate(()=>chrome.storage.local.set({useBrowserSession:false}));
+  await page.locator("#dismiss-full-pickup").click();
+  await promptCard.waitFor({state:"hidden"});
+  assert.equal(await page.evaluate(async ()=>(await chrome.storage.local.get("pickupDismissed")).pickupDismissed),true);
+  assert.equal(await page.evaluate(()=>window.permissionRequests.length),0,"Not now must not request access");
+  assert.equal(await page.locator("#browser-session").isChecked(),false);
+  await page.setViewportSize({width:450,height:850});
   await page.locator("#urls").fill("https://fixture.test/first");await page.locator("#add").click();
   await page.waitForFunction(()=>!!window.finishAdd);
   await page.locator("#urls").fill("https://fixture.test/new-edit");
@@ -97,9 +128,20 @@ try {
   assert.deepEqual(prompt.filter(entry=>entry.options.permissions),Array.from({length:2},()=>({options:{permissions:["webRequestBlocking"]},permissionGesture:true})));
   await page.locator("#sheet-done").click();
   await page.waitForTimeout(500);
+  const history=page.getByRole("button",{name:"Capture history",exact:true});
+  assert.equal(await page.locator("#capture-sheet").isVisible(),false);
+  assert.equal(await page.getByRole("button",{name:"Export diagnostics"}).count(),0);
+  await history.click();
+  await page.getByRole("dialog",{name:"Capture history"}).waitFor();
   const recoveryText=await page.locator(".capture-recovery").textContent();
   assert.ok(recoveryText.includes("The app could not verify this file"));
   assert.ok(recoveryText.includes("took over 3 of 4 browser downloads it tried. Left in the browser: Catch browser downloads is off (2), The app could not verify this file (1)."),"Pickup reasons are readable");
+  const [file]=await Promise.all([page.waitForEvent("download"),page.getByRole("button",{name:"Export diagnostics"}).click()]);
+  assert.equal(file.suggestedFilename(),"fetchrail-browser-diagnostics.json");
+  assert.equal(JSON.parse(await readFile(await file.path(),"utf8")).pickup.accepted,3);
+  await page.keyboard.press("Escape");
+  await page.locator("#capture-sheet").waitFor({state:"hidden"});
+  assert.equal(await history.evaluate(el=>document.activeElement===el),true);
   // Revoked site access shows #browser-session unchecked, Chromium requests optional webRequest + origins together, and offline mode still exposes local recovery.
   const offlinePage=await browser.newPage({viewport:{width:450,height:850}});offlinePage.on("pageerror",e=>errors.push(e.message));
   await offlinePage.addInitScript(()=>{
@@ -123,10 +165,13 @@ try {
   await offlinePage.goto(`http://127.0.0.1:${server.address().port}/panel.html`);
   await offlinePage.getByRole("heading",{name:"Can't reach Fetchrail"}).waitFor();
   assert.equal(await offlinePage.locator("#version").textContent(), "Ext v0.9.3 · App offline");
+  await offlinePage.getByRole("button",{name:"Capture history, recovery needed"}).click();
   await offlinePage.getByText("Fetchrail could not be reached (1)").waitFor();
   await offlinePage.getByText("Several signed-in requests matched this download").waitFor();
   await offlinePage.getByRole("button",{name:"Return to browser"}).click();
   await offlinePage.waitForFunction(()=>![...document.querySelectorAll("button")].some(b=>b.textContent==="Return to browser"));
+  await offlinePage.getByRole("button",{name:"Close history"}).click();
+  await offlinePage.getByRole("button",{name:"Capture history",exact:true}).waitFor();
   await offlinePage.evaluate(()=>document.querySelector("#options-open").click());
   assert.equal(await offlinePage.locator("#browser-session").isChecked(),false,"Revoked website permission must uncheck Use my browser session");
   assert.deepEqual(await offlinePage.evaluate(()=>window.containsCalls),[{permissions:["webRequest"],origins:["http://*/*","https://*/*"]}],"Chromium checks optional webRequest + website origins on startup");
@@ -137,5 +182,5 @@ try {
 
   assert.equal(errors.length,0,errors.join("\n"));
   await mkdir("artifacts/extension-browser",{recursive:true});await page.screenshot({path:"artifacts/extension-browser/panel.png"});
-  console.log("PASS panel: provisional controls, commit refresh, concurrent input edits, shared busy state, failed session preference save and readable recovery");
+  console.log("PASS panel: site access grant, refusal and dismissal, provisional controls, commit refresh, concurrent input edits, shared busy state, failed session preference save and readable recovery");
 } finally {await browser.close();await new Promise(done=>server.close(done));}

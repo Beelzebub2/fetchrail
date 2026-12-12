@@ -117,12 +117,20 @@ for (const family of ["chromium", "firefox"]) {
       assert.deepEqual(request.requestContext, { cookie: "cdn-session" });
     } else {
       // DownloadItem can still display the original URL if the redirect's last
-      // request did not yield an observable final URL.
+      // request did not yield an observable final URL. With noBrowserDelivery,
+      // the session failure stays in the browser with its reason code.
+      const legacy = await browserFixture(family, { noBrowserDelivery: true });
+      legacy.saved.useBrowserSession = true; await legacy.boot();
+      const s = { requestId: "redirecting", url: original, tabId: 1, incognito: false, method: "GET" };
+      legacy.events.get("headers")({ ...s, requestHeaders: [{ name: "Cookie", value: "source-session" }] });
+      legacy.events.get("redirect")({ ...s, redirectUrl: destination, statusCode: 302 });
+      await new Promise(setImmediate);
+      legacy.create();
       for (let i = 0; i < 20; i++) await new Promise(setImmediate);
-      await f.tick();
-      assert.deepEqual(f.actions, []);
-      assert.equal(f.stages.size, 0);
-      assert.equal(f.saved.recentOutcomes[0].code, "SESSION_UNAVAILABLE");
+      await legacy.tick();
+      assert.deepEqual(legacy.actions, []);
+      assert.equal(legacy.stages.size, 0);
+      assert.equal(legacy.saved.recentOutcomes[0].code, "SESSION_UNAVAILABLE");
     }
   }
   // A request first matched after the pause still answers to the exclusions.
@@ -219,7 +227,7 @@ for (const family of ["chromium", "firefox"]) {
   assert.equal([...burst.stages.values()].filter(stage=>stage.committed).length,3);
   if(family==="chromium")assert.deepEqual(released.sort(),[100,101,102]);
   assert.equal(new Set(burst.calls.filter(c=>c.method==="addDownloads").map(c=>c.id)).size,3);
-  for(const item of downloads)assert.deepEqual(burst.downloadActions.filter(action=>action.id===item.id).map(action=>action.action),["pause","cancel","erase"]);
+  for(const item of downloads)assert.deepEqual(burst.downloadActions.filter(action=>action.id===item.id).map(action=>action.action),family==="chromium"?["cancel","erase"]:["pause","cancel","erase"]);
   let releaseStartup;
   const startup=new Promise(resolve=>{releaseStartup=resolve;});
   const cold=await browserFixture(family,{native:async request=>{if(request.method==="ping")await startup;}});
@@ -364,16 +372,22 @@ for (const family of ["chromium", "firefox"]) {
 
     // Two live transfers from the same tab can still use different authorization.
     // A previous completed pickup must not make us guess which live GET to replay.
-    sendTrace("parallel-a", 1, "cookie-a");
-    sendTrace("parallel-b", 1, "cookie-b");
+    const ambig = await browserFixture(family, { noBrowserDelivery: true });
+    ambig.saved.useBrowserSession = true;
+    await ambig.boot();
+    for (const [id, cookie] of [["parallel-a", "cookie-a"], ["parallel-b", "cookie-b"]]) {
+      const req = { requestId: id, url: ambig.item.url, tabId: 1, incognito: false, method: "GET" };
+      ambig.events.get("headers")({ ...req, requestHeaders: [{ name: "Cookie", value: cookie }] });
+      ambig.events.get("response")({ ...req, statusCode: 200, responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="file.zip"' }] });
+    }
     await new Promise(setImmediate);
-    retry.create({ ...retry.item, id: 603, startTime: new Date().toISOString() });
-    await retry.settle();
-    assert.equal(retry.calls.filter(c => c.method === "addDownloads").length, 1,
-      "A second live request in the same tab must not supply guessed session headers");
-    assert.equal(retry.saved.recentOutcomes.at(0).code, "AMBIGUOUS_SESSION");
+    ambig.create({ ...ambig.item, id: 603, startTime: new Date().toISOString() });
+    await ambig.settle();
+    assert.equal(ambig.calls.filter(c => c.method === "addDownloads").length, 0,
+      "Ambiguous parallel requests in the same tab must not supply guessed session headers");
+    assert.equal(ambig.saved.recentOutcomes.at(0).code, "AMBIGUOUS_SESSION");
 
-    const crossTab = await browserFixture(family);
+    const crossTab = await browserFixture(family, { noBrowserDelivery: true });
     crossTab.saved.useBrowserSession = true;
     crossTab.tabs.set(2, { id: 2, windowId: 1, incognito: false, url: "https://files.test/other" });
     await crossTab.boot();
@@ -411,7 +425,7 @@ for (const family of ["chromium", "firefox"]) {
     let suggested = 0;
     const held = chr.events.get("filename")({ ...chr.item, filename: "custom-anchor.pdf" }, () => suggested++);
     for (let i = 0; i < 15; i++) await new Promise(setImmediate);
-    assert.equal(chr.item.paused, true);
+    assert.equal(chr.item.paused, false, "Chromium holds completion via onDeterminingFilename without pausing the stream");
     assert.equal(held, true, "onDeterminingFilename holds completion while verification runs");
     assert.equal(suggested, 0, "suggest must not fire before verification completes");
     unblockVerify();
@@ -473,6 +487,85 @@ for (const family of ["chromium", "firefox"]) {
     const sentName = unicodeName.calls.find(c => c.method === "addDownloads").params.items[0].suggestedFileName;
     assert.ok(sentName.endsWith(".zip") && Buffer.byteLength(sentName, "utf8") <= 255, "Oversized UTF-8 browser filenames fit protocol bounds while keeping their extension");
     assert.equal(sentName.isWellFormed(), true, "Truncation must never split a Unicode code point");
+  }
+
+  // Layer 1 request-matching improvements: #fragment stripping, multi-hop redirects,
+  // HEAD/OPTIONS preflight filtering, identical duplicate trace deduplication,
+  // fromCache traces, and tabId < 0 Service Worker inference (strictly skipped when incognito tab open).
+  {
+    const frag = await browserFixture(family);
+    frag.saved.useBrowserSession = true; await frag.boot();
+    frag.events.get("headers")({ requestId: "frag-1", url: "https://files.test/report.zip#page=1", tabId: 1, incognito: false, method: "GET", requestHeaders: [{ name: "Cookie", value: "frag-cookie" }] });
+    frag.events.get("headers")({ requestId: "frag-preflight", url: "https://files.test/report.zip", tabId: 1, incognito: false, method: "OPTIONS", requestHeaders: [{ name: "Origin", value: "https://files.test" }] });
+    frag.events.get("headers")({ requestId: "frag-dup", url: "https://files.test/report.zip", tabId: 1, incognito: false, method: "GET", requestHeaders: [{ name: "Cookie", value: "frag-cookie" }] });
+    await new Promise(setImmediate);
+    frag.create({ ...frag.item, id: 801, url: "https://files.test/report.zip#dl", finalUrl: "https://files.test/report.zip#dl" });
+    await frag.settle();
+    assert.equal(frag.stages.size, 1, `${family}: fragment + preflight + identical duplicate must match cleanly`);
+
+    const cached = await browserFixture(family);
+    cached.saved.useBrowserSession = true; await cached.boot();
+    cached.events.get("response")({ requestId: "cache-1", url: cached.item.url, tabId: 1, incognito: false, method: "GET", fromCache: true, statusCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/zip" }] });
+    await new Promise(setImmediate);
+    cached.create({ ...cached.item, id: 802 });
+    await cached.settle();
+    assert.equal(cached.stages.size, 1, `${family}: cached response without onSendHeaders still matches`);
+
+    if (family === "chromium") {
+      const swObs = await browserFixture("chromium");
+      swObs.saved.useBrowserSession = true; await swObs.boot();
+      swObs.events.get("headers")({ requestId: "sw-req", url: swObs.item.url, tabId: -1, method: "GET", requestHeaders: [{ name: "Cookie", value: "sw-cookie" }] });
+      await new Promise(setImmediate);
+      assert.equal(swObs.evaluate("recentRequests.size"), 1, "tabId < 0 infers non-private when no incognito tab is open");
+      swObs.tabs.set(99, { id: 99, windowId: 2, incognito: true, url: "https://private.test" });
+      swObs.events.get("tabCreated")(swObs.tabs.get(99));
+      swObs.events.get("headers")({ requestId: "sw-priv", url: "https://files.test/secret.zip", tabId: -1, method: "GET", requestHeaders: [{ name: "Cookie", value: "secret" }] });
+      await new Promise(setImmediate);
+      assert.equal(swObs.evaluate("recentRequests.size"), 1, "tabId < 0 drops observations whenever an incognito tab exists");
+    }
+  }
+
+  // Layer 2 fallback on non-replayable HTTP downloads (Service Worker 404, 403 auth, encoded, POST, session unavailable)
+  for (const [label, rejectionCode, setup, afterBoot] of [
+    ["STAGE_HTTP_ERROR", "STAGE_HTTP_ERROR", () => {}, () => {}],
+    ["STAGE_AUTH_REQUIRED", "STAGE_AUTH_REQUIRED", () => {}, () => {}],
+    ["STAGE_ENCODED", "STAGE_ENCODED", () => {}, () => {}],
+    ["SESSION_UNAVAILABLE", null, f => { f.saved.useBrowserSession = true; }, () => {}],
+    ["UNSUPPORTED_METHOD", null, () => {}, f => { f.events.get("before")({ requestId: "post-dl", url: f.item.url, tabId: 1, incognito: false, method: "POST" }); }],
+  ]) {
+    const f = await browserFixture(family, {
+      autoAdopt: true,
+      native: rejectionCode ? (req => req.method === "addDownloads"
+        ? { accepted: 0, ids: [], errors: [{ index: 0, code: rejectionCode, message: "Fallback to browser" }] }
+        : undefined) : undefined,
+    });
+    setup(f);
+    await f.boot();
+    afterBoot(f);
+    await new Promise(setImmediate);
+    if (family === "chromium") {
+      f.item.bytesReceived = 0;
+      f.create();
+      let released = 0;
+      f.events.get("filename")({ ...f.item }, () => released++);
+      for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+      if (label === "SESSION_UNAVAILABLE") await f.tick();
+      await f.settle();
+      assert.equal(released, 1, `${family} ${label}: filename decision released on fallback`);
+      assert.equal(f.actions.includes("pause"), false, `${family} ${label}: Chromium stream never paused`);
+    } else {
+      f.create();
+      for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+      if (label === "SESSION_UNAVAILABLE") await f.tick();
+      await f.settle();
+    }
+    assert.equal(f.browserDeliveries.size, 1, `${family} ${label}: seamlessly adopted via syncBrowserDownload`);
+    assert.equal(f.item.paused, false, `${family} ${label}: browser stream stays active for adoption`);
+    f.item.state = "complete";
+    f.events.get("changed")({ id: f.item.id, state: { current: "complete" } });
+    await f.settle();
+    assert.equal([...f.browserDeliveries.values()][0].adopted, true, `${family} ${label}: completes adoption on browser finish`);
+    assert.equal(f.actions.includes("erase"), true);
   }
 
   console.log(`PASS ${family}: safety, user actions, scoped headers, readiness and duplicate events`);

@@ -16,6 +16,7 @@ const executable = resolve(process.argv[2] ?? `src-tauri/target/debug/${executab
 await access(executable);
 const families = process.argv.includes("--chromium") ? ["chromium"] : process.argv.includes("--firefox") ? ["firefox"] : ["chromium", "firefox"];
 const reports = [];
+const generated = process.argv.includes("--generated");
 const burst = process.argv.includes("--burst");
 const coldBurst = burst && process.argv.includes("--cold");
 const instantBurst = burst && process.argv.includes("--instant");
@@ -45,6 +46,7 @@ for (const family of families) {
   const bodySize = 8 * 1024 * 1024;
   const bodies = Object.fromEntries(["normal", "private", "container1", "container2", "direct", "popup"].map((name, i) => [name, Buffer.alloc(bodySize, 0x31 + i)]));
   if (burst) for (let i = 0; i < 3; i++) bodies["burst-" + i] = Buffer.alloc(i === 0 ? bodySize : 256 * 1024, 0x41 + i);
+  if (generated) bodies.generated = Buffer.alloc(512 * 1024, 0x47);
   const server = createServer((request, response) => {
     const url = new URL(request.url, "http://fixture");
     if (family === "chromium" && url.pathname === "/click-popup") {
@@ -89,6 +91,15 @@ for (const family of families) {
     if (url.pathname === "/claim") { response.setHeader("Content-Type", "application/json"); if (!ready) response.end('{"ready":false}'); else if (claimed) response.end('{"stop":true}'); else { claimed = true; response.end('{"ready":true}'); } return; }
     if (url.pathname === "/report") { let text = ""; request.on("data", bytes => { text += bytes; }); request.on("end", () => { report = JSON.parse(text); response.end("ok"); }); return; }
     if (url.pathname === "/login") { response.setHeader("Set-Cookie", "session=" + url.searchParams.get("session") + "; Path=/; SameSite=Lax"); response.setHeader("Content-Type", "text/html"); response.end("<!doctype html><title>Isolated signed-in fixture</title>Ready"); return; }
+    if (generated && url.pathname === "/generated") {
+      response.setHeader("Content-Type", "text/html");
+      response.end(`<!doctype html><a download="generated.bin">Download</a><script>
+        const link = document.querySelector("a");
+        link.href = URL.createObjectURL(new Blob([new Uint8Array(512 * 1024).fill(0x47)], { type: "application/octet-stream" }));
+        setTimeout(() => { link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 0); }, 300);
+      </script>`);
+      return;
+    }
     if (url.pathname === "/download-page") {
       const file = url.searchParams.get("file");
       const target = file === "popup" ? ' target="_blank"' : "";
@@ -145,7 +156,7 @@ for (const family of families) {
       : `void api.tabs.create({url:api.runtime.getURL("fixture-driver.html")});`;
     await writeFile(backgroundPath, (await readFile(backgroundPath, "utf8")).replace('"com.rrmtools.braid"', JSON.stringify(host)) + `\nsetInterval(()=>void fetch(${JSON.stringify(base + "/trace")},{method:"POST",body:JSON.stringify([...recentRequests.values()].filter(t=>new URL(t.url).pathname==="/file.bin").map(t=>({...t,context:Object.keys(t.context)})))}),500);\n${openDriver}\n`);
     await writeFile(join(extension, "fixture-driver.html"), '<!doctype html><title>Fetchrail qualification</title><script src="fixture-driver.js"></script>');
-    await writeFile(join(extension, "fixture-driver.js"), "const FETCHRAIL_BROWSER_FIXTURE = " + JSON.stringify({ family, base, burst, coldBurst, normalOnly:process.argv.includes("--normal-only") }) + ";\n" + await readFile(new URL("./fixtures/extension-driver.js", import.meta.url), "utf8"));
+    await writeFile(join(extension, "fixture-driver.js"), "const FETCHRAIL_BROWSER_FIXTURE = " + JSON.stringify({ family, base, generated, burst, coldBurst, normalOnly:process.argv.includes("--normal-only") }) + ";\n" + await readFile(new URL("./fixtures/extension-driver.js", import.meta.url), "utf8"));
     const nativeManifest = join(fixture.root, "native-host.json");
     await writeFile(nativeManifest, JSON.stringify({ name: host, description: "Isolated Fetchrail qualification host", path: executable, type: "stdio", ...(family === "firefox" ? { allowed_extensions: [manifest.browser_specific_settings.gecko.id] } : { allowed_origins: ["chrome-extension://fkmedfamaoejlhddajndhjemiedmnldh/"] }) }));
     for (const key of registryKeys) execFileSync("reg.exe", ["add", key, "/ve", "/t", "REG_SZ", "/d", nativeManifest, "/f"], { windowsHide: true, stdio: "pipe" });
@@ -177,6 +188,14 @@ for (const family of families) {
         const beforeGrantInfo = await manager.evaluate(id => chrome.developerPrivate.getExtensionInfo(id), id);
         assert.deepEqual(beforeGrantInfo.manifestErrors ?? [], [], "Loading without optional permissions must produce zero manifest errors");
         assert.deepEqual(beforeGrantInfo.runtimeErrors ?? [], [], "Loading without optional host permissions must produce zero extension errors");
+        const ungrantedUrl = base + "/login?session=without-grant";
+        const ungranted = await browserContext.newPage();
+        await ungranted.goto(ungrantedUrl);
+        assert.equal(await worker.evaluate(async url => {
+          await observingRequests;
+          return [...recentRequests.values()].some(trace => trace.url === url);
+        }, ungrantedUrl), false, "No website observation before access is granted");
+        await ungranted.close();
         await manager.evaluate(async ({ id, origins }) => {
           for (const origin of origins) await chrome.developerPrivate.addHostPermission(id, origin);
         }, { id, origins });
@@ -185,7 +204,7 @@ for (const family of families) {
         await settings.waitForFunction(async origins => (await chrome.storage.local.get("useBrowserSession")).useBrowserSession
           && await chrome.permissions.contains({ permissions: ["webRequest"], origins }), origins);
         const afterGrantInfo = await manager.evaluate(id => chrome.developerPrivate.getExtensionInfo(id), id);
-        assert.deepEqual(afterGrantInfo.runtimeErrors ?? [], [], "Granting optional webRequest + host permissions must produce zero runtime errors");
+        assert.deepEqual(afterGrantInfo.runtimeErrors ?? [], [], "Granting optional website access must produce zero runtime errors");
         const probe = await browserContext.newPage();
         const requestUrl = base + "/login?session=permission-fixture";
         await probe.goto(requestUrl);
@@ -288,6 +307,10 @@ for (const family of families) {
       const row = rows.find(row => row.id === result.id); assert.ok(row);
       assert.deepEqual(await readFile(row.destination), bodies[result.name]);
       const requests = fileRequests.filter(request => request.name === result.name);
+      if (result.name === "generated") {
+        assert.equal(fileRequests.length, 0, "Generated downloads must not be replayed as a network request");
+        continue;
+      }
       const nonRangeMethods = requests.filter(request => !request.range).map(request => request.method);
       assert.deepEqual(nonRangeMethods, ["GET", "GET"],
         "Expected only the browser GET and the retained native GET before any range requests");
@@ -295,7 +318,7 @@ for (const family of families) {
         assert.equal(requests.length, 2, "A validatorless file must finish on the verified native GET");
       }
     }
-    reports.push({ family, browserVersion, scope:burst?"normal website burst":process.argv.includes("--normal-only")?"normal only":"normal/private/containers where applicable", browser: family === "chromium" ? process.env.FETCHRAIL_CHROMIUM_EXECUTABLE ?? chromium.executablePath() : firefox.executablePath(), ...report });
+    reports.push({ family, browserVersion, scope:generated?"generated file":burst?"normal website burst":process.argv.includes("--normal-only")?"normal only":"normal/private/containers where applicable", browser: family === "chromium" ? process.env.FETCHRAIL_CHROMIUM_EXECUTABLE ?? chromium.executablePath() : firefox.executablePath(), ...report });
     console.log("PASS actual " + family + ": " + report.cases.map(c => c.name + "=" + c.state).join(", "));
   } finally {
     if(firefoxLog) {await mkdir("artifacts/extension-browser",{recursive:true});await writeFile("artifacts/extension-browser/firefox.log",firefoxLog);}

@@ -201,9 +201,9 @@ export function TorrentSettingsFields({ value, onChange }: { value: TorrentSetti
   const [licenses, setLicenses] = useState("");
   const set = (field: keyof TorrentSettings, next: string | number | boolean) => onChange({ ...value, [field]: next });
   const choices = (name: string, field: "protocol" | "encryption", labels: string[]) => <fieldset className="choice-field"><legend>{name}</legend><div className="choices">{labels.map((label, index) => <label className="choice" key={label}><input type="radio" name={field} checked={(value[field] ?? 0) === index} onChange={() => set(field, index)} />{label}</label>)}</div></fieldset>;
-  return <section aria-labelledby="torrent-settings-title"><PageHead id="torrent-settings-title" icon={Share2} title="Torrents">Native storage, TCP/uTP peers, v1/v2 torrents, DHT and peer exchange. Built on libtorrent <span className="mono">2.1.2</span>.</PageHead>
+  return <section aria-labelledby="torrent-settings-title"><PageHead id="torrent-settings-title" icon={Share2} title="Torrents">Set upload limits and choose how to find peers. Save to apply changes.</PageHead>
     <div className="board">
-    <section className="card major rise d1" aria-labelledby="torrent-sharing-title"><div className="card-head"><h2 id="torrent-sharing-title">Sharing limits</h2><p>How much Fetchrail gives back, and for how long, once a torrent finishes.</p></div>
+    <section className="card major rise d1" aria-labelledby="torrent-sharing-title"><div className="card-head"><h2 id="torrent-sharing-title">Sharing limits</h2><p>Control how much you upload after a download finishes and when sharing stops.</p></div>
     {/* Limits read in the same units as the rest of the app: KiB/s for speed, hours for time; they are stored in bytes and seconds. */}
     <div className="setting-grid wide">{([["uploadLimitBps", "Upload limit (KiB/s, 0 = unlimited)", 0, 1024, 1], ["maxSeeds", "Torrents sharing at once", 1, 1, 1], ["connections", "Peer connection limit", 20, 1, 1], ["ratioLimit", "Default share ratio (0 = unlimited)", 0, 1, 0.1], ["seedTimeLimit", "Default share time (hours, 0 = unlimited)", 0, 3600, 0.5]] as const).map(([key, label, min, scale, step]) => <label key={key}>{label}<input type="number" min={min} step={step} value={scale === 1 ? value[key] : Math.round(value[key] / scale * 100) / 100} onChange={e => set(key, scale === 1 ? Number(e.target.value) : Math.round(Number(e.target.value) * scale))} /></label>)}</div>
     </section>
@@ -214,11 +214,14 @@ export function TorrentSettingsFields({ value, onChange }: { value: TorrentSetti
       {choices("Peer encryption", "encryption", ["Required", "Allowed", "Disabled"])}
     </div>
     </section>
-    <section className="card torrent-settings rise d3" aria-labelledby="torrent-network-title"><div className="card-head"><h2 id="torrent-network-title">Network interfaces</h2><p>Leave these as they are unless you route torrents through a specific adapter or a proxy.</p></div>
+    <section className="card torrent-settings rise d3" aria-label="Torrent network">
+    <details className="settings-more"><summary>Network interfaces and proxy</summary>
+    <p>Change these only to use a specific adapter or proxy. Fetchrail uses libtorrent 2.1.2 for TCP and uTP transfers.</p>
     <div className="setting-grid wide"><label>Listen interfaces<input className="mono" value={value.listenInterfaces} onChange={e => set("listenInterfaces", e.target.value)} spellCheck={false} /></label><label>Outgoing interfaces<input className="mono" placeholder="IP address or adapter name" value={value.outgoingInterfaces} onChange={e => set("outgoingInterfaces", e.target.value)} spellCheck={false} /></label></div>
     <p className="torrent-note">Interface and proxy settings configure libtorrent routing. Traffic isolation during VPN or proxy failure has not been verified; these settings are not a network kill switch.</p>
     <details><summary>Proxy settings</summary><div className="setting-grid"><label>Proxy<select value={value.proxyType} onChange={e => set("proxyType", Number(e.target.value))}><option value={0}>None</option><option value={2}>SOCKS5</option><option value={3}>SOCKS5 with authentication</option><option value={4}>HTTP</option><option value={5}>HTTP with authentication</option></select></label><label>Host<input value={value.proxyHost} onChange={e => set("proxyHost", e.target.value)} /></label><label>Port<input type="number" min={0} max={65535} value={value.proxyPort} onChange={e => set("proxyPort", Number(e.target.value))} /></label><label>Username<input value={value.proxyUsername} onChange={e => set("proxyUsername", e.target.value)} /></label><label>Password<input type="password" value={value.proxyPassword} onChange={e => set("proxyPassword", e.target.value)} /></label></div></details>
-    <details onToggle={e => { if (e.currentTarget.open && !licenses) void invoke<string>("torrent_licenses").then(setLicenses).catch(e => setLicenses(String(e))); }}><summary>Third-party licenses</summary><pre className="torrent-licenses">{licenses || "Loading…"}</pre></details>
+    </details>
+    <details className="settings-more" onToggle={e => { if (e.currentTarget.open && !licenses) void invoke<string>("torrent_licenses").then(setLicenses).catch(e => setLicenses(String(e))); }}><summary>Third-party licenses</summary><pre className="torrent-licenses">{licenses || "Loading…"}</pre></details>
     </section>
     </div>
   </section>;

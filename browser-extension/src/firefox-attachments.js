@@ -1,5 +1,5 @@
 const firefoxAttachmentPermission = { permissions: ["webRequestBlocking"] };
-const firefoxAttachmentFilter = { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] };
+const firefoxAttachmentFilter = { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] };
 const firefoxResponseAttempts = new Map();
 const FIREFOX_ATTACHMENT_LIMIT = 512 * 1024;
 const FIREFOX_RESPONSE_WAIT = 3000;

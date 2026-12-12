@@ -109,7 +109,8 @@ fn forward_request_with(
             | NativeMethod::GetDownloads
             | NativeMethod::GetHandoff
             | NativeMethod::ReservePrompt
-    );
+    ) || (request.method == NativeMethod::SyncBrowserDownload
+        && request.params.phase == Some(crate::native_protocol::BrowserDeliveryPhase::Status));
     for attempt in 0..100 {
         if let Ok(config) = read_config() {
             if stale_token.as_deref() != Some(config.token.as_str()) {

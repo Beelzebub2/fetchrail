@@ -51,7 +51,7 @@ for (const family of ["chromium", "firefox"]) {
     { url: origin + "/start", finalUrl: blobUrl },
     { url: blobUrl, finalUrl: origin + "/existing.zip" },
   ]) {
-    const f = await browserFixture(family);
+    const f = await browserFixture(family, { noBrowserDelivery: true });
     f.saved.useBrowserSession = signedIn;
     await f.boot();
     Object.assign(f.item, { url, finalUrl, incognito, danger, referrer: origin + "/page", tabId: 1, filename: "C:\\Downloads\\report.zip" });
@@ -60,9 +60,34 @@ for (const family of ["chromium", "firefox"]) {
     await new Promise(setImmediate);
     f.create(); releaseFilename(f); await f.settle();
     assert.equal(f.timers.length, 0, "Unsupported URLs must not start an eligibility poll");
-    assert.equal(f.calls.length, 0, "An ineligible file must not wake or forward data to the app");
+    assert.equal(f.calls.filter(c => c.method === "addDownloads").length, 0, "An ineligible file must never invoke HTTP addDownloads");
     assert.equal(f.saved.recentOutcomes?.length ?? 0, 0, "Browser-owned files are not failed captures");
     await completeInBrowser(f);
+
+    if (danger === "safe") {
+      // With browserDeliveredHandoff, safe browser-generated files are adopted via
+      // syncBrowserDownload WITHOUT pausing, cancelling, or forwarding cookies/addDownloads.
+      const g = await browserFixture(family, { autoAdopt: true });
+      g.saved.useBrowserSession = signedIn;
+      await g.boot();
+      Object.assign(g.item, { url, finalUrl, incognito, danger, referrer: origin + "/page", tabId: 1, filename: "C:\\Downloads\\report.zip" });
+      observeAttachment(g, { headers: [{ name: "Cookie", value: "fixture-secret" }] });
+      await new Promise(setImmediate);
+      g.create(); releaseFilename(g); await g.settle();
+      assert.equal(g.calls.filter(c => c.method === "addDownloads").length, 0, "Generated files must never replay via HTTP addDownloads");
+      assert.ok(!JSON.stringify(g.calls).includes("fixture-secret"), "Generated files must never forward request cookies");
+      assert.equal(g.actions.includes("pause") || g.actions.includes("cancel"), false, "Generated files must never be paused or cancelled in the browser");
+      assert.equal(g.browserDeliveries.size, 1, "Generated files must be adopted via syncBrowserDownload");
+      if (incognito) assert.ok(!JSON.stringify(g.saved).includes("another.test"), "Private generated files must never enter shared storage");
+      g.item.state = "complete";
+      await g.tick();
+      assert.equal([...g.browserDeliveries.values()][0].adopted, true);
+    } else {
+      const blocked = await browserFixture(family, { autoAdopt: true });
+      Object.assign(blocked.item, { url, finalUrl, incognito, danger, referrer: origin + "/page", tabId: 1, filename: "C:\\Downloads\\report.zip" });
+      blocked.create(); releaseFilename(blocked); await blocked.settle();
+      assert.equal(blocked.calls.length, 0, "Dangerous generated files must never contact Fetchrail");
+    }
   }
 
   const f = await browserFixture(family);
@@ -73,7 +98,7 @@ for (const family of ["chromium", "firefox"]) {
   assert.equal(explicit.ok, false, "A direct browser URL must be HTTP(S)");
   assert.equal(f.saved.browserBatch, undefined, "Unsupported input cannot create a batch");
 
-  const batch = await browserFixture(family);
+  const batch = await browserFixture(family, { noBrowserDelivery: true });
   batch.saved.useBrowserSession = true;
   await batch.boot();
   const start = await batch.send({ type: "startBrowserBatch", items: [{ url: origin + "/page" }], tabId: 1 });

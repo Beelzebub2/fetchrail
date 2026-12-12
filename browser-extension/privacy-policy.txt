@@ -1,5 +1,5 @@
 Fetchrail Browser Integration Privacy Policy
-Last updated: 25 November 2026.
+Last updated: 12 December 2026.
 
 Project maintainer: RRMTools, Portugal. Privacy contact: support.fetchrail@rrmtools.uk.
 
@@ -14,11 +14,13 @@ Information processed
 
 Downloads: File and referring-page URLs, filenames, file sizes, content types, progress and transfer options that you choose.
 
+Browser transfers: When browser capture is on, Fetchrail can track a download in the browser and move its completed file into your chosen folder. The browser sends the local file path and progress to the desktop app. For downloads generated on a page, the extension can send file contents directly to the app through native messaging. Reading a page’s generated file requires optional website access. Downloads encoded in a data URL can be transferred without reading a page. After a successful handoff the extension can remove the browser’s download entry. Turn off Catch browser downloads to leave new downloads in the browser.
+
 Page content: When you choose to scan a page or process a page batch, the companion reads relevant links, media URLs, labels and download controls.
 
 Browsing activity: With optional website access, the companion temporarily observes HTTP(S) request URLs, methods and tab identifiers to associate downloads with pages, including redirects and popups.
 
-Authentication information: Only if you explicitly enable Use browser session for captured files, the companion may forward the final GET request's Cookie, Authorization, Origin, Referer and User-Agent headers to the local Fetchrail application to support downloads that need your existing website session. Session support is disabled by default.
+Authentication information: Only if you explicitly enable Use my browser session, the companion may forward the final GET request's Cookie, Authorization, Origin, Referer and User-Agent headers to the local Fetchrail application to support downloads that need your existing website session. Session support is disabled by default.
 
 Local preferences: Browser download routing, session setting, queues, connection limits, speed limits, schedules and page-batch state.
 
