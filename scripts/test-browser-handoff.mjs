@@ -7,6 +7,26 @@ for(const family of ["chromium","firefox"]) {
     await f.boot();f.faults.offline=false;f.faults.cancel=false;delete f.faults.afterStage;
     await f.send({type:"getDownloads"});assert.equal([...f.stages.values()][0].committed,true);assert.equal(f.stages.size,1);
   }
+  for (const resource of ["main_frame", "other"]) {
+    const f = await browserFixture(family);
+    f.saved.useBrowserSession = true;
+    await f.boot();
+    const url = "https://files.test/image.svg";
+    Object.assign(f.item, { url, finalUrl: url, filename: "image.svg", mime: "image/svg+xml" });
+    for (const type of ["image", resource]) {
+      const req = { requestId: type, type, tabId: 1, url, method: "GET", incognito: false };
+      f.events.get("headers")({ ...req, requestHeaders: [{ name: "Referer", value: "https://files.test/" + type }] });
+      f.events.get("response")({ ...req, responseHeaders: [
+        { name: "Content-Type", value: f.item.mime },
+        ...(type === "main_frame" ? [{ name: "Content-Disposition", value: "attachment; filename=image.svg" }] : []),
+      ] });
+    }
+    await new Promise(setImmediate);
+    f.create();
+    await f.settle();
+    assert.equal(f.calls.find(c => c.method === "addDownloads")?.params.items[0].requestContext.referer,
+      "https://files.test/" + resource, "An inline image preview must not shadow the download");
+  }
   for(const attachment of [false,true]) {
     const f=await browserFixture(family);f.saved.useBrowserSession=true;await f.boot();
     f.tabs.set(2,{id:2,windowId:1,incognito:false,url:f.item.url});

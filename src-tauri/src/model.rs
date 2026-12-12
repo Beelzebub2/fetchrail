@@ -401,6 +401,14 @@ impl DownloadSettings {
                 .collect();
         }
         self.categories.retain(|category| !category.name.is_empty());
+        // Upgrade only the untouched original set, once. Never merge into user rules.
+        if !self.extra.contains_key("categoryDefaultsVersion") {
+            if self.categories == legacy_categories() {
+                self.categories = default_categories();
+            }
+            self.extra
+                .insert("categoryDefaultsVersion".into(), serde_json::json!(2));
+        }
         self
     }
 
@@ -561,7 +569,7 @@ pub fn default_queue_name() -> String {
 }
 
 /// Common folder names, so a Downloads folder that is already sorted this way keeps being used.
-pub fn default_categories() -> Vec<Category> {
+fn legacy_categories() -> Vec<Category> {
     [
         (
             "Compressed",
@@ -589,6 +597,26 @@ pub fn default_categories() -> Vec<Category> {
         folder: name.to_string(),
     })
     .collect()
+}
+
+pub fn default_categories() -> Vec<Category> {
+    let mut categories = legacy_categories();
+    let documents = categories
+        .iter_mut()
+        .find(|c| c.name == "Documents")
+        .unwrap();
+    documents
+        .extensions
+        .extend(["txt", "md", "rtf", "csv", "ods", "odp", "epub"].map(str::to_owned));
+    categories.push(Category {
+        name: "Images".into(),
+        extensions: "svg png jpg jpeg webp gif avif heic bmp ico tif tiff"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        folder: "Images".into(),
+    });
+    categories
 }
 
 fn default_true() -> bool {
@@ -841,6 +869,20 @@ mod tests {
         assert_eq!(settings.folder_for("film.mkv"), Path::new(films));
         assert_eq!(settings.folder_for("data.bin"), base);
         assert_eq!(settings.folder_for("README"), base);
+        let mut defaults = settings.clone();
+        defaults.categories = default_categories();
+        assert_eq!(defaults.folder_for("file.TXT"), base.join("Documents"));
+        assert_eq!(defaults.folder_for("file.svg"), base.join("Images"));
+        let mut old = defaults.clone();
+        old.extra.remove("categoryDefaultsVersion");
+        old.categories = legacy_categories();
+        let mut custom = old.clone();
+        custom.categories[0].folder = "MyArchives".into();
+        assert_eq!(custom.clone().normalized().categories, custom.categories);
+        let mut upgraded = old.normalized();
+        assert_eq!(upgraded.categories, default_categories());
+        upgraded.categories = legacy_categories();
+        assert_eq!(upgraded.normalized().categories, legacy_categories());
         let flat = DownloadSettings {
             analytics_consent: Default::default(),
             quality_consent: Default::default(),

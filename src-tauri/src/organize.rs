@@ -361,7 +361,9 @@ mod tests {
         fs::write(root.join("song.mp3"), b"music").unwrap();
         fs::write(root.join("busy.pdf"), b"active").unwrap();
         fs::write(root.join("movie.mp4.crdownload"), b"unfinished").unwrap();
-        fs::write(root.join("plain.txt"), b"other").unwrap();
+        fs::write(root.join("plain.txt"), b"text").unwrap();
+        fs::write(root.join("preview.svg"), b"image").unwrap();
+        fs::write(root.join("plain.unknown"), b"other").unwrap();
         fs::create_dir_all(root.join("nested")).unwrap();
         fs::write(root.join("nested/another.zip"), b"nested").unwrap();
         let mut protected = HashSet::new();
@@ -369,7 +371,7 @@ mod tests {
         let original_report = path_key(&root.join("report.zip"));
 
         let organized = organize_existing(&settings, &protected, OrganizeMode::Sort).unwrap();
-        assert_eq!(organized.report.moved, 2);
+        assert_eq!(organized.report.moved, 4);
         assert_eq!(organized.report.renamed, 1);
         assert_eq!(
             fs::read(root.join("Compressed/report.zip")).unwrap(),
@@ -382,7 +384,9 @@ mod tests {
         assert_eq!(fs::read(root.join("Music/song.mp3")).unwrap(), b"music");
         assert!(root.join("busy.pdf").exists());
         assert!(root.join("movie.mp4.crdownload").exists());
-        assert!(root.join("plain.txt").exists());
+        assert_eq!(fs::read(root.join("Documents/plain.txt")).unwrap(), b"text");
+        assert_eq!(fs::read(root.join("Images/preview.svg")).unwrap(), b"image");
+        assert!(root.join("plain.unknown").exists());
         assert!(root.join("nested/another.zip").exists());
         assert!(organized
             .moves
@@ -391,8 +395,10 @@ mod tests {
                 && path_key(new) == path_key(&root.join("Compressed/report (1).zip"))));
 
         let flattened = organize_existing(&settings, &protected, OrganizeMode::Flatten).unwrap();
-        assert_eq!(flattened.report.moved, 3);
-        assert_eq!(flattened.report.folders_removed, 2);
+        assert_eq!(flattened.report.moved, 5);
+        assert_eq!(flattened.report.folders_removed, 4);
+        assert!(root.join("plain.txt").exists());
+        assert!(root.join("preview.svg").exists());
         assert!(root.join("report.zip").exists());
         assert!(root.join("report (1).zip").exists());
         assert!(root.join("song.mp3").exists());

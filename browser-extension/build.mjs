@@ -19,7 +19,7 @@ rmSync(out, { recursive: true, force: true });
 
 for (const browser of ["chromium", "firefox"]) {
   const target = join(out, browser);
-  const browserFiles = browser === "firefox" ? [...files, "firefox-attachments.js"] : files;
+  const browserFiles = browser === "firefox" ? [...files, "firefox-attachments.js"] : [...files, "blob-click.js"];
   mkdirSync(target, { recursive: true });
   const manifest = readFileSync(join(root, "manifests", browser + ".json"), "utf8");
   const hash = createHash("sha256").update(manifest);

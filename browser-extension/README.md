@@ -74,6 +74,10 @@ The companion registers `webRequest` at startup so it can match the first downlo
 
 ## Automatic download routing
 
+For individual captures, Fetchrail asks for a destination before a browser-assisted transfer is confirmed. An existing browser path is the source of the file. The proposed destination follows the desktop category settings. If a browser must finish the transfer itself, it can still show its own save dialog.
+
+With automatic capture and **Use my browser session** enabled, Chromium can hold a page-generated download link for up to ten seconds on a click so a page can revoke the link immediately. This runs in an isolated script on newly loaded pages. Only a matching browser download can start a transfer. Refresh already-open pages after enabling access. History explains when a browser-assisted transfer was needed.
+
 **Catch browser downloads** is enabled by default. Turn it off at the bottom of the companion when you want downloads to remain in the browser.
 
 In Firefox, enable **Use my browser session**, then **Catch fast Firefox downloads** in **Options**. The second switch grants separate optional permission to briefly hold small attachments while Fetchrail verifies and stages the file. It applies to eligible attachments up to 512 KiB with a strong ETag. Firefox can continue the original download if Fetchrail cannot stage a verified copy in time.

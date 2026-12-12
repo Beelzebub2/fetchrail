@@ -186,6 +186,16 @@ jobs:
         run: node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --firefox
       - name: Check generated file ownership and bytes in Chromium and Firefox
         run: node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --generated --normal-only
+      - name: Verify the Fetchrail picker with browser Save As enabled
+        run: |
+          node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --chromium --normal-only --ask --generated
+          if ($LASTEXITCODE -ne 0) { throw 'Generated file destination check failed.' }
+          node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --chromium --normal-only --ask --preview-svg
+          if ($LASTEXITCODE -ne 0) { throw 'Image preview capture check failed.' }
+          node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --chromium --normal-only --ask --generated --cancel-prompt
+          if ($LASTEXITCODE -ne 0) { throw 'Cancel prompt check failed.' }
+          node scripts/test-extension-browser.mjs src-tauri/target/release/fetchrail.exe --chromium --normal-only --ask --form-post --cancel-prompt
+          if ($LASTEXITCODE -ne 0) { throw 'Browser-assisted cancellation check failed.' }
       - name: Retain actual browser qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

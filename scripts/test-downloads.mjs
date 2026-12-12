@@ -227,7 +227,8 @@ try {
   assert.deepEqual((await native("getHandoff", { handoffId })).ids, staged.ids);
   await native("commitHandoff", { handoffId, autoStart: true, source: "browserBatch" });
   assert.equal((await record(staged.ids[0])).status, "scheduled", "Commit preserves the requested future schedule");
-  assert.equal((await record(staged.ids[0])).scheduledFor, scheduledFor);
+  // A whole-second timestamp may round-trip as Z instead of .000Z.
+  assert.equal(Date.parse((await record(staged.ids[0])).scheduledFor), Date.parse(scheduledFor));
   await native("controlDownload", { downloadId: staged.ids[0], action: "cancel" });
   // Exercise the window before unrelated transfers can consume its start/stop interval.
   assert.ok(Date.now() < windowStart, "Desktop startup must finish before the fixture's queue window");
