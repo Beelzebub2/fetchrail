@@ -7,6 +7,9 @@ use tokio_util::sync::CancellationToken;
 #[path = "windows_attachment_worker.rs"]
 mod worker;
 pub use worker::run_attachment_worker;
+pub(crate) use worker::{
+    shutdown_standby as shutdown_attachment_workers, warm_standby as warm_attachment_worker,
+};
 
 pub(crate) async fn mark_download(
     path: &Path,
@@ -44,8 +47,31 @@ pub(crate) async fn mark_download(
         if cancel.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        let public_url = url::Url::parse(url)
+            .ok()
+            .map(|mut url| {
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                url.to_string()
+            })
+            .unwrap_or_default();
         // Always preserve internet provenance, including when the user skips attachment approval.
         let ads = PathBuf::from(format!("{}:Zone.Identifier", path.display()));
+        if check_with_windows {
+            // Skip redundant truncate/rewrite/sync when AttachmentServices already wrote
+            // matching ZoneId=3 and HostUrl provenance.
+            if let Ok(existing) = fs::read_to_string(&ads).await {
+                let has_zone = existing.lines().any(|line| line.trim() == "ZoneId=3");
+                let has_host = existing
+                    .lines()
+                    .any(|line| line.trim() == format!("HostUrl={public_url}"));
+                if has_zone && has_host {
+                    return Ok(());
+                }
+            }
+        }
         let ads_open_health_span = health
             .as_deref()
             .map(|health| health.guard(crate::health::Phase::AttachmentAdsOpen));
@@ -70,16 +96,6 @@ pub(crate) async fn mark_download(
             }
             Err(error) => return Err(error),
         };
-        let public_url = url::Url::parse(url)
-            .ok()
-            .map(|mut url| {
-                let _ = url.set_username("");
-                let _ = url.set_password(None);
-                url.set_query(None);
-                url.set_fragment(None);
-                url.to_string()
-            })
-            .unwrap_or_default();
         {
             let _write_health_span = health
                 .as_deref()

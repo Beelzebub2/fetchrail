@@ -128,8 +128,10 @@ pub async fn open_download(
     {
         return Err("Wait for the download to finish before opening the file.".into());
     }
+    let destination =
+        crate::platform::normalize_shell_path(std::path::Path::new(&record.destination));
     app.opener()
-        .open_path(record.destination, None::<&str>)
+        .open_path(destination.to_string_lossy().into_owned(), None::<&str>)
         .map_err(|error| error.to_string())
 }
 

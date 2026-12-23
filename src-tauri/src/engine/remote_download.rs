@@ -15,6 +15,7 @@ pub(super) async fn download_ranges(
 ) -> EngineResult<()> {
     task.check_stopped(cancel)?;
     let shared = shared_staging(part_dir).await?;
+    let coalescer = shared.then(|| Arc::new(writer::SyncCoalescer::default()));
     let workers = task
         .record
         .read()
@@ -42,7 +43,7 @@ pub(super) async fn download_ranges(
             loop {
                 let result = download_segment(
                     limiter, task, &stop, url, part_dir, segment, index, shared,
-                    !probe.accepts_ranges, probe.total_bytes, workers,
+                    !probe.accepts_ranges, probe.total_bytes, workers, coalescer.as_ref(),
                 ).await;
                 match result {
                     Ok(()) => break,
@@ -121,6 +122,7 @@ async fn download_segment(
     require_eof: bool,
     total_bytes: Option<u64>,
     workers: usize,
+    coalescer: Option<&Arc<writer::SyncCoalescer>>,
 ) -> EngineResult<()> {
     task.check_stopped(cancel)?;
     let range = segment.range;
@@ -183,30 +185,36 @@ async fn download_segment(
         )
         .await
         .map_err(remote_error)?;
-        let mut file = fs::OpenOptions::new()
-            .create(!shared)
-            .write(true)
-            .truncate(!shared && existing == 0)
-            .open(&path)
-            .await?;
-        if !shared && existing > 0 {
-            // Remove uncommitted tail bytes before writing the verified prefix's
-            // continuation. The checkpoint, not file length, is the authority.
-            file.set_len(existing).await?;
-        }
-        file.seek(std::io::SeekFrom::Start(if shared {
-            range.start.saturating_add(existing)
-        } else {
-            existing
-        }))
-        .await?;
-        let mut file = BufWriter::with_capacity(TRANSFER_BUFFER_SIZE, file);
+        let mut writer = writer::SegmentWriter::open(
+            &path,
+            shared,
+            if shared {
+                range.start.saturating_add(existing)
+            } else {
+                existing
+            },
+            existing,
+            TRANSFER_BUFFER_SIZE,
+            Some(hash),
+        )?;
         segment.waiting.store(false, Ordering::Relaxed);
         let mut written = existing;
         let mut checkpoint_at = Instant::now();
+        let mut checkpoint_job: Option<tokio::task::JoinHandle<EngineResult<u64>>> = None;
         let outcome = async {
             loop {
                 task.check_stopped(cancel)?;
+                if checkpoint_job.as_ref().is_some_and(|job| job.is_finished()) {
+                    let durable = checkpoint_job
+                        .take()
+                        .unwrap()
+                        .await
+                        .map_err(|e| EngineError::Message(e.to_string()))??;
+                    let previous = segment.durable.swap(durable, Ordering::Relaxed);
+                    task.health
+                        .checkpoint_written
+                        .fetch_add(durable.saturating_sub(previous), Ordering::Relaxed);
+                }
                 // Full-file transfers without a trusted digest must also
                 // observe the transport's successful completion response.
                 // FTP can send a 426 failure after sending all advertised
@@ -240,57 +248,120 @@ async fn download_segment(
                         "Remote source exceeded the announced file length.".into(),
                     ));
                 }
-                let mut offset = 0;
-                while offset < available {
-                    let take = (available - offset)
-                        .min(limiter.quantum())
-                        .min(task.limiter.quantum());
-                    limiter
-                        .acquire(take, cancel)
-                        .await
-                        .map_err(|_| EngineError::Cancelled)?;
-                    task.limiter
-                        .acquire(take, cancel)
-                        .await
-                        .map_err(|_| EngineError::Cancelled)?;
+                if limiter.is_unlimited() && task.limiter.is_unlimited() {
                     task.check_stopped(cancel)?;
-                    file.write_all(&chunk[offset..offset + take]).await?;
-                    hash.update(&chunk[offset..offset + take]);
-                    written += take as u64;
-                    segment.downloaded.fetch_add(take as u64, Ordering::Relaxed);
-                    offset += take;
+                    writer.write_all(&chunk[..available]).await?;
+                    written += available as u64;
+                    segment
+                        .downloaded
+                        .fetch_add(available as u64, Ordering::Relaxed);
+                } else {
+                    let mut offset = 0;
+                    while offset < available {
+                        let take = (available - offset)
+                            .min(limiter.quantum())
+                            .min(task.limiter.quantum());
+                        limiter
+                            .acquire(take, cancel)
+                            .await
+                            .map_err(|_| EngineError::Cancelled)?;
+                        task.limiter
+                            .acquire(take, cancel)
+                            .await
+                            .map_err(|_| EngineError::Cancelled)?;
+                        task.check_stopped(cancel)?;
+                        writer.write_all(&chunk[offset..offset + take]).await?;
+                        written += take as u64;
+                        segment.downloaded.fetch_add(take as u64, Ordering::Relaxed);
+                        offset += take;
+                    }
                 }
-                if checkpoint_at.elapsed() >= CHECKPOINT_INTERVAL {
-                    durable_checkpoint(&mut file, part_dir, index, segment, &hash, task).await?;
+                if checkpoint_job.is_none() && checkpoint_at.elapsed() >= CHECKPOINT_INTERVAL {
+                    let snap = writer.checkpoint().await?;
+                    let checkpoint_path = part_dir.join(format!("{index}.progress.json"));
+                    let coalescer = coalescer.cloned();
+                    checkpoint_job = Some(tokio::spawn(async move {
+                        if let Some(coalescer) = coalescer {
+                            coalescer.sync(snap.file).await?;
+                        } else {
+                            let file = snap.file;
+                            tokio::task::spawn_blocking(move || file.sync_data())
+                                .await
+                                .map_err(|e| EngineError::Message(e.to_string()))??;
+                        }
+                        let sha256 = format!(
+                            "{:x}",
+                            snap.hash.expect("remote writer always hashes").finalize()
+                        );
+                        write_json_atomic(
+                            &checkpoint_path,
+                            &PartCheckpoint {
+                                bytes: snap.written,
+                                sha256,
+                            },
+                        )
+                        .await?;
+                        Ok(snap.written)
+                    }));
                     checkpoint_at = Instant::now();
                 }
             }
         }
         .await;
+        // Drain any background checkpoint before issuing the final checkpoint
+        // so an older progress snapshot can never overwrite the newer one.
+        let checkpoint_error = if let Some(job) = checkpoint_job.take() {
+            match job
+                .await
+                .map_err(|e| EngineError::Message(e.to_string()))
+                .and_then(|res| res)
+            {
+                Ok(durable) => {
+                    let previous = segment.durable.swap(durable, Ordering::Relaxed);
+                    task.health
+                        .checkpoint_written
+                        .fetch_add(durable.saturating_sub(previous), Ordering::Relaxed);
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
         // Even a paused or failed body must flush all safely received bytes
         // before checkpointing them. Never claim durable bytes before sync_data.
-        file.flush().await?;
-        file.get_ref().sync_data().await?;
+        let finished = writer.finish().await?;
+        let sync_file = finished.file;
+        if let Some(coalescer) = coalescer {
+            coalescer.sync(sync_file).await?;
+        } else {
+            tokio::task::spawn_blocking(move || sync_file.sync_data())
+                .await
+                .map_err(|e| EngineError::Message(e.to_string()))??;
+        }
+        let final_hash = finished.hash.expect("remote writer always hashes");
         write_json_atomic(
             &part_dir.join(format!("{index}.progress.json")),
             &PartCheckpoint {
-                bytes: segment.downloaded.load(Ordering::Relaxed),
-                sha256: format!("{:x}", hash.clone().finalize()),
+                bytes: finished.written,
+                sha256: format!("{:x}", final_hash.clone().finalize()),
             },
         )
         .await?;
-        let committed = segment.downloaded.load(Ordering::Relaxed);
-        let previous = segment.durable.swap(committed, Ordering::Relaxed);
+        let previous = segment.durable.swap(finished.written, Ordering::Relaxed);
         task.health
             .checkpoint_written
-            .fetch_add(committed.saturating_sub(previous), Ordering::Relaxed);
+            .fetch_add(finished.written.saturating_sub(previous), Ordering::Relaxed);
+        if let Some(error) = checkpoint_error {
+            return Err(error);
+        }
         outcome?;
-        if expected_len.is_some_and(|length| written != length) {
+        if expected_len.is_some_and(|length| finished.written != length) {
             return Err(EngineError::Incomplete);
         }
         if !shared {
             *task.received_sha256.lock().expect("received hash poisoned") =
-                Some(format!("{:x}", hash.finalize()));
+                Some(format!("{:x}", final_hash.finalize()));
         }
         Ok(())
     }
@@ -306,30 +377,4 @@ fn remote_error(error: String) -> EngineError {
     } else {
         EngineError::Message(error)
     }
-}
-
-async fn durable_checkpoint(
-    file: &mut BufWriter<fs::File>,
-    part_dir: &Path,
-    index: usize,
-    segment: &SegmentCounter,
-    hash: &Sha256,
-    task: &Arc<DownloadTask>,
-) -> EngineResult<()> {
-    file.flush().await?;
-    file.get_ref().sync_data().await?;
-    let committed = segment.downloaded.load(Ordering::Relaxed);
-    write_json_atomic(
-        &part_dir.join(format!("{index}.progress.json")),
-        &PartCheckpoint {
-            bytes: committed,
-            sha256: format!("{:x}", hash.clone().finalize()),
-        },
-    )
-    .await?;
-    let previous = segment.durable.swap(committed, Ordering::Relaxed);
-    task.health
-        .checkpoint_written
-        .fetch_add(committed.saturating_sub(previous), Ordering::Relaxed);
-    Ok(())
 }

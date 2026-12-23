@@ -8,10 +8,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const HASH_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-// Keep at most one reader's buffers idle between ranges. Active work is bounded
-// separately, so concurrent finalizers cannot multiply their 8-lane allocations.
-const RETAINED_BUFFERS: usize = 2;
+const HASH_BUFFER_BYTES: usize = 512 * 1024;
+// Retain enough L2-cache-hot 512 KiB buffers for parallel lanes (4 MiB idle cap
+// vs 16 MiB previously) so verification avoids repeated OS allocation/zero-fill.
+const RETAINED_BUFFERS: usize = 8;
 
 #[derive(Default)]
 struct HashBudgetState {
@@ -103,7 +103,7 @@ fn hash_budget() -> &'static HashBudget {
         HashBudget::new(
             std::thread::available_parallelism()
                 .map_or(1, |cores| cores.get())
-                .min(8),
+                .min(16),
         )
     })
 }
@@ -122,6 +122,33 @@ pub fn sha256_reader(
     sha256_reader_in_lane(input, cancel, &lane)
 }
 
+/// Single-threaded SHA-256 over a reader using a caller-owned buffer.
+/// Eliminates per-range thread spawn and channel overhead inside parallel loops.
+pub(crate) fn sha256_reader_direct(
+    mut input: impl io::Read,
+    cancel: &CancellationToken,
+    buffer: &mut [u8],
+) -> io::Result<String> {
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut hash = Sha256::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let count = match input.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 // Parallel finalizers reserve before spawning, then reuse one lane for every
 // assigned range. Reacquiring inside that worker would deadlock a full budget.
 pub(crate) fn sha256_reader_in_lane(
@@ -133,11 +160,30 @@ pub(crate) fn sha256_reader_in_lane(
         return Err(io::ErrorKind::Interrupted.into());
     }
     let budget = lane.0;
+    // Fast path: fill one pooled buffer on the caller thread. Inputs that fit
+    // within a single buffer (or are empty) avoid spawning a reader thread.
+    let mut first = budget.buffer();
+    let mut filled = 0usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let count = match input.read(&mut first[filled..]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            let mut hash = Sha256::new();
+            hash.update(&first[..filled]);
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        filled += count;
+        if filled == first.len() {
+            break;
+        }
+    }
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (free_tx, free_rx) = std::sync::mpsc::sync_channel(1);
-    free_tx
-        .send(budget.buffer())
-        .map_err(|_| io::Error::other("Integrity buffer channel closed"))?;
     std::thread::scope(|scope| {
         let reader =
             std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
@@ -160,6 +206,8 @@ pub(crate) fn sha256_reader_in_lane(
                 }
             })?;
         let mut hash = Sha256::new();
+        hash.update(&first[..filled]);
+        let _ = free_tx.send(first);
         while let Ok((buffer, count)) = ready_rx.recv() {
             if cancel.is_cancelled() {
                 break;
@@ -227,7 +275,9 @@ mod tests {
         let reused = budget.buffer();
         assert_eq!(reused.as_ptr(), address);
         assert_eq!(reused.len(), HASH_BUFFER_BYTES);
-        let additional = (0..5).map(|_| budget.buffer()).collect::<Vec<_>>();
+        let additional = (0..RETAINED_BUFFERS + 2)
+            .map(|_| budget.buffer())
+            .collect::<Vec<_>>();
         drop(reused);
         drop(additional);
         assert_eq!(budget.state.lock().unwrap().buffers.len(), RETAINED_BUFFERS);
@@ -259,18 +309,36 @@ mod tests {
     #[test]
     fn preserves_empty_files_partial_buffers_and_multiple_pipeline_buffers() {
         let cancel = CancellationToken::new();
+        let mut direct_buf = vec![0u8; 64 * 1024];
         for bytes in [
             Vec::new(),
             b"abc".to_vec(),
-            (0..24 * 1024 * 1024 + 3)
-                .map(|i| (i / (8 * 1024 * 1024)) as u8)
+            vec![0x42u8; HASH_BUFFER_BYTES],
+            vec![0x55u8; HASH_BUFFER_BYTES + 17],
+            (0..3 * HASH_BUFFER_BYTES + 3)
+                .map(|i| (i / HASH_BUFFER_BYTES) as u8)
                 .collect(),
         ] {
+            let expected = format!("{:x}", Sha256::digest(&bytes));
+            assert_eq!(sha256_reader(&bytes[..], &cancel).unwrap(), expected);
             assert_eq!(
-                sha256_reader(&bytes[..], &cancel).unwrap(),
-                format!("{:x}", Sha256::digest(&bytes))
+                sha256_reader_direct(&bytes[..], &cancel, &mut direct_buf).unwrap(),
+                expected
             );
         }
+    }
+
+    #[test]
+    fn direct_hasher_honors_cancellation() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut buf = vec![0u8; 64];
+        assert_eq!(
+            sha256_reader_direct(&b"data"[..], &cancel, &mut buf)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 
     #[test]

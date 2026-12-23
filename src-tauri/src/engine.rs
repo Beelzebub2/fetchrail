@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -20,9 +20,10 @@ use reqwest::{
 };
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
+#[cfg(any(test, feature = "test-tools"))]
+use tokio::io::AsyncWriteExt;
 use tokio::{
     fs,
-    io::{AsyncSeekExt, AsyncWriteExt, BufWriter},
     sync::RwLock,
     time::{interval, Duration},
 };
@@ -39,6 +40,7 @@ mod remote_download;
 mod remote_transport;
 #[cfg(feature = "test-tools")]
 pub(crate) mod trace;
+mod writer;
 
 macro_rules! transfer_span {
     ($task:ident.trace.as_deref(), $phase:ident, $work:expr) => {{
@@ -103,9 +105,9 @@ pub(crate) fn closed_app_has_prompt_room(data_dir: &Path) -> bool {
 const QUEUES_FILE: &str = "queues.json";
 const QUEUES_EVENT: &str = "fetchrail://queues-updated";
 const REMOVED_EVENT: &str = "fetchrail://download-removed";
-const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+const MERGE_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
-const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 /// The refusal of a capture whose prompt would exceed the waiting-prompt caps.
 pub(crate) const PROMPTS_FULL: &str =
     "Too many files are waiting for confirmation. This one continues in the browser.";
@@ -121,6 +123,8 @@ fn transport_only_diagnostics() -> bool {
 
 /// Attempts per range before it goes back on the queue.
 const RANGE_ATTEMPTS: usize = 5;
+/// Additional retry budget reserved for transient HTTP 429/503 cooldowns.
+const MAX_RATE_LIMIT_ATTEMPTS: usize = 12;
 /// How often an exhausted range goes back on the queue while other ranges are healthy.
 const MAX_REQUEUES: u8 = 2;
 const QUEUED_RANGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -138,8 +142,13 @@ pub(crate) fn download_client_builder() -> reqwest::ClientBuilder {
         .user_agent(concat!("Fetchrail/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
         .tcp_nodelay(true)
-        .http2_adaptive_window(true)
+        .http2_adaptive_window(false)
+        .http2_initial_stream_window_size(16 * 1024 * 1024)
+        .http2_initial_connection_window_size(32 * 1024 * 1024)
+        .http2_max_frame_size(1024 * 1024)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30));
     #[cfg(feature = "test-tools")]
@@ -152,7 +161,11 @@ pub(crate) fn download_client_builder() -> reqwest::ClientBuilder {
                 .http2_initial_connection_window_size(16 * 1024 * 1024)
                 .http2_initial_stream_window_size(16 * 1024 * 1024);
         } else if std::env::var("FETCHRAIL_TEST_HTTP2_WINDOW").is_ok_and(|v| v == "default") {
-            builder = builder.http2_adaptive_window(false);
+            builder = builder
+                .http2_adaptive_window(false)
+                .http2_initial_connection_window_size(None)
+                .http2_initial_stream_window_size(None)
+                .http2_max_frame_size(None);
         }
         if let Ok(value) = std::env::var("FETCHRAIL_TEST_RESOLVE") {
             let (host, address) = value.split_once('=').expect("Diagnostic host=IP required");
@@ -553,7 +566,7 @@ pub(crate) struct ProbeResult {
 }
 
 /// How long a manual start's first GET may take before a HEAD asks too.
-const HEAD_AFTER: Duration = Duration::from_millis(250);
+const HEAD_AFTER: Duration = Duration::from_millis(120);
 
 type VerifiedResponse = (
     reqwest::Response,
@@ -788,7 +801,8 @@ fn open_publication_file_with_access(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000);
+        const SEQUENTIAL: u32 = windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN.0;
+        options.custom_flags(0x00200000 | SEQUENTIAL);
         match access {
             PublicationAccess::Observe => {
                 options.share_mode(7).custom_flags(0x40000000 | 0x00200000);
@@ -1013,21 +1027,29 @@ fn range_hashes_match(
         .last()
         .and_then(|range| range.end.checked_add(1))
         .ok_or_else(|| EngineError::Message("Invalid committed range length.".into()))?;
-    let check = |worker_file: &mut std::fs::File,
-                 index: usize,
-                 lane: &crate::integrity::HashLane<'_>|
-     -> EngineResult<bool> {
-        use std::io::{Seek, SeekFrom};
-        let range = &ranges[index];
-        worker_file.seek(SeekFrom::Start(range.start))?;
-        let mut bounded = (&mut *worker_file).take(range.len());
-        let actual = crate::integrity::sha256_reader_in_lane(&mut bounded, cancel, lane)?;
-        Ok(bounded.limit() == 0 && actual == hashes[index])
-    };
+    let check =
+        |worker_file: &mut std::fs::File, index: usize, buffer: &mut [u8]| -> EngineResult<bool> {
+            use std::io::{Seek, SeekFrom};
+            let range = &ranges[index];
+            worker_file.seek(SeekFrom::Start(range.start))?;
+            let mut bounded = (&mut *worker_file).take(range.len());
+            let actual = crate::integrity::sha256_reader_direct(&mut bounded, cancel, buffer)?;
+            Ok(bounded.limit() == 0 && actual == hashes[index])
+        };
     if workers <= 1 {
         let lane = crate::integrity::verification_lane(cancel)?;
+        let mut buffer = vec![0u8; 512 * 1024];
         for index in 0..ranges.len() {
-            if !check(&mut file, index, &lane)? {
+            if total >= 16 * 1024 * 1024 {
+                use std::io::{Seek, SeekFrom};
+                let range = &ranges[index];
+                file.seek(SeekFrom::Start(range.start))?;
+                let mut bounded = (&mut file).take(range.len());
+                let actual = crate::integrity::sha256_reader_in_lane(&mut bounded, cancel, &lane)?;
+                if bounded.limit() != 0 || actual != hashes[index] {
+                    return Ok(false);
+                }
+            } else if !check(&mut file, index, &mut buffer)? {
                 return Ok(false);
             }
         }
@@ -1036,7 +1058,7 @@ fn range_hashes_match(
     // Windows cloned handles share their seek cursor, including seek_read. Instead
     // reopen one independent, identity-checked read handle per worker while the
     // publication handle or scan notification covers the independent read lanes.
-    // Bound CPU, disk pressure and the integrity reader's two 8 MiB buffers.
+    // Reuse a single L2-hot 512 KiB buffer per worker with zero per-range thread spawns.
     let _protected_file = file;
     let next = AtomicUsize::new(0);
     let rejected = AtomicBool::new(false);
@@ -1050,6 +1072,7 @@ fn range_hashes_match(
                 // workers, and never reserve the entire budget before starting work.
                 let lane = crate::integrity::verification_lane(cancel)?;
                 Ok::<_, EngineError>(scope.spawn(move || -> EngineResult<bool> {
+                    let _lane = lane;
                     let (worker_identity, worker_length, mut worker_file) =
                         open_publication_file_with_access(path, PublicationAccess::ConcurrentRead)
                             .inspect_err(|_| rejected.store(true, Ordering::Release))?;
@@ -1057,14 +1080,16 @@ fn range_hashes_match(
                         rejected.store(true, Ordering::Release);
                         return Ok(false);
                     }
+                    let mut buffer = vec![0u8; 512 * 1024];
                     while !rejected.load(Ordering::Acquire) {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         if index >= ranges.len() {
                             return Ok(true);
                         }
-                        let valid = check(&mut worker_file, index, &lane).inspect_err(|_| {
-                            rejected.store(true, Ordering::Release);
-                        })?;
+                        let valid =
+                            check(&mut worker_file, index, &mut buffer).inspect_err(|_| {
+                                rejected.store(true, Ordering::Release);
+                            })?;
                         if !valid {
                             rejected.store(true, Ordering::Release);
                             return Ok(false);
@@ -1091,12 +1116,13 @@ fn range_hashes_match(
 }
 
 fn postscan_verification_workers(total: u64, parallelism: usize) -> usize {
-    // Large publications justify more independent disk/CPU lanes. Keep the
-    // allocation bounded: each lane's SHA reader uses two 8 MiB buffers and
-    // a separate read thread. Small publications avoid thread overhead.
-    let cap = if total >= 1024 * 1024 * 1024 {
+    // Each worker reuses one L2-hot 512 KiB buffer directly, so scaling across
+    // all cores up to 16 stays cheap in memory while saturating SHA-NI and NVMe.
+    let cap = if total >= 128 * 1024 * 1024 {
+        16
+    } else if total >= 32 * 1024 * 1024 {
         8
-    } else if total >= 128 * 1024 * 1024 {
+    } else if total >= 4 * 1024 * 1024 {
         4
     } else {
         1
@@ -1626,6 +1652,7 @@ pub struct DownloadManager {
     pending_torrent_sources: Mutex<Vec<BrowserTorrentOffer>>,
     app: AppHandle,
     client: Client,
+    client_pools: Mutex<Vec<Client>>,
     tasks: RwLock<HashMap<Uuid, Arc<DownloadTask>>>,
     settings: RwLock<DownloadSettings>,
     queues: RwLock<Vec<QueueRecord>>,
@@ -1642,6 +1669,7 @@ pub struct DownloadManager {
     dispatch_suspended: AtomicBool,
     prompt_pins: prompt_pins::PromptPins,
     dismissed_browser_deliveries: Mutex<VecDeque<String>>,
+    browser_streams: Mutex<HashMap<String, Arc<Mutex<std::io::BufWriter<std::fs::File>>>>>,
 }
 
 #[derive(Default)]
@@ -2071,6 +2099,7 @@ impl DownloadManager {
                     .unwrap_or_default(),
             ),
             app,
+            client_pools: Mutex::new(vec![client.clone()]),
             client,
             tasks: RwLock::new(task_map),
             minimize_to_tray: AtomicBool::new(settings.minimize_to_tray),
@@ -2081,6 +2110,7 @@ impl DownloadManager {
             dispatch_suspended: AtomicBool::new(false),
             prompt_pins: Default::default(),
             dismissed_browser_deliveries: Mutex::new(VecDeque::new()),
+            browser_streams: Mutex::default(),
             settings: RwLock::new(settings),
             queues: RwLock::new(queues),
             data_dir,
@@ -2444,6 +2474,7 @@ impl DownloadManager {
         task.paused.store(false, Ordering::Release);
         task.cancelled.store(false, Ordering::Release);
         self.emit_record(&*task.record.read().await);
+        self.dispatch_wake.notify_one();
         Ok(())
     }
 
@@ -3711,6 +3742,8 @@ impl DownloadManager {
 
     async fn shutdown_inner(&self) {
         self.dispatch_suspended.store(true, Ordering::Release);
+        #[cfg(windows)]
+        crate::platform::shutdown_attachment_workers();
         self.performance.stop().await;
         let analytics = self.analytics.clone();
         if let Ok(Err(error)) =
@@ -4652,6 +4685,7 @@ impl DownloadManager {
             record.clone()
         };
         if let Some(key) = browser_stream_key {
+            self.close_browser_stream(&key);
             browser_delivery::cleanup_browser_stream_file(&key).await;
         }
         self.persist_records()
@@ -4767,6 +4801,7 @@ impl DownloadManager {
                     &self.dismissed_browser_deliveries,
                     &key_owned,
                 );
+                self.close_browser_stream(&key_owned);
                 browser_delivery::cleanup_browser_stream_file(&key_owned).await;
             }
         }
@@ -4952,6 +4987,7 @@ impl DownloadManager {
             .await
             .map_err(|error| error.to_string())?;
         let _ = self.app.emit(QUEUES_EVENT, &snapshot);
+        self.dispatch_wake.notify_one();
         Ok(snapshot)
     }
 
@@ -4996,6 +5032,7 @@ impl DownloadManager {
             .await
             .map_err(|error| error.to_string())?;
         let _ = self.app.emit(QUEUES_EVENT, &snapshot);
+        self.dispatch_wake.notify_one();
         Ok(snapshot)
     }
 
@@ -5018,6 +5055,9 @@ impl DownloadManager {
             .await
             .map_err(|error| error.to_string())?;
         let _ = self.app.emit(QUEUES_EVENT, &snapshot);
+        if !paused {
+            self.dispatch_wake.notify_one();
+        }
         Ok(snapshot)
     }
 
@@ -5045,6 +5085,7 @@ impl DownloadManager {
             .await
             .map_err(|error| error.to_string())?;
         let _ = self.app.emit(QUEUES_EVENT, &snapshot);
+        self.dispatch_wake.notify_one();
         Ok(snapshot)
     }
 
@@ -5079,6 +5120,7 @@ impl DownloadManager {
             return Err(error.to_string());
         }
         let _ = self.app.emit(QUEUES_EVENT, &snapshot);
+        self.dispatch_wake.notify_one();
         Ok(snapshot)
     }
 
@@ -5184,6 +5226,9 @@ impl DownloadManager {
         }
         drop(persist);
         self.emit_record(&snapshot);
+        if snapshot.status == DownloadStatus::Queued {
+            self.dispatch_wake.notify_one();
+        }
         Ok(snapshot)
     }
 
@@ -5558,32 +5603,8 @@ impl DownloadManager {
 
     pub async fn reveal(&self, id: Uuid) -> Result<(), String> {
         let task = self.task(id).await?;
-        let record = task.record.read().await;
-        let path = PathBuf::from(&record.destination);
-        let target = if path.exists() {
-            path
-        } else {
-            path.parent()
-                .map(Path::to_path_buf)
-                .ok_or_else(|| "Destination folder no longer exists.".to_string())?
-        };
-        #[cfg(target_os = "windows")]
-        {
-            let argument = if target.is_file() {
-                format!("/select,{}", target.to_string_lossy())
-            } else {
-                target.to_string_lossy().to_string()
-            };
-            std::process::Command::new("explorer.exe")
-                .arg(argument)
-                .spawn()
-                .map_err(|error| format!("Could not open Explorer: {error}"))?;
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            crate::platform::reveal(&target)?;
-        }
-        Ok(())
+        let destination = task.record.read().await.destination.clone();
+        crate::platform::reveal(Path::new(&destination))
     }
 
     fn spawn(self: &Arc<Self>, task: Arc<DownloadTask>) {
@@ -6062,8 +6083,7 @@ impl DownloadManager {
             {
                 let completed = record.clone();
                 *task.record.write().await = record;
-                self.persist_records().await?;
-                self.acknowledge_catalog().await?;
+                self.persist_and_acknowledge_records().await?;
                 task.health.completed(completed.downloaded_bytes);
                 self.observe_quality(&task, &completed);
                 drop(verified_file);
@@ -6258,7 +6278,16 @@ impl DownloadManager {
             };
             record.error = None;
         }
-        self.persist_records().await?;
+        let post_probe_persist = tokio::spawn({
+            let manager = self.clone();
+            async move {
+                let _ = manager.persist_records().await;
+            }
+        });
+        #[cfg(windows)]
+        if settings.windows_attachment_check {
+            tokio::task::spawn_blocking(crate::platform::warm_attachment_worker);
+        }
 
         task.check_stopped(&cancel)?;
         // A server name can sort the file into another folder, perhaps on
@@ -6401,6 +6430,19 @@ impl DownloadManager {
                 .first()
                 .is_some_and(|first| first.downloaded.load(Ordering::Relaxed) == 0)
         });
+        let mut exclusive_stage = if cfg!(windows)
+            && shared_staging(&part_dir).await.unwrap_or(false)
+            && initial_downloaded == 0
+            && total.is_some()
+            && snapshot.expected_sha256.is_none()
+            && !remote_transport::is_remote_url(&url)
+            && probe.accepts_ranges
+            && probe.validator.is_some()
+        {
+            open_exclusive_shared_stage(&part_dir.join("0.part"))
+        } else {
+            None
+        };
         let transfer_result = async {
             let first_result = if remote_transport::is_remote_url(&url) {
                 remote_download::download_ranges(
@@ -6414,7 +6456,7 @@ impl DownloadManager {
                 )
                 .await
             } else {
-                Self::download_ranges(
+                Self::download_ranges_with_pools(
                     &self.client,
                     &self.limiter,
                     &task,
@@ -6423,11 +6465,14 @@ impl DownloadManager {
                     &part_dir,
                     &current_segments(&segments),
                     &probe,
+                    Some(&self.client_pools),
+                    exclusive_stage.as_ref(),
                 )
                 .await
             };
 
             if matches!(first_result, Err(EngineError::RangeUnsupported)) {
+                exclusive_stage = None;
                 task.qualified_mirrors.lock().unwrap().clear();
                 task.health.cause(crate::health::Cause::RangeIgnored);
                 {
@@ -6469,7 +6514,7 @@ impl DownloadManager {
                     )
                     .await?;
                 } else {
-                    Self::download_ranges(
+                    Self::download_ranges_with_pools(
                         &self.client,
                         &self.limiter,
                         &task,
@@ -6478,6 +6523,8 @@ impl DownloadManager {
                         &part_dir,
                         &single,
                         &fallback,
+                        Some(&self.client_pools),
+                        None,
                     )
                     .await?;
                 }
@@ -6524,8 +6571,9 @@ impl DownloadManager {
 
         self.set_status(&task, &cancel, DownloadStatus::Merging, None)
             .await?;
-        let (destination, verified_file) =
-            self.merge_parts(&task, &cancel, &part_dir, &ranges).await?;
+        let (destination, verified_file) = self
+            .merge_parts(&task, &cancel, &part_dir, &ranges, exclusive_stage)
+            .await?;
         let final_bytes = total.unwrap_or(transferred);
         let snapshot = {
             let mut record = task.record.write().await;
@@ -6548,6 +6596,7 @@ impl DownloadManager {
             record.finished_at = Some(Utc::now());
             record.clone()
         };
+        let _ = post_probe_persist.await;
         #[cfg(feature = "test-tools")]
         if let Some(trace) = &task.trace {
             trace.phase(trace::Phase::Catalog);
@@ -6555,11 +6604,7 @@ impl DownloadManager {
         transfer_span!(
             task.trace.as_deref(),
             Catalog,
-            async {
-                self.persist_records().await?;
-                self.acknowledge_catalog().await
-            }
-            .await
+            self.persist_and_acknowledge_records().await
         )?;
         #[cfg(feature = "test-tools")]
         if let Some(trace) = &task.trace {
@@ -6601,10 +6646,14 @@ impl DownloadManager {
         #[cfg(feature = "test-tools")]
         self.save_test_trace(&task).await;
         self.emit_record(&snapshot);
+        if snapshot.file_name.to_ascii_lowercase().ends_with(".zip") {
+            crate::archive::notify_completion();
+        }
         crate::download_window::on_completion(&self.app, &snapshot).await;
         Ok(())
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn download_ranges(
         client: &Client,
@@ -6616,6 +6665,25 @@ impl DownloadManager {
         segments: &[SegmentCounter],
         probe: &ProbeResult,
     ) -> EngineResult<()> {
+        Self::download_ranges_with_pools(
+            client, limiter, task, cancel, url, part_dir, segments, probe, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_ranges_with_pools(
+        client: &Client,
+        limiter: &RateLimiter,
+        task: &Arc<DownloadTask>,
+        cancel: &CancellationToken,
+        url: &Url,
+        part_dir: &Path,
+        segments: &[SegmentCounter],
+        probe: &ProbeResult,
+        pool_source: Option<&Mutex<Vec<Client>>>,
+        exclusive_stage: Option<&Arc<std::fs::File>>,
+    ) -> EngineResult<()> {
         task.check_stopped(cancel)?;
         let batch_cancel = cancel.child_token();
         task.record.write().await.extra.remove("slowSourceRetained");
@@ -6623,6 +6691,7 @@ impl DownloadManager {
         let peer_rate = AtomicU64::new(0);
         let live_peer_rate = AtomicU64::new(0);
         let shared = shared_staging(part_dir).await?;
+        let coalescer = shared.then(|| Arc::new(writer::SyncCoalescer::default()));
         #[cfg(feature = "test-tools")]
         if let Some(trace) = &task.trace {
             trace.phase(trace::Phase::Body);
@@ -6654,10 +6723,19 @@ impl DownloadManager {
         };
         task.health
             .range_layout(workers, pool_count, segments.len());
-        let mut clients = vec![client.clone()];
-        for _ in 1..pool_count {
-            clients.push(download_client_builder().build()?);
-        }
+        let clients = if let Some(pool_source) = pool_source {
+            let mut pools = pool_source.lock().unwrap_or_else(|e| e.into_inner());
+            while pools.len() < pool_count {
+                pools.push(download_client_builder().build()?);
+            }
+            pools[..pool_count].to_vec()
+        } else {
+            // Preserve the caller's client (including custom TLS roots/proxies in tests).
+            vec![client.clone()]
+        };
+        let clients_ref = &clients;
+        let coalescer_ref = coalescer.as_ref();
+        let exclusive_ref = exclusive_stage.filter(|_| shared);
         let next_pool_index = AtomicUsize::new(clients.len());
         // Each original worker owns one slot until its canonical queue is
         // exhausted. Tail helpers can reserve only slots already released.
@@ -6763,9 +6841,14 @@ impl DownloadManager {
                         let mut recovery = PeerRecovery::Peers;
                         let mut before_bps = 0;
                         // Try enough sources to reach every qualified mirror,
-                        // still bounded to eight attempts per range.
+                        // still bounded to eight hard attempts per range.
+                        // Rate-limit (429/503) cooldowns use a separate budget so
+                        // temporary edge throttling doesn't kill a healthy transfer.
                         let budget = RANGE_ATTEMPTS.max(mirror_pool.len()).min(8);
-                        for attempt in 0..budget {
+                        let mut attempt = 0usize;
+                        let mut hard_attempts = 0usize;
+                        let mut rate_limit_attempts = 0usize;
+                        loop {
                             #[cfg(feature = "test-tools")]
                             if attempt > 0 {
                                 if let Some(trace) = &task.trace {
@@ -6827,7 +6910,7 @@ impl DownloadManager {
                                 if unproven_primary {
                                     PeerRecovery::Disabled
                                 } else if source_probe.accepts_ranges && source_probe.validator.is_some() {
-                                    if attempt < 2 {
+                                    if hard_attempts < 2 {
                                         recovery
                                     } else {
                                         PeerRecovery::ObserveOnly(before_bps)
@@ -6839,80 +6922,103 @@ impl DownloadManager {
                                 None,
                                 (!unproven_primary).then_some(&handoff),
                                 (!primary_turn).then_some(growth),
+                                coalescer_ref,
+                                exclusive_ref,
                             )
                             .await;
                             // Yielded acknowledges that the original writer and
                             // its checkpoint have drained before helpers start.
-                            let yielded = matches!(result, Ok(tail::SegmentEnd::Yielded));
-                            let result = if yielded {
-                                let progressed = segment.downloaded.load(Ordering::Relaxed).saturating_sub(before_attempt);
-                                let yielded_bps = (progressed > 0).then(||
-                                    (progressed as f64 / attempt_at.elapsed().as_secs_f64().max(0.001)) as u64);
-                                task.health.attempt(index, attempt, attempt_at, progressed, None);
-                                if attempt > 0 {
-                                    task.health.retry_evidence(index, (attempt + 1) as u8, before_bps,
-                                        yielded_bps, rehashed_bytes.load(Ordering::Relaxed));
-                                }
-                                drop(range_permit.take());
-                                let cohort = handoff.run(limiter, task, batch_cancel, source_url,
-                                    part_dir, index, segment, source_probe, next_pool_index).await;
-                                match cohort {
-                                    Ok(()) => return Ok(()),
-                                    Err(error) if mirror_pool.len() > 1
-                                        && (tail::mirror_failover(&error) || tail::transient(&error)) => {
-                                        // Resume on the next already-qualified mirror through
-                                        // the ordinary loop and its remaining attempt budget.
-                                        // The one-shot handoff cannot start another child wave.
-                                        Err(error)
+                            let yielded = matches!(result, Ok(tail::SegmentEnd::Yielded(_)));
+                            let result = match result {
+                                Ok(tail::SegmentEnd::Yielded(yielded_hash)) => {
+                                    let progressed = segment.downloaded.load(Ordering::Relaxed).saturating_sub(before_attempt);
+                                    let yielded_bps = (progressed > 0).then(||
+                                        (progressed as f64 / attempt_at.elapsed().as_secs_f64().max(0.001)) as u64);
+                                    task.health.attempt(index, attempt, attempt_at, progressed, None);
+                                    if attempt > 0 {
+                                        task.health.retry_evidence(index, (attempt + 1) as u8, before_bps,
+                                            yielded_bps, rehashed_bytes.load(Ordering::Relaxed));
                                     }
-                                    Err(error) if tail::transient(&error) && !batch_cancel.is_cancelled() => {
-                                        // A failed cohort gets one final ordinary
-                                        // response from the promoted prefix; it
-                                        // cannot reset the bounded retry loop.
-                                        task.health.cause(error.health_cause(task.health.failed_phase()));
-                                        task.health.tail_update(|tail| tail.ordinary_fallbacks = tail.ordinary_fallbacks.saturating_add(1));
-                                        task.record.write().await.extra.insert("tailOrdinaryFallback".into(), json!(true));
-                                        let delay = match &error {
-                                            EngineError::RetryAfter { delay, .. } => *delay,
-                                            _ => Duration::from_millis(500),
-                                        };
-                                        tokio::select! {
-                                            _ = tokio::time::sleep(delay) => {},
-                                            _ = batch_cancel.cancelled() => return Err(EngineError::Cancelled),
+                                    drop(range_permit.take());
+                                    let skip_pool = pool_index % clients_ref.len();
+                                    let helper_pools: Vec<Client> = clients_ref
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| *i != skip_pool)
+                                        .map(|(_, c)| c.clone())
+                                        .collect();
+                                    let cohort = handoff.run(
+                                        limiter,
+                                        task,
+                                        batch_cancel,
+                                        source_url,
+                                        part_dir,
+                                        index,
+                                        segment,
+                                        source_probe,
+                                        next_pool_index,
+                                        yielded_hash,
+                                        &helper_pools,
+                                        coalescer_ref,
+                                        exclusive_ref,
+                                    ).await;
+                                    match cohort {
+                                        Ok(()) => return Ok(()),
+                                        Err(error) if mirror_pool.len() > 1
+                                            && (tail::mirror_failover(&error) || tail::transient(&error)) => {
+                                            // Resume on the next already-qualified mirror through
+                                            // the ordinary loop and its remaining attempt budget.
+                                            // The one-shot handoff cannot start another child wave.
+                                            Err(error)
                                         }
-                                        if let Some(policy) = &policy {
-                                            range_permit = Some(policy.acquire(batch_cancel).await.ok_or(EngineError::Cancelled)?);
-                                        }
-                                        let client = download_client_builder().build()?;
-                                        let pool = next_pool_index.fetch_add(1, Ordering::Relaxed);
-                                        let fallback_at = Instant::now();
-                                        let fallback_before = segment.downloaded.load(Ordering::Relaxed);
-                                        let fallback_rehashed = AtomicU64::new(0);
-                                        if let Some(source) = selected {
-                                            source.attempts.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        let result = Self::download_segment(&client, pool, limiter, task, batch_cancel,
-                                            source_url, part_dir, index, segment, source_probe, peer_rate, segments, workers,
-                                            shared, live_peer_rate, PeerRecovery::ObserveOnly(yielded_bps.unwrap_or(before_bps)),
-                                            &fallback_rehashed, None, None, None).await.map(|_| ());
-                                        if result.is_err() {
-                                            if let Some(source) = selected {
-                                                source.failures.fetch_add(1, Ordering::Relaxed);
+                                        Err(error) if tail::transient(&error) && !batch_cancel.is_cancelled() => {
+                                            // A failed cohort gets one final ordinary
+                                            // response from the promoted prefix; it
+                                            // cannot reset the bounded retry loop.
+                                            task.health.cause(error.health_cause(task.health.failed_phase()));
+                                            task.health.tail_update(|tail| tail.ordinary_fallbacks = tail.ordinary_fallbacks.saturating_add(1));
+                                            task.record.write().await.extra.insert("tailOrdinaryFallback".into(), json!(true));
+                                            let delay = match &error {
+                                                EngineError::RetryAfter { delay, .. } => *delay,
+                                                _ => Duration::from_millis(500),
+                                            };
+                                            tokio::select! {
+                                                _ = tokio::time::sleep(delay) => {},
+                                                _ = batch_cancel.cancelled() => return Err(EngineError::Cancelled),
                                             }
+                                            if let Some(policy) = &policy {
+                                                range_permit = Some(policy.acquire(batch_cancel).await.ok_or(EngineError::Cancelled)?);
+                                            }
+                                            let client = download_client_builder().build()?;
+                                            let pool = next_pool_index.fetch_add(1, Ordering::Relaxed);
+                                            let fallback_at = Instant::now();
+                                            let fallback_before = segment.downloaded.load(Ordering::Relaxed);
+                                            let fallback_rehashed = AtomicU64::new(0);
+                                            if let Some(source) = selected {
+                                                source.attempts.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            let result = Self::download_segment(&client, pool, limiter, task, batch_cancel,
+                                                source_url, part_dir, index, segment, source_probe, peer_rate, segments, workers,
+                                                shared, live_peer_rate, PeerRecovery::ObserveOnly(yielded_bps.unwrap_or(before_bps)),
+                                                &fallback_rehashed, None, None, None, coalescer_ref, exclusive_ref).await.map(|_| ());
+                                            if result.is_err() {
+                                                if let Some(source) = selected {
+                                                    source.failures.fetch_add(1, Ordering::Relaxed);
+                                                }
+                                            }
+                                            let progressed = segment.downloaded.load(Ordering::Relaxed).saturating_sub(fallback_before);
+                                            let after_bps = (progressed > 0).then(||
+                                                (progressed as f64 / fallback_at.elapsed().as_secs_f64().max(0.001)) as u64);
+                                            task.health.attempt(index, attempt + 1, fallback_at, progressed,
+                                                result.as_ref().err().map(|error| error.health_cause(task.health.failed_phase())));
+                                            task.health.retry_evidence(index, (attempt + 2) as u8, yielded_bps.unwrap_or(before_bps),
+                                                after_bps, fallback_rehashed.load(Ordering::Relaxed));
+                                            return result;
                                         }
-                                        let progressed = segment.downloaded.load(Ordering::Relaxed).saturating_sub(fallback_before);
-                                        let after_bps = (progressed > 0).then(||
-                                            (progressed as f64 / fallback_at.elapsed().as_secs_f64().max(0.001)) as u64);
-                                        task.health.attempt(index, attempt + 1, fallback_at, progressed,
-                                            result.as_ref().err().map(|error| error.health_cause(task.health.failed_phase())));
-                                        task.health.retry_evidence(index, (attempt + 2) as u8, yielded_bps.unwrap_or(before_bps),
-                                            after_bps, fallback_rehashed.load(Ordering::Relaxed));
-                                        return result;
+                                        Err(error) => return Err(error),
                                     }
-                                    Err(error) => return Err(error),
                                 }
-                            } else {
-                                result.map(|_| ())
+                                other => other.map(|_| ()),
                             };
                             if result.is_err() {
                                 if let Some(source) = selected {
@@ -6940,15 +7046,55 @@ impl DownloadManager {
                             let Err(error) = result else {
                                 return Ok(());
                             };
-                            own_failures += 1;
-                            failures.fetch_add(1, Ordering::Relaxed);
+                            let is_short_rate_limit = matches!(
+                                &error,
+                                EngineError::RetryAfter { status, delay }
+                                    if *status == StatusCode::TOO_MANY_REQUESTS
+                                        && *delay <= Duration::from_secs(60)
+                            );
+                            if !is_short_rate_limit {
+                                own_failures += 1;
+                                failures.fetch_add(1, Ordering::Relaxed);
+                            }
                             #[cfg(test)]
                             eprintln!("Range {index}, attempt {attempt}: {:?}", error.health_cause(task.health.failed_phase()));
                             let transient = tail::transient(&error)
                                 || (mirror_pool.len() > 1 && tail::mirror_failover(&error));
-                            if !transient || attempt + 1 >= budget {
+                            if !transient {
                                 return Err(error);
                             }
+                            let delay = if is_short_rate_limit {
+                                let EngineError::RetryAfter { delay, .. } = &error else {
+                                    unreachable!()
+                                };
+                                if rate_limit_attempts >= MAX_RATE_LIMIT_ATTEMPTS {
+                                    return Err(error);
+                                }
+                                // Release our concurrency slot immediately while cooling down so
+                                // stepped-down OriginGate/LivePolicy caps take effect right away.
+                                drop(range_permit.take());
+                                let floor = Duration::from_millis(
+                                    (500u64 << rate_limit_attempts.min(3)).min(4_000),
+                                );
+                                let jitter_ms =
+                                    ((worker_index as u64 * 173 + rate_limit_attempts as u64 * 97) % 750) + 50;
+                                rate_limit_attempts += 1;
+                                (*delay).max(floor) + Duration::from_millis(jitter_ms)
+                            } else if let EngineError::RetryAfter { delay, .. } = &error {
+                                if hard_attempts + 1 >= budget {
+                                    return Err(error);
+                                }
+                                drop(range_permit.take());
+                                hard_attempts += 1;
+                                *delay
+                            } else {
+                                if hard_attempts + 1 >= budget {
+                                    return Err(error);
+                                }
+                                let backoff = retry_backoff(hard_attempts);
+                                hard_attempts += 1;
+                                backoff
+                            };
                             task.health.cause(error.health_cause(task.health.failed_phase()));
                             #[cfg(feature = "test-tools")]
                             {
@@ -6963,10 +7109,6 @@ impl DownloadManager {
                             before_bps = match &error {
                                 EngineError::Slow(rate) => *rate,
                                 _ => after_bps.unwrap_or(0),
-                            };
-                            let delay = match &error {
-                                EngineError::RetryAfter { delay, .. } => *delay,
-                                _ => retry_backoff(attempt),
                             };
                             transfer_span!(task.trace.as_deref(),Retry,tokio::select! {
                                 _ = tokio::time::sleep(delay) => {},
@@ -6983,8 +7125,8 @@ impl DownloadManager {
                                 }
                                 segment.downloaded.store(0, Ordering::Relaxed);
                             }
+                            attempt = attempt.saturating_add(1);
                         }
-                        unreachable!()
                     }
                     .await;
                     let result = match result {
@@ -7016,7 +7158,13 @@ impl DownloadManager {
                         batch_cancel.cancel();
                         return result;
                     }
-                    completed.fetch_add(1, Ordering::Release);
+                    if completed.fetch_add(1, Ordering::Release) == 0 {
+                        // Reset retryAttempts after real progress so long transfers can recover across
+                        // intermittent edge rate-limit waves without hitting the 6-attempt ceiling.
+                        if task.record.read().await.extra.contains_key("retryAttempts") {
+                            task.record.write().await.extra.remove("retryAttempts");
+                        }
+                    }
                     let boundary = segment.range.end.saturating_add(1);
                     if primary_turn
                         && task
@@ -7193,6 +7341,7 @@ impl DownloadManager {
         absolute_start: u64,
         range: ByteRange,
         policy: Option<&Arc<crate::performance::LivePolicy>>,
+        active_workers_hint: usize,
     ) -> EngineResult<()> {
         if !response.status().is_success() || response.status() == StatusCode::NO_CONTENT {
             if response.status() == StatusCode::TOO_MANY_REQUESTS
@@ -7203,7 +7352,9 @@ impl DownloadManager {
                 }
                 let delay =
                     retry_after(response.headers(), Utc::now()).unwrap_or(Duration::from_secs(2));
-                origin_budget(response.url()).cool_down(delay).await;
+                origin_budget(response.url())
+                    .note_throttled(active_workers_hint, delay)
+                    .await;
                 return Err(EngineError::RetryAfter {
                     status: response.status(),
                     delay,
@@ -7211,6 +7362,7 @@ impl DownloadManager {
             }
             return Err(EngineError::Http(response.status()));
         }
+        origin_budget(response.url()).note_success();
         reject_html_page(response.headers())?;
         if probe
             .final_url
@@ -7285,6 +7437,8 @@ impl DownloadManager {
         ephemeral: Option<&tail::Ephemeral>,
         handoff: Option<&tail::Handoff<'_>>,
         growth: Option<&grow::Growth>,
+        coalescer: Option<&Arc<writer::SyncCoalescer>>,
+        exclusive_stage: Option<&Arc<std::fs::File>>,
     ) -> EngineResult<tail::SegmentEnd> {
         let recover_peer = !matches!(recovery, PeerRecovery::Disabled);
         let may_retry = !matches!(
@@ -7523,6 +7677,7 @@ impl DownloadManager {
                 absolute_start,
                 range,
                 policy.as_ref(),
+                worker_count,
             )
             .await?;
             // Any valid 206 proves ranges; once worker 0 took the rest, stand down unwritten.
@@ -7551,27 +7706,22 @@ impl DownloadManager {
             return result.map(|_| tail::SegmentEnd::Complete);
         }
 
-        let mut output = fs::OpenOptions::new()
-            .create(!shared)
-            .write(true)
-            .truncate(!shared && existing == 0)
-            .open(&part_path)
-            .await?;
-        if shared {
-            output
-                .seek(std::io::SeekFrom::Start(range.start + existing))
-                .await?;
-        } else if existing > 0 {
-            output.set_len(existing).await?;
-            output.seek(std::io::SeekFrom::Start(existing)).await?;
-        }
-        // Batch small network chunks into disk writes; flush even on cancellation or failure.
-        let mut output = BufWriter::with_capacity(
+        let has_hash = part_hash.is_some();
+        let mut writer = writer::SegmentWriter::open_with_exclusive(
+            &part_path,
+            shared,
+            if shared {
+                range.start + existing
+            } else {
+                existing
+            },
+            existing,
             policy
                 .as_ref()
                 .map_or(TRANSFER_BUFFER_SIZE, |p| p.buffer_bytes),
-            output,
-        );
+            part_hash,
+            exclusive_stage.filter(|_| shared).cloned(),
+        )?;
         segment.active.store(true, Ordering::Relaxed);
         let started = Instant::now();
         let mut progress_at = started;
@@ -7601,19 +7751,37 @@ impl DownloadManager {
         // keeps task.running true until every checkpoint is drained; restart,
         // replan, removal and final publication must retain this invariant.
         let mut checkpoint_job: Option<tokio::task::JoinHandle<EngineResult<u64>>> = None;
-        let mut stalled = Duration::ZERO;
+        let wait_window = Duration::from_secs(3);
+        let mut last_chunk_at = tokio::time::Instant::now();
+        let mut last_peer_check_at = tokio::time::Instant::now();
+        let stall_sleep = tokio::time::sleep(BODY_STALL);
+        tokio::pin!(stall_sleep);
+        let peer_sleep = tokio::time::sleep(wait_window);
+        tokio::pin!(peer_sleep);
         let transfer = async {
             let mut written = existing;
             loop {
                 task.check_stopped(cancel)?;
                 let waiting_at = Instant::now();
+                let mut peer_tick = false;
+                let mut stall_tick = false;
                 let item = if leftover.is_empty() {
-                    transfer_span!(task.trace.as_deref(),Body,tokio::select! {
-                        item = response.chunk() => Some(item.transpose()),
-                        _ = cancel.cancelled() => return Err(EngineError::Cancelled),
-                        _ = tokio::time::sleep(Duration::from_secs(5).saturating_sub(response_wait)), if recover_peer => None,
-                        _ = tokio::time::sleep(BODY_STALL.saturating_sub(stalled)) => None,
-                    })
+                    transfer_span!(
+                        task.trace.as_deref(),
+                        Body,
+                        tokio::select! {
+                            item = response.chunk() => Some(item.transpose()),
+                            _ = cancel.cancelled() => return Err(EngineError::Cancelled),
+                            _ = &mut peer_sleep, if recover_peer => {
+                                peer_tick = true;
+                                None
+                            },
+                            _ = &mut stall_sleep => {
+                                stall_tick = true;
+                                None
+                            },
+                        }
+                    )
                 } else {
                     // Bytes worker 0 read past its previous boundary.
                     Some(Some(Ok(std::mem::take(&mut leftover).into())))
@@ -7621,84 +7789,151 @@ impl DownloadManager {
                 let waited = waiting_at.elapsed();
                 response_wait += waited;
                 progress_body_wait += waited;
-                stalled += waited;
-                if stalled >= BODY_STALL {
-                    // A silent connection is replaced like a slow peer, before the read timeout.
-                    task.health.failure(crate::health::Phase::Body);
-                    return Err(EngineError::Slow(0));
+                if stall_tick {
+                    let silent = last_chunk_at.elapsed();
+                    if silent >= BODY_STALL {
+                        // A silent connection is replaced like a slow peer, before the read timeout.
+                        task.health.failure(crate::health::Phase::Body);
+                        return Err(EngineError::Slow(0));
+                    }
+                    stall_sleep.as_mut().reset(last_chunk_at + BODY_STALL);
                 }
-                if recover_peer && response_wait >= Duration::from_secs(5) {
-                    let peer = if limiter.quantum() == usize::MAX && task.limiter.quantum() == usize::MAX { live_peer_rate.load(Ordering::Relaxed) } else { 0 };
-                    let waiting_rate = (written.saturating_sub(watched_bytes) as f64 / response_wait.as_secs_f64().max(0.001)) as u64;
-                    let weak = crate::network::weak_peer(written.saturating_sub(watched_bytes), response_wait, peer, &mut weak_windows);
-                    // Require half the slots to drain so one fast outlier cannot restart steady peers.
-                    let tail_workers = policy.as_ref().map_or(worker_count, |p| p.target.load(Ordering::Acquire)).min(worker_count);
-                    let draining = expected_len.is_some() && peers.iter().filter(|p| p.downloaded.load(Ordering::Relaxed) < p.range.len()).count() <= (tail_workers / 2).max(1);
-                    // A replacement must also be compared with healthy current
-                    // peers, or with demonstrated tail capacity after peers drain.
-                    // Comparing only with an already-slow predecessor accepts
-                    // an equally bad replacement regardless of remaining work.
-                    let tail_peer = if limiter.quantum() == usize::MAX && task.limiter.quantum() == usize::MAX {
-                        match recovery {
-                            PeerRecovery::Replacement(previous) | PeerRecovery::ObserveOnly(previous) => {
-                                crate::network::replacement_reference(
-                                    previous,
-                                    peer,
-                                    peer_rate.load(Ordering::Relaxed),
-                                    draining,
-                                )
-                            },
-                            PeerRecovery::Peers if draining => peer_rate.load(Ordering::Relaxed),
-                            _ => 0,
-                        }
-                    } else { 0 };
-                    let tail = crate::network::slow_tail(written.saturating_sub(watched_bytes), response_wait, tail_peer, expected_len.unwrap_or(0).saturating_sub(written), &mut tail_windows);
-                    if weak || tail {
-                        if handoff.is_some_and(|handoff| handoff.request(
-                            expected_len.unwrap_or(0).saturating_sub(written), waiting_rate,
-                            tail_peer.max(peer), tail_workers,
-                            limiter.quantum() == usize::MAX && task.limiter.quantum() == usize::MAX,
-                        )) {
-                            handoff_requested = true;
-                            break;
-                        }
-                        if may_retry {
-                            return Err(EngineError::Slow(waiting_rate));
-                        }
-                        if !degradation_recorded {
-                            // The retry budget is exhausted, not the diagnostic
-                            // budget. Preserve a valid progressing response and
-                            // expose that the slow source was retained.
-                            task.health.cause(crate::health::Cause::SlowPeer);
-                            task.health.retry_evidence(
-                                index,
-                                3,
-                                match recovery { PeerRecovery::ObserveOnly(before) => before, _ => 0 },
-                                Some(waiting_rate),
-                                rehashed_bytes.load(Ordering::Relaxed),
+                if peer_tick {
+                    let since_check = last_peer_check_at.elapsed();
+                    if since_check < wait_window {
+                        peer_sleep.as_mut().reset(last_peer_check_at + wait_window);
+                    } else {
+                        last_peer_check_at = tokio::time::Instant::now();
+                        peer_sleep.as_mut().reset(last_peer_check_at + wait_window);
+                        if recover_peer {
+                            let peer = if limiter.is_unlimited() && task.limiter.is_unlimited() {
+                                live_peer_rate.load(Ordering::Relaxed)
+                            } else {
+                                0
+                            };
+                            let waiting_rate = (written.saturating_sub(watched_bytes) as f64
+                                / response_wait.as_secs_f64().max(0.001))
+                                as u64;
+                            let weak = crate::network::weak_peer(
+                                written.saturating_sub(watched_bytes),
+                                response_wait,
+                                peer,
+                                &mut weak_windows,
                             );
-                            task.record.write().await.extra.insert("slowSourceRetained".into(), json!(true));
-                            degradation_recorded = true;
+                            // Require half the slots to drain so one fast outlier cannot restart steady peers.
+                            let tail_workers = policy
+                                .as_ref()
+                                .map_or(worker_count, |p| p.target.load(Ordering::Acquire))
+                                .min(worker_count);
+                            let draining = expected_len.is_some()
+                                && peers
+                                    .iter()
+                                    .filter(|p| {
+                                        p.downloaded.load(Ordering::Relaxed) < p.range.len()
+                                    })
+                                    .count()
+                                    <= (tail_workers / 2).max(1);
+                            // A replacement must also be compared with healthy current
+                            // peers, or with demonstrated tail capacity after peers drain.
+                            // Comparing only with an already-slow predecessor accepts
+                            // an equally bad replacement regardless of remaining work.
+                            let tail_peer = if limiter.is_unlimited() && task.limiter.is_unlimited()
+                            {
+                                match recovery {
+                                    PeerRecovery::Replacement(previous)
+                                    | PeerRecovery::ObserveOnly(previous) => {
+                                        crate::network::replacement_reference(
+                                            previous,
+                                            peer,
+                                            peer_rate.load(Ordering::Relaxed),
+                                            draining,
+                                        )
+                                    }
+                                    PeerRecovery::Peers if draining => {
+                                        peer_rate.load(Ordering::Relaxed)
+                                    }
+                                    _ => 0,
+                                }
+                            } else {
+                                0
+                            };
+                            let tail = crate::network::slow_tail(
+                                written.saturating_sub(watched_bytes),
+                                response_wait,
+                                tail_peer,
+                                expected_len.unwrap_or(0).saturating_sub(written),
+                                &mut tail_windows,
+                            );
+                            if weak || tail {
+                                if handoff.is_some_and(|handoff| {
+                                    handoff.request(
+                                        expected_len.unwrap_or(0).saturating_sub(written),
+                                        waiting_rate,
+                                        tail_peer.max(peer),
+                                        tail_workers,
+                                        limiter.is_unlimited() && task.limiter.is_unlimited(),
+                                    )
+                                }) {
+                                    handoff_requested = true;
+                                    break;
+                                }
+                                if may_retry {
+                                    return Err(EngineError::Slow(waiting_rate));
+                                }
+                                if !degradation_recorded {
+                                    // The retry budget is exhausted, not the diagnostic
+                                    // budget. Preserve a valid progressing response and
+                                    // expose that the slow source was retained.
+                                    task.health.cause(crate::health::Cause::SlowPeer);
+                                    task.health.retry_evidence(
+                                        index,
+                                        3,
+                                        match recovery {
+                                            PeerRecovery::ObserveOnly(before) => before,
+                                            _ => 0,
+                                        },
+                                        Some(waiting_rate),
+                                        rehashed_bytes.load(Ordering::Relaxed),
+                                    );
+                                    task.record
+                                        .write()
+                                        .await
+                                        .extra
+                                        .insert("slowSourceRetained".into(), json!(true));
+                                    degradation_recorded = true;
+                                }
+                            }
+                            watched_bytes = written;
+                            response_wait = Duration::ZERO;
                         }
                     }
-                    watched_bytes = written;
-                    response_wait = Duration::ZERO;
                 }
                 if checkpoint_job.as_ref().is_some_and(|job| job.is_finished()) {
-                    let durable = checkpoint_job.take().unwrap().await
+                    let durable = checkpoint_job
+                        .take()
+                        .unwrap()
+                        .await
                         .map_err(|e| EngineError::Message(e.to_string()))??;
                     let previous = segment.durable.swap(durable, Ordering::Relaxed);
-                    task.health.checkpoint_written.fetch_add(durable.saturating_sub(previous), Ordering::Relaxed);
+                    task.health
+                        .checkpoint_written
+                        .fetch_add(durable.saturating_sub(previous), Ordering::Relaxed);
                 }
-                let Some(item) = item else { continue; };
-                let Some(chunk) = item else { break; };
+                let Some(item) = item else {
+                    continue;
+                };
+                let Some(chunk) = item else {
+                    break;
+                };
                 let mut chunk = chunk.map_err(|error| {
                     task.health.failure(crate::health::Phase::Body);
                     EngineError::from(error)
                 })?;
-                stalled = Duration::ZERO;
+                last_chunk_at = tokio::time::Instant::now();
                 let excess = expected_len.map_or(0, |expected| {
-                    written.saturating_add(chunk.len() as u64).saturating_sub(expected)
+                    written
+                        .saturating_add(chunk.len() as u64)
+                        .saturating_sub(expected)
                 });
                 if excess > 0 {
                     if carried.is_none() {
@@ -7710,69 +7945,113 @@ impl DownloadManager {
                     leftover = chunk.split_off(chunk.len() - excess as usize).to_vec();
                 }
                 let at_boundary = expected_len == Some(written + chunk.len() as u64);
-                let must_end = carried.is_none()
-                    || probe.total_bytes == range.end.checked_add(1);
+                let must_end = carried.is_none() || probe.total_bytes == range.end.checked_add(1);
                 if at_boundary && must_end {
                     // A legacy part can be recovered by file length alone. Keep
                     // the last chunk off disk until the body proves that length.
                     if !leftover.is_empty() {
-                        return Err(EngineError::Message("Server sent more bytes than requested.".into()));
+                        return Err(EngineError::Message(
+                            "Server sent more bytes than requested.".into(),
+                        ));
                     }
                     let check_end = async {
                         while let Some(chunk) = response.chunk().await? {
                             // HTTP/2 can end a stream with an empty DATA frame.
                             if !chunk.is_empty() {
-                                return Err(EngineError::Message("Server sent more bytes than requested.".into()));
+                                return Err(EngineError::Message(
+                                    "Server sent more bytes than requested.".into(),
+                                ));
                             }
                         }
                         Ok(())
                     };
-                    transfer_span!(task.trace.as_deref(), Body, tokio::select! {
-                        result = tokio::time::timeout(BODY_STALL, check_end) =>
-                            result.map_err(|_| EngineError::Slow(0))?,
-                        _ = cancel.cancelled() => return Err(EngineError::Cancelled),
-                    })?;
+                    transfer_span!(
+                        task.trace.as_deref(),
+                        Body,
+                        tokio::select! {
+                            result = tokio::time::timeout(BODY_STALL, check_end) =>
+                                result.map_err(|_| EngineError::Slow(0))?,
+                            _ = cancel.cancelled() => return Err(EngineError::Cancelled),
+                        }
+                    )?;
                 }
                 #[cfg(feature = "test-tools")]
-                let _processing = task.trace.as_deref().map(|trace| trace.guard(trace::Phase::BodyProcessing));
+                let _processing = task
+                    .trace
+                    .as_deref()
+                    .map(|trace| trace.guard(trace::Phase::BodyProcessing));
                 #[cfg(feature = "test-tools")]
-                if let Some(trace) = &task.trace {trace.received(chunk.len() as u64);}
-                task.health.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                if let Some(trace) = &task.trace {
+                    trace.received(chunk.len() as u64);
+                }
+                task.health
+                    .received
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 written = written.saturating_add(chunk.len() as u64);
-                let mut offset = 0;
-                while offset < chunk.len() {
-                    let size = limiter
-                        .quantum()
-                        .min(task.limiter.quantum())
-                        .min(chunk.len() - offset);
-                    transfer_span!(task.trace.as_deref(),Limiter,limiter
-                        .acquire(size, cancel)
-                        .await)
-                        .map_err(|_| EngineError::Cancelled)?;
-                    transfer_span!(task.trace.as_deref(),Limiter,task.limiter
-                        .acquire(size, cancel)
-                        .await)
-                        .map_err(|_| EngineError::Cancelled)?;
+                if limiter.is_unlimited() && task.limiter.is_unlimited() {
                     task.check_stopped(cancel)?;
-                    let writing_at=policy.as_ref().map(|_|Instant::now());
-                    transfer_span!(task.trace.as_deref(),Write,output.write_all(&chunk[offset..offset + size]).await)?;
-                    if let (Some(policy),Some(writing_at))=(&policy,writing_at) {policy.write_wait_ns.fetch_add(writing_at.elapsed().as_nanos().min(u64::MAX as u128) as u64,Ordering::Relaxed);}
-                    if let Some(hash) = &mut part_hash {
-                        hash.update(&chunk[offset..offset + size]);
+                    let writing_at = policy.as_ref().map(|_| Instant::now());
+                    transfer_span!(task.trace.as_deref(), Write, writer.write_all(&chunk).await)?;
+                    if let (Some(policy), Some(writing_at)) = (&policy, writing_at) {
+                        policy.write_wait_ns.fetch_add(
+                            writing_at.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                            Ordering::Relaxed,
+                        );
                     }
-                    segment.downloaded.fetch_add(size as u64, Ordering::Relaxed);
-                    offset += size;
+                    segment
+                        .downloaded
+                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                } else {
+                    let mut offset = 0;
+                    while offset < chunk.len() {
+                        let size = limiter
+                            .quantum()
+                            .min(task.limiter.quantum())
+                            .min(chunk.len() - offset);
+                        transfer_span!(
+                            task.trace.as_deref(),
+                            Limiter,
+                            limiter.acquire(size, cancel).await
+                        )
+                        .map_err(|_| EngineError::Cancelled)?;
+                        transfer_span!(
+                            task.trace.as_deref(),
+                            Limiter,
+                            task.limiter.acquire(size, cancel).await
+                        )
+                        .map_err(|_| EngineError::Cancelled)?;
+                        task.check_stopped(cancel)?;
+                        let writing_at = policy.as_ref().map(|_| Instant::now());
+                        transfer_span!(
+                            task.trace.as_deref(),
+                            Write,
+                            writer.write_all(&chunk[offset..offset + size]).await
+                        )?;
+                        if let (Some(policy), Some(writing_at)) = (&policy, writing_at) {
+                            policy.write_wait_ns.fetch_add(
+                                writing_at.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        segment.downloaded.fetch_add(size as u64, Ordering::Relaxed);
+                        offset += size;
+                    }
                 }
-                if let Some(hash) = part_hash.as_ref().filter(|_| ephemeral.is_none() && checkpoint_job.is_none() && checkpoint_at.elapsed() >= checkpoint_delay) {
+                if has_hash
+                    && ephemeral.is_none()
+                    && checkpoint_job.is_none()
+                    && checkpoint_at.elapsed() >= checkpoint_delay
+                {
                     let flush_started = Instant::now();
-                    transfer_span!(task.trace.as_deref(), Flush, output.flush().await)?;
-                    let file = output.get_ref().try_clone().await?;
+                    let snap =
+                        transfer_span!(task.trace.as_deref(), Flush, writer.checkpoint().await)?;
                     let checkpoint = PartCheckpoint {
-                        bytes: segment.downloaded.load(Ordering::Relaxed),
-                        sha256: format!("{:x}", hash.clone().finalize()),
+                        bytes: snap.written,
+                        sha256: format!("{:x}", snap.hash.expect("hash enabled").finalize()),
                     };
                     let path = part_dir.join(format!("{index}.progress.json"));
                     let health = task.health.clone();
+                    let coalescer = coalescer.cloned();
                     #[cfg(test)]
                     let test_delay = task.checkpoint_test_delay;
                     #[cfg(feature = "test-tools")]
@@ -7780,22 +8059,50 @@ impl DownloadManager {
                     // A cloned handle only syncs. It never changes the shared seek
                     // offset; later append-only writes cannot mutate this prefix.
                     checkpoint_job = Some(tokio::spawn(async move {
-                        transfer_span!(health = Some(health.as_ref()), trace.as_deref(), Sync, async {
-                            #[cfg(test)]
-                            if !test_delay.is_zero() { tokio::time::sleep(test_delay).await; }
-                            #[cfg(feature = "test-tools")]
-                            if crate::platform::test_root().is_ok_and(|root| root.is_some()) {
-                                if let Some(delay) = std::env::var("FETCHRAIL_TEST_CHECKPOINT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&v| v <= 2000) {
-                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                        transfer_span!(
+                            health = Some(health.as_ref()),
+                            trace.as_deref(),
+                            Sync,
+                            async {
+                                #[cfg(test)]
+                                if !test_delay.is_zero() {
+                                    tokio::time::sleep(test_delay).await;
+                                }
+                                #[cfg(feature = "test-tools")]
+                                if crate::platform::test_root().is_ok_and(|root| root.is_some()) {
+                                    if let Some(delay) =
+                                        std::env::var("FETCHRAIL_TEST_CHECKPOINT_DELAY_MS")
+                                            .ok()
+                                            .and_then(|v| v.parse::<u64>().ok())
+                                            .filter(|&v| v <= 2000)
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                                    }
+                                }
+                                if let Some(coalescer) = coalescer {
+                                    coalescer.sync(snap.file).await
+                                } else {
+                                    let file = snap.file;
+                                    tokio::task::spawn_blocking(move || file.sync_data())
+                                        .await
+                                        .map_err(std::io::Error::other)?
                                 }
                             }
-                            file.sync_data().await
-                        }.await)?;
-                        transfer_span!(health = Some(health.as_ref()), trace.as_deref(), Checkpoint, write_staging_json(&path, &checkpoint).await)?;
+                            .await
+                        )?;
+                        transfer_span!(
+                            health = Some(health.as_ref()),
+                            trace.as_deref(),
+                            Checkpoint,
+                            write_staging_json(&path, &checkpoint).await
+                        )?;
                         Ok(checkpoint.bytes)
                     }));
                     if let Some(policy) = &policy {
-                        policy.write_wait_ns.fetch_add(flush_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+                        policy.write_wait_ns.fetch_add(
+                            flush_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                            Ordering::Relaxed,
+                        );
                     }
                     checkpoint_at = Instant::now();
                     checkpoint_delay = CHECKPOINT_INTERVAL;
@@ -7814,7 +8121,12 @@ impl DownloadManager {
                             // A completed range cannot inflate the target as active peers drain.
                             if recover_peer {
                                 let share = peer_rate.load(Ordering::Relaxed);
-                                if peers.iter().filter(|p| p.active.load(Ordering::Relaxed)).count() >= 2 {
+                                if peers
+                                    .iter()
+                                    .filter(|p| p.active.load(Ordering::Relaxed))
+                                    .count()
+                                    >= 2
+                                {
                                     share.min(live_peer_rate.load(Ordering::Relaxed))
                                 } else {
                                     share
@@ -7824,8 +8136,15 @@ impl DownloadManager {
                             },
                         );
                         peer_rate.fetch_max(slow_progress.best_rate as u64, Ordering::Relaxed);
-                        if matches!(recovery, PeerRecovery::Peers) && slow && started.elapsed() >= Duration::from_secs(30) {
-                            return Err(EngineError::Slow((written.saturating_sub(progress_bytes) as f64 / elapsed.as_secs_f64().max(0.001)) as u64));
+                        if matches!(recovery, PeerRecovery::Peers)
+                            && slow
+                            && started.elapsed() >= Duration::from_secs(30)
+                        {
+                            return Err(EngineError::Slow(
+                                (written.saturating_sub(progress_bytes) as f64
+                                    / elapsed.as_secs_f64().max(0.001))
+                                    as u64,
+                            ));
                         }
                     } else {
                         slow_progress = SlowProgress::default();
@@ -7865,17 +8184,31 @@ impl DownloadManager {
             None
         };
         let durable_at = Instant::now();
-        transfer_span!(task.trace.as_deref(), Flush, output.flush().await)?;
-        if transfer.is_err() || part_hash.is_some() {
+        let finished = transfer_span!(task.trace.as_deref(), Flush, writer.finish().await)?;
+        let out_file = finished.file;
+        let final_hash = finished.hash;
+        if transfer.is_err() || final_hash.is_some() {
+            let sync_file = out_file.try_clone()?;
             transfer_span!(
                 task.trace.as_deref(),
                 Sync,
-                output.get_ref().sync_data().await
+                async {
+                    if let Some(coalescer) = coalescer {
+                        coalescer.sync(sync_file).await
+                    } else {
+                        tokio::task::spawn_blocking(move || sync_file.sync_data())
+                            .await
+                            .map_err(std::io::Error::other)?
+                    }
+                }
+                .await
             )?;
         }
-        let received_digest = part_hash.map(|hash| format!("{:x}", hash.finalize()));
+        let received_digest = final_hash
+            .as_ref()
+            .map(|hash| format!("{:x}", hash.clone().finalize()));
         if let Some(hash) = received_digest.as_ref() {
-            let durable = segment.downloaded.load(Ordering::Relaxed);
+            let durable = finished.written;
             if let Some(ephemeral) = ephemeral {
                 // Child proof belongs only to this joined wave. It must never
                 // overwrite the canonical parent's restart checkpoint.
@@ -7912,18 +8245,15 @@ impl DownloadManager {
         }
         transfer?;
         if handoff_requested {
-            return Ok(tail::SegmentEnd::Yielded);
+            return Ok(tail::SegmentEnd::Yielded(final_hash));
         }
 
         // Completed peers also establish sustained speed for a range slow from its first byte.
-        let received = segment
-            .downloaded
-            .load(Ordering::Relaxed)
-            .saturating_sub(existing);
+        let received = finished.written.saturating_sub(existing);
         if received >= 256 * 1024
             && started.elapsed() >= Duration::from_millis(500)
-            && limiter.quantum() == usize::MAX
-            && task.limiter.quantum() == usize::MAX
+            && limiter.is_unlimited()
+            && task.limiter.is_unlimited()
         {
             peer_rate.fetch_max(
                 (received as f64 / started.elapsed().as_secs_f64()) as u64,
@@ -7933,13 +8263,16 @@ impl DownloadManager {
 
         if let Some(expected_len) = expected_len {
             let actual = if shared {
-                segment.downloaded.load(Ordering::Relaxed)
+                finished.written
             } else {
                 // Query the writer's handle: Windows path metadata can lag an open writer.
-                output.get_ref().metadata().await?.len()
+                out_file.metadata()?.len()
             };
             if actual != expected_len {
-                output.get_ref().sync_data().await?;
+                let sync_file = out_file.try_clone()?;
+                tokio::task::spawn_blocking(move || sync_file.sync_data())
+                    .await
+                    .map_err(|e| EngineError::Message(e.to_string()))??;
                 return Err(EngineError::Incomplete);
             }
         }
@@ -8384,6 +8717,7 @@ impl DownloadManager {
         cancel: &CancellationToken,
         part_dir: &Path,
         ranges: &[ByteRange],
+        exclusive_stage: Option<Arc<std::fs::File>>,
     ) -> EngineResult<(PathBuf, std::fs::File)> {
         let record = task.record.read().await.clone();
         let requested = PathBuf::from(&record.destination);
@@ -8442,7 +8776,7 @@ impl DownloadManager {
                 open_publication_file(&temp_path)
                     .is_ok_and(|(identity, length, _)| identity == *saved && length == total)
             });
-        let assembled_identity = if !recovered {
+        let (assembled_identity, linked) = if !recovered {
             let _assembly_health_span = task.health.guard(crate::health::Phase::Assembly);
             #[cfg(feature = "test-tools")]
             if let Some(trace) = &task.trace {
@@ -8548,9 +8882,9 @@ impl DownloadManager {
                 },
             )
             .await?;
-            Some(identity)
+            (Some(identity), linked)
         } else {
-            None
+            (None, false)
         };
         if recovered {
             task.health
@@ -8689,15 +9023,153 @@ impl DownloadManager {
                 .await;
         }
         #[cfg(windows)]
-        let overlapping = if windows_attachment_check && total >= 64 * 1024 * 1024 && {
-            let enabled = true;
+        let mut exclusive_stage = exclusive_stage;
+        #[cfg(not(windows))]
+        let _ = (exclusive_stage, linked);
+        #[cfg(windows)]
+        let exclusive_verified = if !recovered
+            && linked
+            && record.expected_sha256.is_none()
+            && complete_hashes.is_some()
+            && exclusive_stage
+                .as_ref()
+                .is_some_and(|handle| Arc::strong_count(handle) == 1)
+        {
+            let exclusive_file = exclusive_stage.take().unwrap();
+            let hashes = complete_hashes.clone().unwrap();
+            let path = temp_path.clone();
+            let expected_id = scan_identity.clone();
+            let url = attachment_source_url.clone();
+            let name = desired_name.to_owned();
+            let token = cancel.clone();
+            let scan_health = task.health.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let scan_ran = Arc::new(AtomicBool::new(false));
+            let scan_ran_flag = scan_ran.clone();
+            let measured_scan_ms = Arc::new(AtomicU64::new(u64::MAX));
+            let scan_elapsed = measured_scan_ms.clone();
             #[cfg(feature = "test-tools")]
-            let enabled = enabled
-                && !(task.trace.is_some()
-                    && std::env::var("FETCHRAIL_TEST_SCAN_OVERLAP")
-                        .is_ok_and(|value| value == "0"));
-            enabled
-        } {
+            let scan_trace = task.trace.clone();
+            let outcome = tokio::task::spawn_blocking(
+                move || -> EngineResult<Option<VerifiedPublication>> {
+                    // Arm ScanWatch while exclusive_file still holds FILE_SHARE_READ so
+                    // write-exclusion hands off directly to the kernel oplock (0 ns gap).
+                    let Ok((identity, bytes, observed)) =
+                        open_publication_file_with_access(&path, PublicationAccess::Observe)
+                    else {
+                        drop(exclusive_file);
+                        return Ok(None);
+                    };
+                    if identity != expected_id || bytes != total {
+                        drop(exclusive_file);
+                        return Ok(None);
+                    }
+                    let Some(watch) = crate::platform::ScanWatch::new(observed) else {
+                        drop(exclusive_file);
+                        return Ok(None);
+                    };
+                    drop(exclusive_file);
+                    if !watch.unchanged() {
+                        return Ok(None);
+                    }
+                    let scan_started = Instant::now();
+                    let scan_res = transfer_span!(
+                        health = Some(scan_health.as_ref()),
+                        scan_trace.as_deref(),
+                        Attachment,
+                        runtime.block_on(crate::platform::mark_download(
+                            &path,
+                            &url,
+                            &name,
+                            windows_attachment_check,
+                            &token,
+                            Some(scan_health.clone()),
+                            #[cfg(feature = "test-tools")]
+                            scan_trace.clone(),
+                        ))
+                    );
+                    scan_ran_flag.store(true, Ordering::Release);
+                    if windows_attachment_check {
+                        scan_elapsed
+                            .store(crate::health::ms(scan_started.elapsed()), Ordering::Release);
+                    }
+                    scan_res?;
+                    let (identity, bytes, protected) =
+                        open_publication_file_with_access(&path, PublicationAccess::Publish)?;
+                    if identity != expected_id || bytes != total {
+                        return Err(EngineError::Message(
+                            "File changed during attachment processing; no file was published."
+                                .into(),
+                        ));
+                    }
+                    let unchanged = watch.unchanged();
+                    drop(watch);
+                    Ok(unchanged.then_some(VerifiedPublication {
+                        identity,
+                        file: protected,
+                        sha256: String::new(),
+                        range_sha256: hashes,
+                    }))
+                },
+            )
+            .await
+            .map_err(|e| EngineError::Message(e.to_string()))?;
+            let recorded = measured_scan_ms.load(Ordering::Acquire);
+            if windows_attachment_check && recorded != u64::MAX {
+                task.health.security_scan(recorded);
+                self.set_finalizing_phase(task, None, Some(recorded)).await;
+            }
+            match outcome? {
+                Some(verified) => Some(verified),
+                None if !scan_ran.load(Ordering::Acquire) => None,
+                None => {
+                    // Oplock broke during mark/scan: mandatory full SHA-256 disk verification.
+                    let path = temp_path.clone();
+                    let hash_cancel = cancel.clone();
+                    let manifest = manifest_bytes.clone();
+                    let hashes = complete_hashes.clone();
+                    let expected = expected_sha256.clone();
+                    let fallback_id = scan_identity.clone();
+                    Some(
+                        transfer_span!(
+                            task.trace.as_deref(),
+                            Verify,
+                            tokio::task::spawn_blocking(move || {
+                                verify_scanned_publication(
+                                    &path,
+                                    &fallback_id,
+                                    total,
+                                    &manifest,
+                                    hashes,
+                                    expected.as_deref(),
+                                    &hash_cancel,
+                                )
+                            })
+                            .await
+                        )
+                        .map_err(|e| EngineError::Message(e.to_string()))??,
+                    )
+                }
+            }
+        } else {
+            drop(exclusive_stage.take());
+            None
+        };
+        #[cfg(not(windows))]
+        let exclusive_verified: Option<VerifiedPublication> = None;
+        #[cfg(windows)]
+        let overlapping = if exclusive_verified.is_none()
+            && windows_attachment_check
+            && total >= 1024 * 1024
+            && {
+                let enabled = true;
+                #[cfg(feature = "test-tools")]
+                let enabled = enabled
+                    && !(task.trace.is_some()
+                        && std::env::var("FETCHRAIL_TEST_SCAN_OVERLAP")
+                            .is_ok_and(|value| value == "0"));
+                enabled
+            } {
             let path = temp_path.clone();
             let identity = scan_identity.clone();
             let manifest = manifest_bytes.clone();
@@ -8760,7 +9232,7 @@ impl DownloadManager {
         };
         #[cfg(not(windows))]
         let overlapping: Option<VerifiedPublication> = None;
-        let verified = if let Some(verified) = overlapping {
+        let verified = if let Some(verified) = exclusive_verified.or(overlapping) {
             verified
         } else {
             #[cfg(windows)]
@@ -9049,6 +9521,12 @@ impl DownloadManager {
         self.persist_records_locked().await
     }
 
+    async fn persist_and_acknowledge_records(&self) -> EngineResult<()> {
+        let _lock = self.persist_lock.lock().await;
+        self.persist_records_excluding_locked_inner(None, true)
+            .await
+    }
+
     async fn acknowledge_catalog(&self) -> EngineResult<()> {
         let _lock = self.persist_lock.lock().await;
         let path = self.data_dir.join(STATE_FILE);
@@ -9065,6 +9543,15 @@ impl DownloadManager {
     }
 
     async fn persist_records_excluding_locked(&self, exclude: Option<Uuid>) -> EngineResult<()> {
+        self.persist_records_excluding_locked_inner(exclude, false)
+            .await
+    }
+
+    async fn persist_records_excluding_locked_inner(
+        &self,
+        exclude: Option<Uuid>,
+        acknowledge: bool,
+    ) -> EngineResult<()> {
         let tasks = self
             .tasks
             .read()
@@ -9103,7 +9590,11 @@ impl DownloadManager {
             });
         }
         records.sort_by_key(|task| task.record.created_at);
-        write_catalog_atomic(&self.data_dir.join(STATE_FILE), records).await?;
+        if acknowledge {
+            write_and_acknowledge_catalog_atomic(&self.data_dir.join(STATE_FILE), records).await?;
+        } else {
+            write_catalog_atomic(&self.data_dir.join(STATE_FILE), records).await?;
+        }
         for (task, record) in observations {
             self.observe_quality(&task, &record);
         }
@@ -9294,8 +9785,7 @@ impl DownloadManager {
                 })?;
             *task.staging_dir.lock().unwrap() = Some(wanted.clone());
             if moved {
-                self.persist_records().await?;
-                self.acknowledge_catalog().await?;
+                self.persist_and_acknowledge_records().await?;
                 let _ = fs::remove_dir_all(&part_dir).await;
             }
         }
@@ -9315,6 +9805,7 @@ impl DownloadManager {
     pub fn resume_dispatch(&self) {
         if !self.closing.load(Ordering::Acquire) {
             self.dispatch_suspended.store(false, Ordering::Release);
+            self.dispatch_wake.notify_one();
         }
     }
 
@@ -9963,6 +10454,19 @@ async fn write_catalog_atomic<
         .map_err(EngineError::Message)
 }
 
+async fn write_and_acknowledge_catalog_atomic<
+    T: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+>(
+    path: &Path,
+    value: T,
+) -> EngineResult<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || crate::state_store::write_and_acknowledge(&path, &value))
+        .await
+        .map_err(|e| EngineError::Message(e.to_string()))?
+        .map_err(EngineError::Message)
+}
+
 async fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> EngineResult<()> {
     write_json_with(path, value, crate::platform::write_private_atomic).await
 }
@@ -10197,38 +10701,43 @@ async fn shared_staging(part_dir: &Path) -> EngineResult<bool> {
 // Reuse those commitments only when all bytes were checkpointed; otherwise the
 // existing full-file verification remains mandatory.
 async fn completed_shared_hashes(part_dir: &Path, total: u64) -> EngineResult<Option<Vec<String>>> {
-    let bytes = fs::read(part_dir.join("transfer.json")).await?;
-    let manifest: PartManifest = serde_json::from_slice(&bytes)
-        .map_err(|_| EngineError::Message("Transfer checkpoint is damaged.".into()))?;
-    if !manifest.shared_staging
-        || !manifest.accepts_ranges
-        || manifest.validator.is_none()
-        || !valid_manifest_ranges(&manifest, total)
-        || manifest.final_url_sha256.is_none()
-        || manifest.total_bytes != Some(total)
-        || manifest.ranges.len() < 2
-    {
-        return Ok(None);
-    }
-    let mut hashes = Vec::with_capacity(manifest.ranges.len());
-    for (index, range) in manifest.ranges.iter().enumerate() {
-        let Some(checkpoint) = part_checkpoint(part_dir, index, range.len()).await? else {
-            return Ok(None);
-        };
-        if checkpoint.bytes != range.len() {
+    let part_dir = part_dir.to_owned();
+    tokio::task::spawn_blocking(move || -> EngineResult<Option<Vec<String>>> {
+        let bytes = std::fs::read(part_dir.join("transfer.json"))?;
+        let manifest: PartManifest = serde_json::from_slice(&bytes)
+            .map_err(|_| EngineError::Message("Transfer checkpoint is damaged.".into()))?;
+        if !manifest.shared_staging
+            || !manifest.accepts_ranges
+            || manifest.validator.is_none()
+            || !valid_manifest_ranges(&manifest, total)
+            || manifest.final_url_sha256.is_none()
+            || manifest.total_bytes != Some(total)
+            || manifest.ranges.len() < 2
+        {
             return Ok(None);
         }
-        hashes.push(checkpoint.sha256);
-    }
-    Ok(Some(hashes))
+        let mut hashes = Vec::with_capacity(manifest.ranges.len());
+        for (index, range) in manifest.ranges.iter().enumerate() {
+            let Some(checkpoint) = part_checkpoint_blocking(&part_dir, index, range.len())? else {
+                return Ok(None);
+            };
+            if checkpoint.bytes != range.len() {
+                return Ok(None);
+            }
+            hashes.push(checkpoint.sha256);
+        }
+        Ok(Some(hashes))
+    })
+    .await
+    .map_err(|error| EngineError::Message(error.to_string()))?
 }
 
-async fn part_checkpoint(
+fn part_checkpoint_blocking(
     part_dir: &Path,
     index: usize,
     length: u64,
-) -> EngineResult<Option<PartCheckpoint>> {
-    match fs::read(part_dir.join(format!("{index}.progress.json"))).await {
+) -> std::io::Result<Option<PartCheckpoint>> {
+    match std::fs::read(part_dir.join(format!("{index}.progress.json"))) {
         Ok(bytes) => Ok(serde_json::from_slice::<PartCheckpoint>(&bytes)
             .ok()
             .filter(|saved| {
@@ -10237,8 +10746,20 @@ async fn part_checkpoint(
                     && saved.sha256.bytes().all(|b| b.is_ascii_hexdigit())
             })),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
+}
+
+async fn part_checkpoint(
+    part_dir: &Path,
+    index: usize,
+    length: u64,
+) -> EngineResult<Option<PartCheckpoint>> {
+    let part_dir = part_dir.to_owned();
+    tokio::task::spawn_blocking(move || part_checkpoint_blocking(&part_dir, index, length))
+        .await
+        .map_err(|error| EngineError::Message(error.to_string()))?
+        .map_err(Into::into)
 }
 
 // An HTTP ETag is scoped to one resource, not to arbitrary links. Never carry
@@ -10488,12 +11009,31 @@ fn supports_remote_analytics(record: &DownloadRecord) -> bool {
 }
 
 fn transfer_pool_count(total: u64, workers: usize) -> usize {
-    // Pool topology is independent of range geometry. Tiny transfers amortize
-    // one connection; larger jobs share each initial pool across four workers.
-    if total < 256 * 1024 * 1024 {
+    if total < 4 * 1024 * 1024 {
         1
+    } else if total < 32 * 1024 * 1024 {
+        workers.clamp(1, 4)
     } else {
-        workers.div_ceil(4).clamp(1, 4)
+        workers.clamp(1, 16)
+    }
+}
+
+fn open_exclusive_shared_stage(path: &Path) -> Option<Arc<std::fs::File>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x0000_0001)
+            .open(path)
+            .ok()
+            .map(Arc::new)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -10503,8 +11043,10 @@ fn queued_range_count(total: u64, workers: usize, min_segment: u64) -> usize {
     if workers == 1 {
         return workers;
     }
-    // Leave less work trapped on a slow receiver as other slots drain.
-    (total / min_segment.max(QUEUED_RANGE_BYTES)).clamp(workers as u64, 512) as usize
+    // Cap queued ranges at 8x worker count (max 256) to avoid excessive range
+    // requests and edge rate-limiting while keeping tail handoff fast.
+    let max_ranges = (workers as u64 * 8).clamp(16, 256);
+    (total / min_segment.max(QUEUED_RANGE_BYTES)).clamp(workers as u64, max_ranges) as usize
 }
 
 fn suggested_connection_count(total: u64, configured: usize, min_segment: u64) -> usize {
@@ -10532,31 +11074,44 @@ fn split_ranges(total: u64, count: usize) -> Vec<ByteRange> {
 }
 
 async fn segment_counters(part_dir: &Path, ranges: &[ByteRange]) -> EngineResult<Segments> {
-    let shared = shared_staging(part_dir).await?;
-    let mut segments = Vec::with_capacity(ranges.len());
-    for (index, range) in ranges.iter().enumerate() {
-        let path = part_dir.join(format!("{index}.part"));
-        let mut downloaded = 0;
-        if shared {
-            downloaded = part_checkpoint(part_dir, index, range.len())
-                .await?
-                .map_or(0, |saved| saved.bytes);
-        } else if let Ok(metadata) = fs::metadata(&path).await {
-            if range.end != u64::MAX && metadata.len() > range.len() {
-                fs::remove_file(&path).await?;
-            } else {
-                downloaded = metadata.len();
+    let part_dir = part_dir.to_owned();
+    let ranges = ranges.to_vec();
+    tokio::task::spawn_blocking(move || -> EngineResult<Segments> {
+        let shared = match std::fs::read(part_dir.join("transfer.json")) {
+            Ok(bytes) => serde_json::from_slice::<PartManifest>(&bytes)
+                .map(|manifest| manifest.shared_staging)
+                .map_err(|_| {
+                    EngineError::Message("Transfer checkpoint is damaged. Restart safely.".into())
+                })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let mut segments = Vec::with_capacity(ranges.len());
+        for (index, range) in ranges.iter().enumerate() {
+            let path = part_dir.join(format!("{index}.part"));
+            let mut downloaded = 0;
+            if shared {
+                downloaded = part_checkpoint_blocking(&part_dir, index, range.len())?
+                    .map_or(0, |saved| saved.bytes);
+            } else if let Ok(metadata) = std::fs::metadata(&path) {
+                if range.end != u64::MAX && metadata.len() > range.len() {
+                    std::fs::remove_file(&path)?;
+                } else {
+                    downloaded = metadata.len();
+                }
             }
+            segments.push(SegmentCounter {
+                durable: AtomicU64::new(downloaded),
+                waiting: AtomicBool::new(true),
+                range: *range,
+                downloaded: AtomicU64::new(downloaded),
+                active: AtomicBool::new(false),
+            });
         }
-        segments.push(SegmentCounter {
-            durable: AtomicU64::new(downloaded),
-            waiting: AtomicBool::new(true),
-            range: *range,
-            downloaded: AtomicU64::new(downloaded),
-            active: AtomicBool::new(false),
-        });
-    }
-    Ok(Arc::new(segments))
+        Ok(Arc::new(segments))
+    })
+    .await
+    .map_err(|error| EngineError::Message(error.to_string()))?
 }
 
 async fn unique_destination(directory: &Path, file_name: &str) -> PathBuf {
@@ -10732,7 +11287,11 @@ fn join_parts_cancellable(
         let linked = linked.is_ok();
         if linked || moved {
             let checked = (|| -> EngineResult<()> {
-                let output = std::fs::OpenOptions::new().write(true).open(temp_path)?;
+                let output = if moved {
+                    std::fs::OpenOptions::new().write(true).open(temp_path)?
+                } else {
+                    std::fs::OpenOptions::new().read(true).open(temp_path)?
+                };
                 if let Some(expected) = expected_sha256 {
                     verify_file_hash(temp_path, expected, cancel)?;
                 }
@@ -10742,7 +11301,10 @@ fn join_parts_cancellable(
                     ));
                 }
                 merged.store(total, Ordering::Relaxed);
-                output.sync_all()?;
+                // Hard-linked single staging file was already synced before publication.
+                if moved {
+                    output.sync_all()?;
+                }
                 Ok(())
             })();
             if checked.is_err() && moved {
@@ -10759,15 +11321,154 @@ fn join_parts_cancellable(
     if available < total {
         return Err(EngineError::Message(format!("The destination has {available} bytes available but finalization needs {total}. Free space and resume this download.")));
     }
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp_path)?;
+    let mut output_options = std::fs::OpenOptions::new();
+    output_options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        output_options
+            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN.0);
+    }
+    let mut output = output_options.open(temp_path)?;
+    let contiguous = {
+        let mut offset = 0u64;
+        ranges.iter().all(|range| {
+            let ok = range.end != u64::MAX && range.start == offset;
+            if ok {
+                offset = range.end.saturating_add(1);
+            }
+            ok
+        }) && offset == total
+    };
+    if ranges.len() >= 2 && total >= 32 * 1024 * 1024 && expected_sha256.is_none() && contiguous {
+        for (index, range) in ranges.iter().enumerate() {
+            let meta = std::fs::metadata(part_dir.join(format!("{index}.part")))?;
+            if meta.len() != range.len() {
+                return Err(EngineError::Message(format!(
+                    "Part {index} has an unexpected size. Retry the download."
+                )));
+            }
+        }
+        output.set_len(total)?;
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let error_slot: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+        let workers = ranges.len().min(4);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next = &next;
+                let failed = &failed;
+                let error_slot = &error_slot;
+                scope.spawn(move || {
+                    const PARALLEL_COPY_BUFFER: usize = 4 * 1024 * 1024;
+                    let mut buffer = vec![0u8; PARALLEL_COPY_BUFFER];
+                    while !failed.load(Ordering::Acquire) {
+                        if cancel.is_cancelled() {
+                            failed.store(true, Ordering::Release);
+                            let mut slot = error_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(EngineError::Cancelled);
+                            }
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(range) = ranges.get(index) else {
+                            break;
+                        };
+                        let expected = range.len();
+                        let res = (|| -> EngineResult<()> {
+                            let mut in_opts = std::fs::OpenOptions::new();
+                            in_opts.read(true);
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::fs::OpenOptionsExt;
+                                in_opts.custom_flags(
+                                    windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN
+                                        .0,
+                                );
+                            }
+                            let mut input = in_opts.open(part_dir.join(format!("{index}.part")))?;
+                            if input.metadata()?.len() != expected {
+                                return Err(EngineError::Message(format!(
+                                    "Part {index} has an unexpected size. Retry the download."
+                                )));
+                            }
+                            let mut writer =
+                                std::fs::OpenOptions::new().write(true).open(temp_path)?;
+                            writer.seek(std::io::SeekFrom::Start(range.start))?;
+                            let mut copied = 0u64;
+                            loop {
+                                if cancel.is_cancelled() {
+                                    return Err(EngineError::Cancelled);
+                                }
+                                if failed.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                let read = match input.read(&mut buffer) {
+                                    Err(error)
+                                        if error.kind() == std::io::ErrorKind::Interrupted =>
+                                    {
+                                        continue
+                                    }
+                                    result => result?,
+                                };
+                                if read == 0 {
+                                    break;
+                                }
+                                copied += read as u64;
+                                if copied > expected {
+                                    return Err(EngineError::Message(
+                                        "Part size changed while joining.".into(),
+                                    ));
+                                }
+                                writer.write_all(&buffer[..read])?;
+                                merged.fetch_add(read as u64, Ordering::Relaxed);
+                            }
+                            if copied != expected {
+                                return Err(EngineError::Message(
+                                    "Part size changed while joining.".into(),
+                                ));
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = res {
+                            failed.store(true, Ordering::Release);
+                            let mut slot = error_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(error) = error_slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(error);
+        }
+        if merged.load(Ordering::Relaxed) != total {
+            return Err(EngineError::Message(
+                "Joined file has an unexpected size.".into(),
+            ));
+        }
+        output.sync_all()?;
+        return Ok(());
+    }
+    if total > 0 {
+        output.set_len(total)?;
+    }
     let mut hash = expected_sha256.map(|_| Sha256::new());
     let mut buffer = vec![0; MERGE_BUFFER_SIZE];
     let mut joined = 0;
     for (index, range) in ranges.iter().enumerate() {
-        let mut input = std::fs::File::open(part_dir.join(format!("{index}.part")))?;
+        let mut in_opts = std::fs::OpenOptions::new();
+        in_opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            in_opts.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN.0);
+        }
+        let mut input = in_opts.open(part_dir.join(format!("{index}.part")))?;
         let expected = if range.end == u64::MAX {
             total
         } else {
@@ -11417,21 +12118,21 @@ mod tests {
     fn queued_ranges_preserve_small_transfers_limits_and_geometry() {
         let gib = 1024u64.pow(3);
         for (total, workers, minimum, expected, pools) in [
-            (32 * 1024 * 1024, 4, 4 * 1024 * 1024, 4, 1),
-            (2 * gib, 16, 4 * 1024 * 1024, 32, 4),
-            (8 * gib - 1, 32, 0, 127, 4),
-            (8 * gib, 2, 0, 128, 1),
-            (8 * gib, 3, 0, 128, 1),
-            (8 * gib, 16, 0, 128, 4),
-            (21_618_816_672, 16, 0, 322, 4),
+            (32 * 1024 * 1024, 4, 4 * 1024 * 1024, 4, 4),
+            (2 * gib, 16, 4 * 1024 * 1024, 32, 16),
+            (8 * gib - 1, 32, 0, 127, 16),
+            (8 * gib, 2, 0, 16, 2),
+            (8 * gib, 3, 0, 24, 3),
+            (8 * gib, 16, 0, 128, 16),
+            (21_618_816_672, 16, 0, 128, 16),
             (21_618_816_672, 1, 0, 1, 1),
-            (21_618_816_672, 16, 512 * 1024 * 1024, 40, 4),
-            (1024 * gib, 32, 0, 512, 4),
+            (21_618_816_672, 16, 512 * 1024 * 1024, 40, 16),
+            (1024 * gib, 32, 0, 256, 16),
         ] {
             let count = super::queued_range_count(total, workers, minimum);
             assert_eq!(count, expected);
             assert_eq!(super::transfer_pool_count(total, workers), pools);
-            assert!(pools <= workers && pools <= 4);
+            assert!(pools <= workers && pools <= 16);
             let ranges = split_ranges(total, count);
             assert_eq!(ranges.iter().map(|range| range.len()).sum::<u64>(), total);
             assert!(ranges

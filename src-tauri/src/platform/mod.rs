@@ -18,9 +18,11 @@ pub use linux::{
     capabilities, completion_actions, native_launcher, sync_startup_registration, tray_available,
 };
 #[cfg(windows)]
-pub(crate) use windows_attachment::mark_download;
-#[cfg(windows)]
 pub use windows_attachment::run_attachment_worker;
+#[cfg(windows)]
+pub(crate) use windows_attachment::{
+    mark_download, shutdown_attachment_workers, warm_attachment_worker,
+};
 #[cfg(windows)]
 pub(crate) use windows_scan_watch::ScanWatch;
 
@@ -125,6 +127,17 @@ pub fn private_dir(path: &Path) -> std::io::Result<()> {
 /// A transfer's staging folder: private, and hidden from Explorer on Windows.
 /// Elsewhere its leading dot hides it.
 pub fn staging_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let attrs = meta.file_attributes();
+            if meta.is_dir() && attrs & 0x400 == 0 && attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0 {
+                return Ok(());
+            }
+        }
+    }
     if let Err(error) = private_dir(path) {
         // FAT and exFAT drives refuse permission changes; the finished file
         // gets that folder's access anyway. A symlink is still refused.
@@ -253,18 +266,81 @@ pub fn launch(arguments: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn reveal(path: &Path) -> Result<(), String> {
-    if path.is_file() && tauri_plugin_opener::reveal_item_in_dir(path).is_ok() {
-        return Ok(());
+pub fn normalize_shell_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            raw.into_owned()
+        };
+        let mut normalized = stripped.replace('/', r"\");
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            normalized.push('\\');
+        }
+        PathBuf::from(normalized)
     }
-    let folder = if path.is_dir() {
-        path
-    } else {
-        path.parent()
-            .ok_or("Destination folder no longer exists.")?
-    };
-    tauri_plugin_opener::open_path(folder, None::<&str>)
-        .map_err(|e| format!("Could not open the destination folder: {e}"))
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn resolve_reveal_target(path: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_shell_path(path);
+    if normalized.exists() {
+        return Ok(normalized);
+    }
+    for ancestor in normalized.ancestors().skip(1) {
+        if ancestor.is_dir() {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    Err("Destination folder or drive is no longer available.".into())
+}
+
+pub fn reveal(path: &Path) -> Result<(), String> {
+    let target = resolve_reveal_target(path)?;
+    if target.is_file() {
+        if tauri_plugin_opener::reveal_item_in_dir(&target).is_ok() {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let text = target.to_string_lossy();
+            if !text.contains('"') {
+                return Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{text}\""))
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("Could not open Explorer: {e}"));
+            }
+        }
+        let folder = target
+            .parent()
+            .ok_or("Destination folder no longer exists.")?;
+        return tauri_plugin_opener::open_path(folder, None::<&str>)
+            .map_err(|e| format!("Could not open the destination folder: {e}"));
+    }
+    let open_result = tauri_plugin_opener::open_path(&target, None::<&str>);
+    #[cfg(windows)]
+    if open_result.is_err() {
+        use std::os::windows::process::CommandExt;
+        let text = target.to_string_lossy();
+        if !text.contains('"') {
+            return Command::new("explorer.exe")
+                .raw_arg(format!("\"{text}\""))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not open Explorer: {e}"));
+        }
+    }
+    open_result.map_err(|e| format!("Could not open the destination folder: {e}"))
 }
 
 /// Publish a complete file without a check/rename race with another application.
@@ -500,6 +576,33 @@ mod tests {
             );
         }
         fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_paths_normalize_secondary_drives_and_verbatim_prefixes() {
+        assert_eq!(
+            normalize_shell_path(Path::new("E:/Games/Other Sources/file.rar")),
+            PathBuf::from(r"E:\Games\Other Sources\file.rar")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\E:\Games\Other Sources\file.rar")),
+            PathBuf::from(r"E:\Games\Other Sources\file.rar")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\UNC\nas\share\file.rar")),
+            PathBuf::from(r"\\nas\share\file.rar")
+        );
+        assert_eq!(normalize_shell_path(Path::new("E:")), PathBuf::from(r"E:\"));
+        let root = std::env::temp_dir().join(format!("fetchrail-reveal-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(
+            resolve_reveal_target(&root.join("missing/nested/file.bin")).unwrap(),
+            normalize_shell_path(&root)
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            resolve_reveal_target(Path::new(r"Z:\nonexistent-fetchrail-volume\file.bin")).is_err()
+        );
     }
     #[cfg(target_os = "linux")]
     #[test]

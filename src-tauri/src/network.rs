@@ -68,11 +68,31 @@ pub fn replacement_reference(
     })
 }
 
+const THROTTLE_DEBOUNCE: Duration = Duration::from_secs(8);
+const THROTTLE_RECOVERY_QUIET: Duration = Duration::from_secs(12);
+const THROTTLE_STAGGER: Duration = Duration::from_millis(60);
+
+struct ThrottleState {
+    last_throttled: Option<Instant>,
+    next_release: Instant,
+}
+
+impl Default for ThrottleState {
+    fn default() -> Self {
+        Self {
+            last_throttled: None,
+            next_release: Instant::now(),
+        }
+    }
+}
+
 pub struct OriginGate {
     active: AtomicUsize,
     waits: AtomicUsize,
+    throttle_cap: AtomicUsize,
     changed: Notify,
     cooldown: Mutex<Instant>,
+    throttle_state: Mutex<ThrottleState>,
     admission: Mutex<()>,
 }
 
@@ -89,8 +109,10 @@ impl OriginGate {
         Self {
             active: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
+            throttle_cap: AtomicUsize::new(0),
             changed: Notify::new(),
             cooldown: Mutex::new(Instant::now()),
+            throttle_state: Mutex::new(ThrottleState::default()),
             admission: Mutex::new(()),
         }
     }
@@ -140,8 +162,20 @@ impl OriginGate {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let recovery_at = if self.throttle_cap.load(Ordering::Acquire) > 0 {
+                let mut state = self.throttle_state.lock().await;
+                self.maybe_recover_locked(&mut state)
+            } else {
+                None
+            };
             let active = self.active.load(Ordering::Acquire);
-            if active < limit().max(1)
+            let cap = self.throttle_cap.load(Ordering::Acquire);
+            let effective = if cap > 0 {
+                limit().min(cap).max(1)
+            } else {
+                limit().max(1)
+            };
+            if active < effective
                 && self
                     .active
                     .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Acquire)
@@ -151,16 +185,40 @@ impl OriginGate {
                 loop {
                     let deadline = *self.cooldown.lock().await;
                     if deadline <= Instant::now() {
-                        return Some(permit);
+                        break;
                     }
                     tokio::select! {
                         _ = tokio::time::sleep_until(deadline) => {},
                         _ = cancel.cancelled() => return None,
                     }
                 }
+                if self.throttle_cap.load(Ordering::Acquire) > 0 {
+                    let now = Instant::now();
+                    let slot = {
+                        let mut state = self.throttle_state.lock().await;
+                        let slot = state.next_release.max(now);
+                        state.next_release = slot + THROTTLE_STAGGER;
+                        slot
+                    };
+                    if slot > now {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(slot) => {},
+                            _ = cancel.cancelled() => return None,
+                        }
+                    }
+                }
+                return Some(permit);
             }
             self.waits.fetch_add(1, Ordering::Relaxed);
-            tokio::select! { _ = &mut notified => {}, _ = cancel.cancelled() => return None }
+            if let Some(deadline) = recovery_at {
+                tokio::select! {
+                    _ = &mut notified => {},
+                    _ = tokio::time::sleep_until(deadline) => {},
+                    _ = cancel.cancelled() => return None,
+                }
+            } else {
+                tokio::select! { _ = &mut notified => {}, _ = cancel.cancelled() => return None }
+            }
         }
     }
     pub async fn cool_down(&self, duration: Duration) {
@@ -170,6 +228,65 @@ impl OriginGate {
             .checked_add(duration)
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(100 * 365 * 86_400));
         *deadline = (*deadline).max(next);
+    }
+    fn maybe_recover_locked(&self, state: &mut ThrottleState) -> Option<Instant> {
+        let cur = self.throttle_cap.load(Ordering::Acquire);
+        if cur == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(last) = state.last_throttled {
+            let deadline = last + THROTTLE_RECOVERY_QUIET;
+            if now < deadline {
+                return Some(deadline);
+            }
+        }
+        let next = cur.saturating_add((cur / 2).max(2));
+        self.throttle_cap
+            .store(if next >= 32 { 0 } else { next }, Ordering::Release);
+        state.last_throttled = Some(now);
+        self.changed.notify_waiters();
+        None
+    }
+    /// Record an HTTP 429/503 throttle signal. Debounces across an entire edge
+    /// cooldown wave so one burst steps concurrency down once instead of collapsing.
+    pub async fn note_throttled(&self, active_hint: usize, duration: Duration) {
+        self.cool_down(duration).await;
+        let now = Instant::now();
+        let mut state = self.throttle_state.lock().await;
+        let debounced = state
+            .last_throttled
+            .is_some_and(|last| now.saturating_duration_since(last) < THROTTLE_DEBOUNCE);
+        if !debounced {
+            let cur = self.throttle_cap.load(Ordering::Acquire);
+            let base = if cur > 0 {
+                cur
+            } else {
+                active_hint.max(self.active.load(Ordering::Acquire)).max(2)
+            };
+            let next = ((base * 2) / 3).max(1);
+            self.throttle_cap.store(next, Ordering::Release);
+            state.last_throttled = Some(now);
+            self.changed.notify_waiters();
+        }
+        let release = now
+            .checked_add(duration)
+            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400));
+        state.next_release = state.next_release.max(release);
+    }
+    /// Lift an active throttle cap once the quiet window has elapsed.
+    pub fn note_success(&self) {
+        if self.throttle_cap.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Ok(mut state) = self.throttle_state.try_lock() else {
+            return;
+        };
+        self.maybe_recover_locked(&mut state);
+    }
+    #[cfg(test)]
+    pub fn throttle_cap(&self) -> usize {
+        self.throttle_cap.load(Ordering::Acquire)
     }
     pub fn idle(&self) -> bool {
         self.active.load(Ordering::Acquire) == 0
@@ -394,5 +511,75 @@ mod tests {
         let third = third.await.unwrap();
         assert_eq!(gate.active.load(Ordering::Acquire), 1);
         drop(third);
+    }
+
+    #[tokio::test]
+    async fn note_throttled_debounces_burst_and_staggers_release() {
+        let gate = Arc::new(OriginGate::new());
+        // Sixteen simultaneous 429s must step down once (16 -> 10), not collapse to 1.
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let gate = gate.clone();
+            tasks.push(tokio::spawn(async move {
+                gate.note_throttled(16, Duration::from_millis(60)).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(gate.throttle_cap(), 10);
+
+        let started = Instant::now();
+        let cancel = CancellationToken::new();
+        let first = gate.acquire(16, &cancel).await.unwrap();
+        let first_elapsed = started.elapsed();
+        let second = gate.acquire(16, &cancel).await.unwrap();
+        let second_elapsed = started.elapsed();
+        assert!(first_elapsed >= Duration::from_millis(45));
+        assert!(second_elapsed >= first_elapsed + Duration::from_millis(45));
+        drop(first);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn note_success_lifts_throttle_cap_after_quiet_window() {
+        let gate = Arc::new(OriginGate::new());
+        gate.note_throttled(16, Duration::from_millis(1)).await;
+        assert_eq!(gate.throttle_cap(), 10);
+        // Backdate last_throttled so the quiet-window guard passes deterministically.
+        gate.throttle_state.lock().await.last_throttled =
+            Some(Instant::now() - Duration::from_secs(20));
+        gate.note_success();
+        assert_eq!(gate.throttle_cap(), 15);
+        // Must not jump again before another quiet window elapses.
+        gate.note_success();
+        assert_eq!(gate.throttle_cap(), 15);
+        gate.throttle_state.lock().await.last_throttled =
+            Some(Instant::now() - Duration::from_secs(20));
+        gate.note_success();
+        assert_eq!(gate.throttle_cap(), 22);
+        gate.throttle_state.lock().await.last_throttled =
+            Some(Instant::now() - Duration::from_secs(20));
+        gate.note_success();
+        assert_eq!(gate.throttle_cap(), 0);
+    }
+
+    #[tokio::test]
+    async fn acquire_auto_recovers_waiting_workers_after_quiet_window() {
+        let gate = Arc::new(OriginGate::new());
+        let cancel = CancellationToken::new();
+        gate.note_throttled(2, Duration::from_millis(1)).await;
+        assert_eq!(gate.throttle_cap(), 1);
+        let first = gate.acquire(16, &cancel).await.unwrap();
+        // Set quiet window to expire in ~50 ms so the real sleep_until timer wakes the waiter.
+        gate.throttle_state.lock().await.last_throttled =
+            Some(Instant::now() - (THROTTLE_RECOVERY_QUIET - Duration::from_millis(50)));
+        let second = tokio::time::timeout(Duration::from_secs(2), gate.acquire(16, &cancel))
+            .await
+            .expect("Waiting worker must auto-recover after quiet window")
+            .unwrap();
+        assert_eq!(gate.throttle_cap(), 3);
+        drop(second);
+        drop(first);
     }
 }

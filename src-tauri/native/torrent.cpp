@@ -279,7 +279,17 @@ struct Engine {
             p.set_str(lt::settings_pack::user_agent, "Fetchrail/" FETCHRAIL_APP_VERSION " libtorrent/" LIBTORRENT_VERSION);
             p.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::storage | lt::alert_category::status | lt::alert_category::connect | lt::alert_category::tracker);
             p.set_int(lt::settings_pack::alert_queue_size, 4096);
-            p.set_int(lt::settings_pack::hashing_threads, std::clamp(int(std::thread::hardware_concurrency() / 4), 1, 4));
+            p.set_int(lt::settings_pack::hashing_threads, std::clamp(int(std::thread::hardware_concurrency() / 2), 2, 8));
+            p.set_int(lt::settings_pack::aio_threads, std::clamp(int(std::thread::hardware_concurrency()), 4, 16));
+            p.set_int(lt::settings_pack::max_out_request_queue, 2000);
+            p.set_int(lt::settings_pack::max_allowed_in_request_queue, 2000);
+            p.set_int(lt::settings_pack::send_buffer_watermark, 8 * 1024 * 1024);
+            p.set_int(lt::settings_pack::send_buffer_low_watermark, 1 * 1024 * 1024);
+            p.set_int(lt::settings_pack::send_buffer_watermark_factor, 150);
+            p.set_int(lt::settings_pack::max_queued_disk_bytes, 16 * 1024 * 1024);
+            p.set_int(lt::settings_pack::file_pool_size, 200);
+            p.set_int(lt::settings_pack::connection_speed, 100);
+            p.set_int(lt::settings_pack::mixed_mode_algorithm, lt::settings_pack::prefer_tcp);
             // Windows defaults to write-through, which serializes every validated piece.
             // Let the OS coalesce writes, then flush explicitly before completion/resume.
             p.set_int(lt::settings_pack::disk_io_write_mode, lt::settings_pack::enable_os_cache);
