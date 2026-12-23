@@ -24,7 +24,18 @@ const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_DEPTH: usize = 24;
 const MAX_PATH_BYTES: usize = 2048;
-const BUFFER: usize = 64 * 1024;
+const BUFFER: usize = 512 * 1024;
+const PARALLEL_ENTRY_THRESHOLD: usize = 8;
+const PARALLEL_BYTES_THRESHOLD: u64 = 512 * 1024;
+
+fn archive_wake() -> &'static tokio::sync::Notify {
+    static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
+pub fn notify_completion() {
+    archive_wake().notify_one();
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +125,7 @@ fn extract_zip(path: &Path) -> Result<ExtractionReport, String> {
     // Preflight all names/types/sizes before creating any output directory.
     let mut total = 0u64;
     let mut names = HashSet::new();
+    let mut entries = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let entry = zip
             .by_index(i)
@@ -135,17 +147,19 @@ fn extract_zip(path: &Path) -> Result<ExtractionReport, String> {
         if !names.insert(key) {
             return Err("ZIP contains duplicate or case-colliding paths.".into());
         }
-        if !entry.is_dir() {
-            if entry.size() > MAX_ENTRY_BYTES {
+        let is_dir = entry.is_dir();
+        let entry_size = entry.size();
+        if !is_dir {
+            if entry_size > MAX_ENTRY_BYTES {
                 return Err("ZIP entry exceeds the per-file extraction safety limit.".into());
             }
-            if entry.size() > 64 * 1024 * 1024
-                && entry.size() > entry.compressed_size().saturating_mul(2000)
+            if entry_size > 64 * 1024 * 1024
+                && entry_size > entry.compressed_size().saturating_mul(2000)
             {
                 return Err("ZIP contains a suspicious decompression ratio.".into());
             }
             total = total
-                .checked_add(entry.size())
+                .checked_add(entry_size)
                 .ok_or_else(|| "ZIP expands beyond the permitted size.".to_string())?;
             if total > MAX_EXTRACT_BYTES
                 || (archive_size > 0 && total > archive_size.saturating_mul(2000))
@@ -153,6 +167,7 @@ fn extract_zip(path: &Path) -> Result<ExtractionReport, String> {
                 return Err("ZIP expands beyond the safe extraction budget.".into());
             }
         }
+        entries.push((i, relative, is_dir, entry_size));
     }
     let parent = path.parent().ok_or("Archive has no parent folder.")?;
     let stem = path
@@ -176,16 +191,10 @@ fn extract_zip(path: &Path) -> Result<ExtractionReport, String> {
         .map_err(|_| "Cannot create a private extraction folder.".to_string())?;
 
     let write_result = (|| -> Result<(usize, u64), String> {
-        let mut files = 0usize;
-        let mut written_total = 0u64;
-        let mut buffer = vec![0u8; BUFFER];
-        for index in 0..zip.len() {
-            let mut entry = zip
-                .by_index(index)
-                .map_err(|_| "ZIP entry cannot be read.".to_string())?;
-            let relative = safe_entry_path(entry.name())?;
+        let mut file_entries = Vec::with_capacity(entries.len());
+        for (index, relative, is_dir, entry_size) in entries {
             let destination = staging.join(relative);
-            if entry.is_dir() {
+            if is_dir {
                 fs::create_dir_all(&destination)
                     .map_err(|_| "Cannot create an archive directory.".to_string())?;
                 continue;
@@ -194,24 +203,39 @@ fn extract_zip(path: &Path) -> Result<ExtractionReport, String> {
                 fs::create_dir_all(parent)
                     .map_err(|_| "Cannot create a parent directory.".to_string())?;
             }
+            file_entries.push((index, destination, entry_size));
+        }
+
+        let extract_one = |archive: &mut ZipArchive<File>,
+                           index: usize,
+                           destination: &Path,
+                           expected_size: u64,
+                           buffer: &mut [u8],
+                           written_total: &std::sync::atomic::AtomicU64|
+         -> Result<u64, String> {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|_| "ZIP entry cannot be read.".to_string())?;
             let mut output_file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&destination)
+                .open(destination)
                 .map_err(|_| "Archive entry collides with an existing path.".to_string())?;
             let mut written = 0u64;
             loop {
                 let bytes = entry
-                    .read(&mut buffer)
+                    .read(buffer)
                     .map_err(|_| "ZIP integrity check failed.".to_string())?;
                 if bytes == 0 {
                     break;
                 }
                 written = written.saturating_add(bytes as u64);
-                written_total = written_total.saturating_add(bytes as u64);
-                if written > entry.size()
+                let total_so_far = written_total
+                    .fetch_add(bytes as u64, std::sync::atomic::Ordering::AcqRel)
+                    .saturating_add(bytes as u64);
+                if written > expected_size
                     || written > MAX_ENTRY_BYTES
-                    || written_total > MAX_EXTRACT_BYTES
+                    || total_so_far > MAX_EXTRACT_BYTES
                 {
                     return Err("ZIP output exceeded its verified extraction budget.".into());
                 }
@@ -219,15 +243,98 @@ fn extract_zip(path: &Path) -> Result<ExtractionReport, String> {
                     .write_all(&buffer[..bytes])
                     .map_err(|_| "Cannot write an extracted file.".to_string())?;
             }
-            if written != entry.size() {
+            if written != expected_size {
                 return Err("ZIP entry ended before its advertised size.".into());
             }
-            output_file
-                .sync_all()
-                .map_err(|_| "Cannot sync an extracted file.".to_string())?;
-            files += 1;
+            Ok(written)
+        };
+
+        let written_total = std::sync::atomic::AtomicU64::new(0);
+        if file_entries.len() >= PARALLEL_ENTRY_THRESHOLD && total >= PARALLEL_BYTES_THRESHOLD {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |cores| cores.get())
+                .min(8)
+                .min(file_entries.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let error_slot = std::sync::Mutex::new(None::<String>);
+            std::thread::scope(|scope| {
+                let handles = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let failed = &failed;
+                        let error_slot = &error_slot;
+                        let written_total = &written_total;
+                        let file_entries = &file_entries;
+                        scope.spawn(move || {
+                            let file = match File::open(path) {
+                                Ok(file) => file,
+                                Err(e) => {
+                                    failed.store(true, std::sync::atomic::Ordering::Release);
+                                    *error_slot.lock().unwrap() =
+                                        Some(format!("Cannot read downloaded archive: {e}"));
+                                    return;
+                                }
+                            };
+                            let mut archive = match ZipArchive::new(file) {
+                                Ok(archive) => archive,
+                                Err(_) => {
+                                    failed.store(true, std::sync::atomic::Ordering::Release);
+                                    *error_slot.lock().unwrap() =
+                                        Some("Invalid or unsupported ZIP archive.".to_string());
+                                    return;
+                                }
+                            };
+                            let mut buffer = vec![0u8; BUFFER];
+                            while !failed.load(std::sync::atomic::Ordering::Acquire) {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some((index, destination, expected_size)) = file_entries.get(i)
+                                else {
+                                    break;
+                                };
+                                if let Err(message) = extract_one(
+                                    &mut archive,
+                                    *index,
+                                    destination,
+                                    *expected_size,
+                                    &mut buffer,
+                                    written_total,
+                                ) {
+                                    failed.store(true, std::sync::atomic::Ordering::Release);
+                                    let mut slot = error_slot.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(message);
+                                    }
+                                    return;
+                                }
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            });
+            if let Some(message) = error_slot.into_inner().unwrap() {
+                return Err(message);
+            }
+        } else {
+            let mut buffer = vec![0u8; BUFFER];
+            for (index, destination, expected_size) in &file_entries {
+                extract_one(
+                    &mut zip,
+                    *index,
+                    destination,
+                    *expected_size,
+                    &mut buffer,
+                    &written_total,
+                )?;
+            }
         }
-        Ok((files, written_total))
+        Ok((
+            file_entries.len(),
+            written_total.load(std::sync::atomic::Ordering::Acquire),
+        ))
     })();
 
     let (files, bytes) = match write_result {
@@ -339,8 +446,12 @@ pub fn start(manager: Arc<DownloadManager>) {
         }
         let mut poll = tokio::time::interval(Duration::from_secs(8));
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let wake = archive_wake();
         loop {
-            poll.tick().await;
+            tokio::select! {
+                _ = poll.tick() => {}
+                _ = wake.notified() => {}
+            }
             let settings = manager.settings().await;
             let Some(since) = (settings.auto_extract_zip)
                 .then_some(settings.auto_extract_since)
@@ -465,6 +576,38 @@ mod tests {
         writer.finish().unwrap();
         assert!(extract_zip(&path).unwrap_err().contains("symbolic link"));
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parallel_zip_extraction_preserves_every_file_and_archive() {
+        let payloads: Vec<(String, Vec<u8>)> = (0..16)
+            .map(|i| {
+                (
+                    format!("dir-{}/file-{i:02}.bin", i % 4),
+                    vec![(i * 13 + 7) as u8; 40 * 1024],
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &[u8])> = payloads
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let (root, source) = test_zip("parallel.zip", &refs);
+        let original_size = fs::metadata(&source).unwrap().len();
+        let report = extract_zip(&source).unwrap();
+        assert_eq!(report.files, payloads.len());
+        assert_eq!(
+            report.bytes,
+            payloads.iter().map(|(_, d)| d.len() as u64).sum::<u64>()
+        );
+        for (name, data) in &payloads {
+            assert_eq!(
+                fs::read(Path::new(&report.directory).join(name)).unwrap(),
+                *data
+            );
+        }
+        assert_eq!(fs::metadata(&source).unwrap().len(), original_size);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -194,7 +194,7 @@ fn scan_overlap_observes_provider_changes_without_blocking_remediation() {
         }
     }
     std::fs::write(&path, &bytes).unwrap();
-    let watches = (0..2)
+    let watches = (0..4)
         .map(|_| {
             let (_, _, file) =
                 open_publication_file_with_access(&path, PublicationAccess::Observe).unwrap();
@@ -202,11 +202,11 @@ fn scan_overlap_observes_provider_changes_without_blocking_remediation() {
                 .expect("Local NTFS must support shared read observation")
         })
         .collect::<Vec<_>>();
-    let (_, _, third) =
+    let (_, _, fifth) =
         open_publication_file_with_access(&path, PublicationAccess::Observe).unwrap();
     assert!(
-        crate::platform::ScanWatch::new(third).is_none(),
-        "At most two scans can add concurrent hash readers"
+        crate::platform::ScanWatch::new(fifth).is_none(),
+        "At most four scans can add concurrent hash readers"
     );
     drop(watches);
     for mapping_before_watch in [true, false] {
@@ -743,11 +743,14 @@ fn independent_parallel_range_handles_reject_truncation_and_mutation() {
 #[test]
 fn protected_verification_worker_limit_scales_without_unbounded_buffers() {
     const MIB: u64 = 1024 * 1024;
-    assert_eq!(postscan_verification_workers(127 * MIB, 16), 1);
-    assert_eq!(postscan_verification_workers(128 * MIB, 16), 4);
-    assert_eq!(postscan_verification_workers(1023 * MIB, 16), 4);
-    assert_eq!(postscan_verification_workers(1024 * MIB, 16), 8);
-    assert_eq!(postscan_verification_workers(20 * 1024 * MIB, 16), 8);
+    assert_eq!(postscan_verification_workers(3 * MIB, 16), 1);
+    assert_eq!(postscan_verification_workers(4 * MIB, 16), 4);
+    assert_eq!(postscan_verification_workers(31 * MIB, 16), 4);
+    assert_eq!(postscan_verification_workers(32 * MIB, 16), 8);
+    assert_eq!(postscan_verification_workers(127 * MIB, 16), 8);
+    assert_eq!(postscan_verification_workers(128 * MIB, 16), 16);
+    assert_eq!(postscan_verification_workers(1024 * MIB, 16), 16);
+    assert_eq!(postscan_verification_workers(20 * 1024 * MIB, 32), 16);
     assert_eq!(postscan_verification_workers(20 * 1024 * MIB, 6), 6);
     assert_eq!(postscan_verification_workers(20 * 1024 * MIB, 0), 1);
 }
@@ -1848,4 +1851,98 @@ async fn browser_verification_accepts_non_strong_etags_known_sizes_and_streamed_
         assert!(crate::engine::browser_mime_compatible(left, Some(right)));
         assert!(crate::engine::browser_mime_compatible(right, Some(left)));
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn exclusive_stage_allows_ads_blocks_external_writes_and_detects_scan_mutation() {
+    use std::io::{Seek, SeekFrom, Write};
+    let root = std::env::temp_dir().join(format!("fetchrail-excl-fast-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let stage = root.join("0.part");
+    let linked = root.join("linked.part");
+    let data = vec![0x5au8; 1024 * 1024];
+    std::fs::write(&stage, &data).unwrap();
+    let exclusive = open_exclusive_shared_stage(&stage).expect("exclusive handle on NTFS");
+    assert!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stage)
+            .is_err(),
+        "External write open must fail while exclusive_stage holds FILE_SHARE_READ"
+    );
+    std::fs::hard_link(&stage, &linked).unwrap();
+    let (expected_id, total, _) = open_publication_file(&linked).unwrap();
+
+    // Arm ScanWatch while exclusive_stage is still open (literal 0 ns handoff gap).
+    let (obs_id, obs_bytes, observed) =
+        open_publication_file_with_access(&linked, PublicationAccess::Observe).unwrap();
+    assert_eq!(obs_id, expected_id);
+    assert_eq!(obs_bytes, total);
+    let watch = crate::platform::ScanWatch::new(observed).expect("ScanWatch on NTFS");
+    drop(exclusive);
+    assert!(
+        watch.unchanged(),
+        "Closing exclusive_stage must not break the armed ScanWatch oplock"
+    );
+
+    // ADS write must succeed and leave the ::$DATA oplock unbroken.
+    crate::platform::mark_download(
+        &linked,
+        "https://example.com/archive.bin",
+        "archive.bin",
+        false,
+        &CancellationToken::new(),
+        None,
+        #[cfg(feature = "test-tools")]
+        None,
+    )
+    .await
+    .unwrap();
+    let ads = std::fs::read_to_string(format!("{}:Zone.Identifier", linked.display())).unwrap();
+    assert!(ads.contains("ZoneId=3"));
+    assert!(
+        watch.unchanged(),
+        "Tagging :Zone.Identifier ADS must not break the ScanWatch oplock"
+    );
+
+    let (id, bytes, protected) =
+        open_publication_file_with_access(&linked, PublicationAccess::Publish).unwrap();
+    assert_eq!(id, expected_id);
+    assert_eq!(bytes, total);
+    assert!(
+        watch.unchanged(),
+        "Opening Publish handle must not break the ScanWatch oplock"
+    );
+    drop(protected);
+    drop(watch);
+
+    // Simulate scan mutation under a fresh ScanWatch: oplock must break immediately.
+    let (_, _, observed2) =
+        open_publication_file_with_access(&linked, PublicationAccess::Observe).unwrap();
+    let watch2 = crate::platform::ScanWatch::new(observed2).expect("ScanWatch on NTFS");
+    let mut mutator = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&linked)
+        .unwrap();
+    mutator.seek(SeekFrom::Start(64)).unwrap();
+    mutator.write_all(b"tamper").unwrap();
+    drop(mutator);
+    assert!(
+        !watch2.unchanged(),
+        "ScanWatch must detect mutation during scan"
+    );
+    drop(watch2);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn queued_range_count_caps_requests_at_eight_times_workers() {
+    let fifty_gb = 53_415_996_532u64;
+    let mib = 1024 * 1024;
+    assert_eq!(queued_range_count(fifty_gb, 16, mib), 128);
+    assert_eq!(queued_range_count(fifty_gb, 32, mib), 256);
+    assert_eq!(queued_range_count(fifty_gb, 1, mib), 1);
+    assert_eq!(queued_range_count(512 * mib, 8, mib), 8);
 }

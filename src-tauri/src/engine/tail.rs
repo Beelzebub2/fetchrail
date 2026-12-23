@@ -4,17 +4,17 @@
 use super::*;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(super) const MAX_WAVE_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_WAVE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_SUFFIX_BYTES: u64 = 16 * 1024 * 1024;
 const MIN_CHILD_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_CHILDREN: usize = 4;
-const READ_BUFFER_BYTES: usize = 256 * 1024;
+pub(super) const MAX_CHILDREN: usize = 8;
+const READ_BUFFER_BYTES: usize = 512 * 1024;
 const BUDGET_UNIT: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum SegmentEnd {
     Complete,
-    Yielded,
+    Yielded(Option<Sha256>),
     /// A range worker found the first stream had already taken the rest.
     StoodDown,
 }
@@ -126,6 +126,10 @@ impl<'a> Handoff<'a> {
         parent: &SegmentCounter,
         probe: &ProbeResult,
         next_pool_index: &AtomicUsize,
+        parent_hash_state: Option<Sha256>,
+        pool_clients: &[Client],
+        coalescer: Option<&Arc<writer::SyncCoalescer>>,
+        exclusive_stage: Option<&Arc<std::fs::File>>,
     ) -> EngineResult<()> {
         let plan = self
             .plan
@@ -161,30 +165,44 @@ impl<'a> Handoff<'a> {
             ));
         }
         let path = part_dir.join("0.part");
-        let rehashed = AtomicU64::new(0);
-        let mut parent_hash = DownloadManager::hash_received_prefix(
-            task,
-            &path,
-            parent.range.start,
-            committed,
-            cancel,
-            &rehashed,
-        )
-        .await?;
-        if format!("{:x}", parent_hash.clone().finalize()) != saved.sha256 {
-            return Err(EngineError::Observed(
-                crate::health::Cause::Integrity,
-                "Tail parent prefix changed; staging was preserved.",
-            ));
-        }
+        let mut parent_hash = if let Some(state) = parent_hash_state
+            .filter(|state| format!("{:x}", state.clone().finalize()) == saved.sha256)
+        {
+            state
+        } else {
+            let rehashed = AtomicU64::new(0);
+            let hash = DownloadManager::hash_received_prefix(
+                task,
+                &path,
+                parent.range.start,
+                committed,
+                cancel,
+                &rehashed,
+            )
+            .await?;
+            if format!("{:x}", hash.clone().finalize()) != saved.sha256 {
+                return Err(EngineError::Observed(
+                    crate::health::Cause::Integrity,
+                    "Tail parent prefix changed; staging was preserved.",
+                ));
+            }
+            hash
+        };
         let children_limit = plan.helpers.len() + 1;
         let clients = (0..children_limit)
-            .map(|_| {
-                download_client_builder()
-                    .build()
-                    .map(|client| (client, next_pool_index.fetch_add(1, Ordering::Relaxed)))
+            .map(|i| {
+                if let Some(warm) = pool_clients.get(i) {
+                    Ok((
+                        warm.clone(),
+                        next_pool_index.fetch_add(1, Ordering::Relaxed),
+                    ))
+                } else {
+                    download_client_builder()
+                        .build()
+                        .map(|client| (client, next_pool_index.fetch_add(1, Ordering::Relaxed)))
+                }
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, reqwest::Error>>()?;
         if let Some(policy) = task
             .performance
             .lock()
@@ -269,9 +287,9 @@ impl<'a> Handoff<'a> {
                         result = DownloadManager::download_segment(&clients[child].0, clients[child].1,
                             limiter, task, wave_cancel, url, part_dir, parent_index, segment, probe,
                             peer_rate, counters, counters.len(), true, live_peer_rate, PeerRecovery::Disabled,
-                            &rehashed, Some(&proofs[child]), None, None).await.and_then(|end| match end {
+                            &rehashed, Some(&proofs[child]), None, None, coalescer, exclusive_stage).await.and_then(|end| match end {
                                 SegmentEnd::Complete => Ok(()),
-                                SegmentEnd::Yielded | SegmentEnd::StoodDown => Err(EngineError::Message("A tail child cannot hand off its range.".into())),
+                                SegmentEnd::Yielded(_) | SegmentEnd::StoodDown => Err(EngineError::Message("A tail child cannot hand off its range.".into())),
                             });
                         let Err(error) = &result else { break; };
                         if !matches!(error, EngineError::Cancelled) { count(task, "tailChildFailures").await; }
@@ -314,12 +332,24 @@ impl<'a> Handoff<'a> {
                     );
                     let (bytes, hash) = promoted?;
                     if bytes > committed {
-                        let file = fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(&path)
-                            .await?;
-                        transfer_span!(task.trace.as_deref(), Sync, file.sync_data().await)?;
+                        let sync_file = if let Some(exclusive) = exclusive_stage {
+                            exclusive.try_clone()?
+                        } else {
+                            std::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&path)?
+                        };
+                        if let Some(coalescer) = coalescer {
+                            transfer_span!(
+                                task.trace.as_deref(),
+                                Sync,
+                                coalescer.sync(sync_file).await
+                            )?;
+                        } else {
+                            let file = fs::File::from_std(sync_file);
+                            transfer_span!(task.trace.as_deref(), Sync, file.sync_data().await)?;
+                        }
                         let checkpoint = PartCheckpoint {
                             bytes,
                             sha256: format!("{:x}", hash.clone().finalize()),
@@ -525,7 +555,14 @@ pub(super) async fn verified_prefix(
                 EngineError::Io(error)
             }
         })?;
-        let mut file = std::fs::File::open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN.0);
+        }
+        let mut file = options.open(path)?;
         let mut cursor = committed;
         let mut buffer = vec![0u8; READ_BUFFER_BYTES];
         for (range, proof) in ranges.iter().zip(proofs) {

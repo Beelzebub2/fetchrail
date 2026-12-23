@@ -10,11 +10,8 @@ use tokio_util::sync::CancellationToken;
 pub async fn create(path: &Path, total: u64) -> io::Result<()> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let result = create_sparse(&path, total)?.sync_all();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&path);
-        }
-        result
+        // Unwritten sparse files hold no committed bytes; the first checkpoint syncs data.
+        create_sparse(&path, total).map(|_| ())
     })
     .await
     .map_err(io::Error::other)?
@@ -129,20 +126,78 @@ pub async fn remove_leftovers(stage: &Path) {
     else {
         return;
     };
-    let Ok(mut entries) = tokio::fs::read_dir(folder).await else {
+    #[cfg(windows)]
+    {
+        let folder = folder.to_owned();
+        let name = name.to_owned();
+        let _ = tokio::task::spawn_blocking(move || remove_leftovers_windows(&folder, &name)).await;
         return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let entry_name = entry.file_name();
-        let Some(rest) = entry_name.to_str().and_then(|n| n.strip_prefix(name)) else {
-            continue;
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(mut entries) = tokio::fs::read_dir(folder).await else {
+            return;
         };
-        let set_aside = rest
-            .strip_prefix(".incompatible-")
-            .or_else(|| rest.strip_prefix(".previous-source-"))
-            .is_some_and(|nonce| uuid::Uuid::parse_str(nonce).is_ok());
-        if (rest == ".moving" || set_aside) && entry.file_type().await.is_ok_and(|t| t.is_dir()) {
-            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let entry_name = entry.file_name();
+            if is_leftover_name(&name, entry_name.to_str())
+                && entry.file_type().await.is_ok_and(|t| t.is_dir())
+            {
+                let _ = tokio::fs::remove_dir_all(entry.path()).await;
+            }
+        }
+    }
+}
+
+fn is_leftover_name(stage_name: &str, entry_name: Option<&str>) -> bool {
+    let Some(rest) = entry_name.and_then(|n| n.strip_prefix(stage_name)) else {
+        return false;
+    };
+    let set_aside = rest
+        .strip_prefix(".incompatible-")
+        .or_else(|| rest.strip_prefix(".previous-source-"))
+        .is_some_and(|nonce| uuid::Uuid::parse_str(nonce).is_ok());
+    rest == ".moving" || set_aside
+}
+
+#[cfg(windows)]
+fn remove_leftovers_windows(folder: &Path, stage_name: &str) {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{
+            FindClose, FindFirstFileW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW,
+        },
+    };
+    let pattern = folder.join(format!("{stage_name}.*"));
+    let wide: Vec<u16> = pattern.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = match unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) } {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+    struct SearchGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for SearchGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+    let _guard = SearchGuard(handle);
+    loop {
+        let len = data
+            .cFileName
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(data.cFileName.len());
+        let entry_name = std::ffi::OsString::from_wide(&data.cFileName[..len]);
+        let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        if is_dir && is_leftover_name(stage_name, entry_name.to_str()) {
+            let _ = std::fs::remove_dir_all(folder.join(entry_name));
+        }
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
         }
     }
 }
@@ -240,7 +295,15 @@ pub async fn prefix_hasher(
     }
     static BUDGET: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     let permit = tokio::select! {
-        permit = BUDGET.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))).clone().acquire_owned() => permit.map_err(io::Error::other)?,
+        permit = BUDGET
+            .get_or_init(|| {
+                let slots = std::thread::available_parallelism()
+                    .map_or(4, |cores| cores.get())
+                    .clamp(4, 16);
+                Arc::new(tokio::sync::Semaphore::new(slots))
+            })
+            .clone()
+            .acquire_owned() => permit.map_err(io::Error::other)?,
         _ = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
     };
     let path = path.to_owned();
@@ -250,10 +313,17 @@ pub async fn prefix_hasher(
         // owned by the actual disk reader, rather than releasing it prematurely.
         let _permit = permit;
         let _verification_lane = crate::integrity::verification_lane(&cancel)?;
-        let mut file = std::fs::File::open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN.0);
+        }
+        let mut file = options.open(path)?;
         file.seek(io::SeekFrom::Start(start))?;
         let mut hash = Sha256::new();
-        let mut buffer = vec![0; 64 * 1024];
+        let mut buffer = vec![0; 512 * 1024];
         let mut remaining = length;
         while remaining > 0 {
             if cancel.is_cancelled() {

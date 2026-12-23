@@ -195,6 +195,21 @@ pub fn write_settings(
     crate::platform::write_private_atomic(path, &encode(&bytes)?).map_err(|e| e.to_string())
 }
 
+/// Serialize, write, backup, and acknowledge a state snapshot in one pass:
+/// eliminates redundant disk readback and a second backup write barrier.
+pub fn write_and_acknowledge<T: Serialize + DeserializeOwned + 'static>(
+    path: &Path,
+    value: &T,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let encoded = encode(&bytes)?;
+    crate::platform::write_private_atomic(path, &encoded).map_err(|e| e.to_string())?;
+    crate::platform::write_private_atomic(&path.with_extension("json.backup"), &encoded)
+        .map_err(|e| e.to_string())?;
+    cache_store::<T>(path, encoded);
+    Ok(())
+}
+
 /// Publication cleanup must be recoverable even if the primary catalog is later
 /// damaged. A completed transition updates the last-valid backup before its journal goes away.
 pub fn acknowledge<T: DeserializeOwned + 'static>(path: &Path) -> Result<(), String> {
@@ -387,6 +402,30 @@ mod tests {
             gen2
         );
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn write_and_acknowledge_writes_matching_primary_and_backup_without_decoding() {
+        let dir =
+            std::env::temp_dir().join(format!("fetchrail-state-fused-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("downloads.json");
+        let backup_path = path.with_extension("json.backup");
+        let payload: Vec<String> = (0..128).map(|i| format!("fused-entry-{i}")).collect();
+
+        TEST_DECODE_CALLS.with(|c| c.set(0));
+        write_and_acknowledge(&path, &payload).unwrap();
+        assert_eq!(TEST_DECODE_CALLS.with(|c| c.get()), 0);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(&backup_path).unwrap()
+        );
+        assert_eq!(read::<Vec<String>>(&path).unwrap(), payload);
+        assert_eq!(read::<Vec<String>>(&backup_path).unwrap(), payload);
+
+        // Subsequent write/acknowledge still hits the warm cache without decoding.
+        TEST_DECODE_CALLS.with(|c| c.set(0));
+        acknowledge::<Vec<String>>(&path).unwrap();
+        assert_eq!(TEST_DECODE_CALLS.with(|c| c.get()), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

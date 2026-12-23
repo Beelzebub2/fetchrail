@@ -189,7 +189,10 @@ async fn simultaneous_parent_waves_share_one_bounded_byte_budget() {
     use futures_util::FutureExt;
     let progress = tail::Progress::default();
     let cancel = CancellationToken::new();
-    let first = progress.reserve_wave(24 * MIB, &cancel).await.unwrap();
+    let first = progress
+        .reserve_wave(tail::MAX_WAVE_BYTES - 8 * MIB, &cancel)
+        .await
+        .unwrap();
     assert!(progress
         .reserve_wave(9 * MIB, &cancel)
         .now_or_never()
@@ -218,7 +221,7 @@ fn every_wave_is_bounded_disjoint_and_preserves_the_canonical_parent_identity() 
         for committed in [0, size / 2, size - 1, size] {
             for count in [0, 1, 2, 4, 32] {
                 let ranges = tail::wave_ranges(parent, committed, count);
-                assert!(ranges.len() <= 4);
+                assert!(ranges.len() <= tail::MAX_CHILDREN);
                 let mut cursor = parent.start + committed;
                 let mut bytes = 0;
                 for range in ranges {
@@ -516,6 +519,10 @@ async fn children_complete_the_original_parent_journal_without_new_persistent_id
             &counters[0],
             &probe,
             &AtomicUsize::new(1),
+            None,
+            &[],
+            None,
+            None,
         ),
     )
     .await
@@ -569,6 +576,52 @@ async fn children_complete_the_original_parent_journal_without_new_persistent_id
     server.stop().await;
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn handoff_promotes_cleanly_under_exclusive_shared_stage() {
+    let server = Server::new(48 * MIB, first_child_end(), 0).await;
+    let (_directory, path, probe, counters) = prepared(&server).await;
+    let exclusive = open_exclusive_shared_stage(&path.join("0.part"))
+        .expect("exclusive handle on NTFS staging file");
+    let task = task();
+    let slots = Arc::new(Semaphore::new(2));
+    let _original = slots.clone().acquire_owned().await.unwrap();
+    let next = AtomicUsize::new(counters.len());
+    let handoff = Handoff::new(slots.clone(), &next, counters.len(), true);
+    assert!(handoff.request(23 * MIB, 256 * 1024, 2 * MIB, 2, true));
+    handoff
+        .run(
+            &RateLimiter::new(0),
+            &task,
+            &CancellationToken::new(),
+            &server.url,
+            &path,
+            0,
+            &counters[0],
+            &probe,
+            &AtomicUsize::new(1),
+            None,
+            &[],
+            None,
+            Some(&exclusive),
+        )
+        .await
+        .expect("Tail handoff must reuse exclusive_stage handle without os error 32");
+    let saved = part_checkpoint(&path, 0, counters[0].range.len())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.bytes, 24 * MIB);
+    let actual = fs::read(path.join("0.part")).await.unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&actual[..24 * MIB as usize])),
+        saved.sha256
+    );
+    drop(exclusive);
+    no_staging_writer_survives(&path.join("0.part")).await;
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn cancellation_drains_children_and_keeps_the_old_canonical_prefix_for_resume() {
     let server = Server::new(48 * MIB, first_child_end(), 3).await;
@@ -592,6 +645,10 @@ async fn cancellation_drains_children_and_keeps_the_old_canonical_prefix_for_res
         &counters[0],
         &probe,
         &pools,
+        None,
+        &[],
+        None,
+        None,
     );
     let stop_after_progress = async {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -660,6 +717,10 @@ async fn a_changed_child_cannot_promote_a_later_completed_interval() {
             &counters[0],
             &probe,
             &AtomicUsize::new(1),
+            None,
+            &[],
+            None,
+            None,
         )
         .await;
     assert!(matches!(
@@ -709,6 +770,10 @@ async fn a_failed_wave_promotes_only_verified_prefix_and_the_ordinary_engine_can
             &counters[0],
             &probe,
             &AtomicUsize::new(1),
+            None,
+            &[],
+            None,
+            None,
         )
         .await;
     assert!(result.as_ref().is_err_and(tail::transient));

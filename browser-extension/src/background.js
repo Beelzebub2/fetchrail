@@ -9,7 +9,32 @@ let activeActions = 0;
 let checkingUpdate = false;
 const routingDownloads = new Set();
 const activeResponseHandoffs = new Set();
+const textEncoder = new TextEncoder();
 const recentRequests = new Map();
+const recentRequestSizes = new Map();
+let recentRequestTotalBytes = 0;
+let sessionRequestsStored = true;
+function setRecentRequest(key, trace) {
+  const previousSize = recentRequestSizes.get(key) ?? 0;
+  const nextSize = utf8Bytes([key, trace]) + 1;
+  recentRequests.delete(key);
+  recentRequests.set(key, trace);
+  recentRequestSizes.set(key, nextSize);
+  recentRequestTotalBytes += nextSize - previousSize;
+}
+function deleteRecentRequest(key) {
+  const previousSize = recentRequestSizes.get(key);
+  if (previousSize !== undefined) {
+    recentRequestSizes.delete(key);
+    recentRequestTotalBytes = Math.max(0, recentRequestTotalBytes - previousSize);
+  }
+  recentRequests.delete(key);
+}
+function clearRecentRequests() {
+  recentRequests.clear();
+  recentRequestSizes.clear();
+  recentRequestTotalBytes = 0;
+}
 const consumedRequests = new Set();
 const requestWaiters = new Set();
 const tabContexts = new Map();
@@ -31,9 +56,9 @@ const captureReady = Promise.all([
   api.storage.local.get("pickupStats").then(saved => { if (saved.pickupStats?.kept) pickupStats = saved.pickupStats; }),
   api.tabs?.query?.({}).then(tabs => { for (const tab of tabs ?? []) rememberTab(tab); }).catch(() => {}),
 ]).then(async ([, , , saved]) => {
-  if (!useBrowserSession) { await api.storage.session?.remove("recentRequests").catch(() => {}); return; }
+  if (!useBrowserSession) { await api.storage.session?.remove("recentRequests").catch(() => {}); sessionRequestsStored = false; return; }
   for (const [key, trace] of saved?.recentRequests ?? []) {
-    if (!trace.incognito && !trace.completedAt && Date.now() - trace.time < 30 * 60 * 1000) recentRequests.set(key, trace);
+    if (!trace.incognito && !trace.completedAt && Date.now() - trace.time < 30 * 60 * 1000) setRecentRequest(key, trace);
   }
 }).catch(error => { captureInitializationError = error; });
 api.storage.onChanged?.addListener((changes, area) => {
@@ -45,7 +70,7 @@ api.storage.onChanged?.addListener((changes, area) => {
     captureSessionGeneration++;
     useBrowserSession = changes.useBrowserSession.newValue === true;
     if (!useBrowserSession) {
-      recentRequests.clear();
+      clearRecentRequests();
       saveRequests();
     }
   }
@@ -106,7 +131,7 @@ function matchingRequest(item) {
 function consumeRequest(trace) {
   if (!trace) return;
   const key = requestKey(trace);
-  recentRequests.delete(key);
+  deleteRecentRequest(key);
   // A response or redirect can arrive after this download has been handled.
   consumedRequests.add(key);
   if (consumedRequests.size > 500) consumedRequests.delete(consumedRequests.values().next().value);
@@ -142,7 +167,14 @@ function saveRequests() {
     requestStorage = requestStorage.then(async () => {
       // Optional page access can also be granted for a batch while session
       // support is off. Keep observations in memory for that case only.
-      if (!useBrowserSession) { await api.storage.session?.remove("recentRequests"); return; }
+      if (!useBrowserSession) {
+        if (sessionRequestsStored) {
+          await api.storage.session?.remove("recentRequests");
+          sessionRequestsStored = false;
+        }
+        return;
+      }
+      sessionRequestsStored = true;
       await api.storage.session?.set({ recentRequests: [...recentRequests].filter(([, trace]) => !trace.incognito) });
     }).catch(() => {});
   });
@@ -151,7 +183,7 @@ async function ensureSessionPermission() {
   if (!useBrowserSession) return;
   const required = isFirefox ? { origins: websiteOrigins } : { permissions: ["webRequest"], origins: websiteOrigins };
   if ((!isFirefox && !api.webRequest) || !api.permissions?.contains || !await api.permissions.contains(required)) {
-    recentRequests.clear(); saveRequests();
+    clearRecentRequests(); saveRequests();
     throw nativeError("SESSION_PERMISSION_REQUIRED", "Session access is missing or was revoked. Enable browser session access in the companion, then retry. This download stays in the browser.");
   }
 }
@@ -165,7 +197,7 @@ api.permissions?.onRemoved?.addListener((removed) => {
   if (removed && !removed.origins?.length && !removedWebRequest) return;
   if (!isFirefox && (!removed || removedWebRequest || includesWebsiteAccess(removed.origins))) stopRequestObservers?.();
   captureSessionGeneration++;
-  recentRequests.clear(); saveRequests();
+  clearRecentRequests(); saveRequests();
   if (useBrowserSession) void setBadge("!", "Fetchrail: browser session access changed. Regrant access in the companion before capturing private downloads.");
 });
 function rememberRequest(details) {
@@ -180,7 +212,7 @@ function rememberRequest(details) {
     for (const hop of [stripHash(details.url), stripHash(details.redirectUrl)]) {
       if (hop && !redirectUrls.includes(hop) && redirectUrls.length < 16) redirectUrls.push(hop);
     }
-    recentRequests.set(key, { incognito: !!details.incognito, cookieStoreId: details.cookieStoreId, tabId: details.tabId,
+    setRecentRequest(key, { incognito: !!details.incognito, cookieStoreId: details.cookieStoreId, tabId: details.tabId,
       requestId: details.requestId, time: now, redirectFrom: previous?.originalUrl ?? details.url, redirectUrls });
     saveRequests();
     return;
@@ -201,8 +233,8 @@ function rememberRequest(details) {
       }
     }
   }
-  for (const [id, trace] of recentRequests) if (now - trace.time > (trace.attachment ? 30 : 5) * 60 * 1000) recentRequests.delete(id);
-  recentRequests.delete(key);
+  for (const [id, trace] of recentRequests) if (now - trace.time > (trace.attachment ? 30 : 5) * 60 * 1000) deleteRecentRequest(id);
+  deleteRecentRequest(key);
   const trace = { ...(sameUrl ? previous : {}), incognito: !!details.incognito, cookieStoreId: details.cookieStoreId, tabId: details.tabId,
     frameId: details.frameId, documentId: details.documentId, type: details.type, requestId: details.requestId,
     url: details.url, originalUrl: sameUrl ? previous.originalUrl : previous?.redirectFrom ?? previous?.originalUrl ?? previous?.url,
@@ -215,12 +247,16 @@ function rememberRequest(details) {
     trace.attachment = /attachment/i.test(headers["content-disposition"] ?? "");
     trace.mime = headers["content-type"]; trace.etag = headers.etag; trace.responseTime = details.timeStamp ?? now;
   }
-  recentRequests.set(key, trace);
+  setRecentRequest(key, trace);
   // Evict background traffic before response attachments and active batch candidates.
-  while (recentRequests.size > 500 || utf8Bytes([...recentRequests]) > 512000) {
-    const expendable = [...recentRequests].find(([, r]) => !r.attachment) ?? recentRequests.entries().next().value;
-    if (!expendable) break;
-    recentRequests.delete(expendable[0]);
+  while (recentRequests.size > 500 || recentRequestTotalBytes > 512000) {
+    let expendableKey;
+    for (const [id, r] of recentRequests) {
+      if (!r.attachment) { expendableKey = id; break; }
+    }
+    if (expendableKey === undefined) expendableKey = recentRequests.keys().next().value;
+    if (expendableKey === undefined) break;
+    deleteRecentRequest(expendableKey);
   }
   saveRequests();
   for (const check of requestWaiters) check();
@@ -255,8 +291,9 @@ function observeRequestStart(details) {
   }
 }
 function forgetFailedRequest(details) {
-  const trace = recentRequests.get(requestKey(details));
-  if (trace && !trace.attachment) { recentRequests.delete(requestKey(details)); saveRequests(); }
+  const key = requestKey(details);
+  const trace = recentRequests.get(key);
+  if (trace && !trace.attachment) { deleteRecentRequest(key); saveRequests(); }
 }
 let stopRequestObservers;
 function registerRequestObservers() {
@@ -580,61 +617,72 @@ api.alarms.onAlarm.addListener((alarm) => {
 });
 
 function nativeError(code, message) { return Object.assign(new Error(message), { code }); }
-function utf8Bytes(value) { return new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value)).length; }
-// Keep lightweight Firefox calls on one short-lived native helper. Launching
-// a helper for every prompt check can take longer than the browser download.
-let firefoxPromptPort;
-function openFirefoxPromptPort() {
+function utf8Bytes(value) { return textEncoder.encode(typeof value === "string" ? value : JSON.stringify(value)).length; }
+// Reuse one short-lived native helper across both Chromium and Firefox so bursts
+// and prompt checks avoid spawning a new host process on every call.
+let nativePort;
+function openNativePort() {
   const port = api.runtime.connectNative(HOST_NAME);
   const channel = { port, pending: new Map(), idleTimer: null };
-  port.onMessage.addListener(response => channel.pending.get(response?.id)?.resolve(response));
+  port.onMessage.addListener(response => {
+    const waiter = channel.pending.get(response?.id);
+    if (!waiter) return;
+    channel.pending.delete(response.id);
+    waiter.resolve(response);
+  });
   port.onDisconnect.addListener(() => {
     clearTimeout(channel.idleTimer);
-    if (firefoxPromptPort === channel) firefoxPromptPort = null;
-    const error = nativeError("TRANSPORT", port.error?.message ?? "The native connection closed.");
+    if (nativePort === channel) nativePort = null;
+    const error = nativeError("TRANSPORT", port.error?.message ?? api.runtime.lastError?.message ?? "The native connection closed.");
     for (const waiter of channel.pending.values()) waiter.reject(error);
     channel.pending.clear();
   });
   return channel;
 }
-function closeFirefoxPromptPortWhenIdle(channel) {
-  if (firefoxPromptPort !== channel || channel.pending.size) return;
+function closeNativePortWhenIdle(channel) {
+  if (nativePort !== channel || channel.pending.size) return;
   clearTimeout(channel.idleTimer);
   channel.idleTimer = setTimeout(() => {
-    firefoxPromptPort = null;
+    nativePort = null;
     channel.port.disconnect();
   }, 10_000);
 }
 async function warmFirefoxPromptPort() {
   await captureReady;
-  if (firefoxPromptPort || !api.runtime.connectNative || !useBrowserSession || captureInitializationError) return;
+  if (nativePort || !api.runtime.connectNative || !useBrowserSession || captureInitializationError) return;
   const { automaticDownloads } = await api.storage.local.get("automaticDownloads");
-  if (automaticDownloads === false || !useBrowserSession || firefoxPromptPort) return;
+  if (automaticDownloads === false || !useBrowserSession || nativePort) return;
   // Send no request while warming up. Only the native helper starts here.
-  firefoxPromptPort = openFirefoxPromptPort();
-  closeFirefoxPromptPortWhenIdle(firefoxPromptPort);
+  nativePort = openNativePort();
+  closeNativePortWhenIdle(nativePort);
 }
-async function sendFirefoxNative(message, signal) {
-  if (!signal) {
-    return api.runtime.sendNativeMessage(HOST_NAME, message);
-  }
+function sendOneShotNative(message) {
+  if (isFirefox) return api.runtime.sendNativeMessage(HOST_NAME, message);
+  return new Promise((resolve, reject) => {
+    api.runtime.sendNativeMessage(HOST_NAME, message, result => {
+      const error = api.runtime.lastError;
+      if (error) reject(nativeError("TRANSPORT", error.message)); else resolve(result);
+    });
+  });
+}
+async function sendPooledNative(message, signal, idempotent) {
   let channel;
   try {
-    channel = firefoxPromptPort ??= openFirefoxPromptPort();
+    channel = nativePort ??= openNativePort();
     clearTimeout(channel.idleTimer);
     return await new Promise((resolve, reject) => {
       channel.pending.set(message.id, { resolve, reject });
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
       channel.port.postMessage(message);
     });
   } catch (error) {
-    // Both operations can be repeated safely with the same request.
-    if (signal.aborted) throw error;
-    return api.runtime.sendNativeMessage(HOST_NAME, message);
+    // Only idempotent calls may retry directly; mutating calls recover via receipts.
+    if (signal?.aborted || !idempotent) throw error;
+    return sendOneShotNative(message);
   } finally {
     if (channel) {
       channel.pending.delete(message.id);
-      closeFirefoxPromptPortWhenIdle(channel);
+      closeNativePortWhenIdle(channel);
     }
   }
 }
@@ -644,14 +692,11 @@ async function nativeRequest(method, params = {}, id = crypto.randomUUID()) {
   if (utf8Bytes(message) > 512 * 1024) throw nativeError("REQUEST_TOO_LARGE", "Split this selection into smaller groups.");
   let response;
   try {
-    const pooled = isFirefox && api.runtime.connectNative && (method === "ping" || method === "reservePrompt");
-    const lifetime = pooled ? new AbortController() : null;
-    const call = isFirefox ? sendFirefoxNative(message, lifetime?.signal) : new Promise((resolve, reject) => {
-      api.runtime.sendNativeMessage(HOST_NAME, message, result => {
-        const error = api.runtime.lastError;
-        if (error) reject(nativeError("TRANSPORT", error.message)); else resolve(result);
-      });
-    });
+    const idempotent = ["ping", "reservePrompt", "getDownloads", "getHandoff"].includes(method)
+      || (method === "syncBrowserDownload" && params?.phase === "status");
+    const pooled = Boolean(api.runtime.connectNative);
+    const lifetime = pooled && isFirefox && (method === "ping" || method === "reservePrompt") ? new AbortController() : null;
+    const call = pooled ? sendPooledNative(message, lifetime?.signal, idempotent) : sendOneShotNative(message);
     let timer;
     try { response = await Promise.race([call, new Promise((_, reject) => { timer = setTimeout(() => reject(nativeError("TRANSPORT_TIMEOUT", "The app did not reply. Open the companion to recover this transfer.")), 40000); })]); }
     finally { clearTimeout(timer); lifetime?.abort(); }
@@ -1324,7 +1369,7 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
               void notePickup(item, "ATTEMPTED");
               settledReady = true;
               resolveReady(true);
-              port?.postMessage({ type: "next" });
+              for (let i = 0; i < 4; i++) port?.postMessage({ type: "next" });
             } catch {
               aborted = true;
               try { port?.postMessage({ type: "abort" }); } catch {}
@@ -1404,15 +1449,24 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
             port.postMessage({ channelId: id });
             const ac = new AbortController();
             let waiting = null;
+            let credits = 0;
             let done = false;
             const finishCtrl = abortedFlag => {
               if (abortedFlag) {
                 done = true;
                 ac.abort();
+                const resume = waiting;
+                waiting = null;
+                resume?.(false);
+                return;
               }
-              const resume = waiting;
-              waiting = null;
-              resume?.(!abortedFlag);
+              credits++;
+              if (waiting) {
+                credits--;
+                const resume = waiting;
+                waiting = null;
+                resume(true);
+              }
             };
             port.onMessage.addListener(msg => {
               if (msg?.type === "abort") finishCtrl(true);
@@ -1420,10 +1474,11 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
             });
             port.onDisconnect.addListener(() => finishCtrl(true));
             const emit = payload => { try { port.postMessage(payload); } catch { done = true; } };
-            const waitNext = () => new Promise(resolve => {
-              if (done) { resolve(false); return; }
-              waiting = resolve;
-            });
+            const waitNext = () => {
+              if (done) return Promise.resolve(false);
+              if (credits > 0) { credits--; return Promise.resolve(true); }
+              return new Promise(resolve => { waiting = resolve; });
+            };
             const toBase64 = bytes => {
               let binary = "";
               for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -1457,21 +1512,40 @@ async function tryBlobStreamCapture(item, rawUrl, reason) {
               };
               if (res.body?.getReader) {
                 const reader = res.body.getReader();
+                const chunks = [];
+                let queued = 0;
+                const take = count => {
+                  const out = new Uint8Array(count);
+                  let offset = 0;
+                  while (offset < count && chunks.length) {
+                    const first = chunks[0];
+                    const need = count - offset;
+                    if (first.length <= need) {
+                      out.set(first, offset);
+                      offset += first.length;
+                      chunks.shift();
+                    } else {
+                      out.set(first.subarray(0, need), offset);
+                      chunks[0] = first.subarray(need);
+                      offset += need;
+                    }
+                  }
+                  queued -= offset;
+                  return out;
+                };
                 while (!done) {
                   const { value, done: eof } = await reader.read();
                   if (eof) break;
                   if (value?.length) {
-                    const combined = new Uint8Array(pending.length + value.length);
-                    combined.set(pending, 0);
-                    combined.set(value, pending.length);
-                    pending = combined;
-                    while (pending.length >= chunkSize && !done) {
-                      const ok = await flushChunk(pending.subarray(0, chunkSize));
-                      pending = pending.subarray(chunkSize);
+                    chunks.push(value);
+                    queued += value.length;
+                    while (queued >= chunkSize && !done) {
+                      const ok = await flushChunk(take(chunkSize));
                       if (!ok) { try { await reader.cancel(); } catch {} return; }
                     }
                   }
                 }
+                pending = queued ? take(queued) : new Uint8Array(0);
               } else {
                 pending = new Uint8Array(await res.arrayBuffer());
               }

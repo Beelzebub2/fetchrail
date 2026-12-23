@@ -25,7 +25,7 @@ pub(crate) struct ScanWatch {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 static HASH_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
 impl ScanWatch {
     pub(crate) fn new(file: File) -> Option<Self> {
         // Avoid adding an unbounded set of integrity readers to simultaneous scans.

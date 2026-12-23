@@ -23,6 +23,11 @@ impl RateLimiter {
         self.limit.store(limit, Ordering::Release);
     }
 
+    #[inline]
+    pub fn is_unlimited(&self) -> bool {
+        self.limit.load(Ordering::Relaxed) == 0
+    }
+
     pub fn quantum(&self) -> usize {
         match self.limit.load(Ordering::Acquire) {
             0 => usize::MAX,

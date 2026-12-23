@@ -31,15 +31,15 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-const CHUNK_BYTES: usize = 128 * 1024;
-const CHANNEL_SLOTS: usize = 4;
+const CHUNK_BYTES: usize = 256 * 1024;
+const CHANNEL_SLOTS: usize = 16;
 // russh-sftp already pipelines read requests. Increase its bounded window
 // rather than opening extra SSH connections on high-latency links. Typical
-// servers answer with 32-64 KiB packets; 64 requests keep 2-4 MiB in flight.
-const SFTP_READ_AHEAD: usize = 64;
+// servers answer with 32-64 KiB packets; 128 requests keep 4-8 MiB in flight.
+const SFTP_READ_AHEAD: usize = 128;
 // Bounded aggregate pressure for manually configured parallel SFTP transfers:
-// at most 256 * 256 KiB = 64 MiB of negotiated response packet capacity.
-const SFTP_PENDING_READ_BUDGET: usize = 256;
+// at most 512 * 256 KiB = 128 MiB of negotiated response packet capacity.
+const SFTP_PENDING_READ_BUDGET: usize = 512;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1218,8 +1218,9 @@ mod tests {
     #[test]
     fn sftp_pipelining_balances_bandwidth_delay_and_memory_for_parallel_ranges() {
         // One connection can fill a high-RTT link; additional authenticated
-        // ranges share the same aggregate 64 MiB packet-capacity budget.
-        for (connections, requests_per_session) in [(1, 64), (4, 64), (8, 32), (16, 16), (32, 8)] {
+        // ranges share the same aggregate 128 MiB packet-capacity budget.
+        for (connections, requests_per_session) in [(1, 128), (4, 128), (8, 64), (16, 32), (32, 16)]
+        {
             assert_eq!(
                 sftp_read_ahead(connections, Some(128 * 1024 * 1024)),
                 requests_per_session

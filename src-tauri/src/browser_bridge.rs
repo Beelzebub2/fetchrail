@@ -89,58 +89,83 @@ async fn handle_connection(
     manager: Arc<DownloadManager>,
     expected_token: &str,
 ) -> Result<(), String> {
+    let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half.take((MAX_NATIVE_REQUEST_BYTES + 4097) as u64));
+    let mut reader = BufReader::new(read_half);
     let mut line = String::new();
-    let read = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        reader.read_line(&mut line),
-    )
-    .await
-    .map_err(|_| "Browser bridge request timed out.".to_string())?
-    .map_err(|error| format!("Could not read browser bridge request: {error}"))?;
-    if read == 0 {
-        return Ok(());
-    }
-    if read > MAX_NATIVE_REQUEST_BYTES + 4096 {
-        return Err("Browser bridge request size is invalid.".into());
-    }
-
-    let envelope: BrowserBridgeEnvelope = serde_json::from_str(line.trim_end())
-        .map_err(|error| format!("Invalid browser bridge request: {error}"))?;
-    let response = if envelope.token != expected_token {
-        NativeResponse::failure(
-            envelope.request.id,
-            "UNAUTHORIZED",
-            "Browser bridge authentication failed.",
+    let mut handled = 0usize;
+    loop {
+        line.clear();
+        let timeout = std::time::Duration::from_secs(if handled == 0 { 5 } else { 15 });
+        let read = match tokio::time::timeout(
+            timeout,
+            (&mut reader)
+                .take((MAX_NATIVE_REQUEST_BYTES + 4097) as u64)
+                .read_line(&mut line),
         )
-    } else {
-        process_request(&app, &manager, envelope.request).await
-    };
-
-    let response = if serde_json::to_vec(&response).map_or(true, |b| {
-        b.len() + 1 > crate::native_protocol::MAX_NATIVE_RESPONSE_BYTES
-    }) {
-        NativeResponse::failure(
-            response.id,
-            "RESPONSE_TOO_LARGE",
-            "Response exceeds the native message limit.",
-        )
-    } else {
-        response
-    };
-    let mut bytes = serde_json::to_vec(&response)
-        .map_err(|error| format!("Could not serialize browser bridge response: {error}"))?;
-    bytes.push(b'\n');
-    write_half
-        .write_all(&bytes)
         .await
-        .map_err(|error| format!("Could not send browser bridge response: {error}"))?;
-    // Wait for the helper to consume the reply before closing. Early half-close
-    // can discard pending replies with Windows socket providers.
-    let mut end = [0u8; 1];
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reader.read(&mut end)).await;
-    Ok(())
+        {
+            Ok(Ok(read)) => read,
+            Ok(Err(error)) => {
+                if handled > 0 {
+                    return Ok(());
+                }
+                return Err(format!("Could not read browser bridge request: {error}"));
+            }
+            Err(_) => {
+                if handled > 0 {
+                    return Ok(());
+                }
+                return Err("Browser bridge request timed out.".to_string());
+            }
+        };
+        if read == 0 {
+            return Ok(());
+        }
+        if read > MAX_NATIVE_REQUEST_BYTES + 4096 {
+            return Err("Browser bridge request size is invalid.".into());
+        }
+
+        let envelope: BrowserBridgeEnvelope = serde_json::from_str(line.trim_end())
+            .map_err(|error| format!("Invalid browser bridge request: {error}"))?;
+        let authorized = envelope.token == expected_token;
+        let response = if !authorized {
+            NativeResponse::failure(
+                envelope.request.id,
+                "UNAUTHORIZED",
+                "Browser bridge authentication failed.",
+            )
+        } else {
+            process_request(&app, &manager, envelope.request).await
+        };
+
+        let response = if serde_json::to_vec(&response).map_or(true, |b| {
+            b.len() + 1 > crate::native_protocol::MAX_NATIVE_RESPONSE_BYTES
+        }) {
+            NativeResponse::failure(
+                response.id,
+                "RESPONSE_TOO_LARGE",
+                "Response exceeds the native message limit.",
+            )
+        } else {
+            response
+        };
+        let mut bytes = serde_json::to_vec(&response)
+            .map_err(|error| format!("Could not serialize browser bridge response: {error}"))?;
+        bytes.push(b'\n');
+        write_half
+            .write_all(&bytes)
+            .await
+            .map_err(|error| format!("Could not send browser bridge response: {error}"))?;
+        write_half
+            .flush()
+            .await
+            .map_err(|error| format!("Could not send browser bridge response: {error}"))?;
+        if !authorized {
+            return Ok(());
+        }
+        handled += 1;
+    }
 }
 
 /// Gives back a capture's prompt place unless its pin used it.

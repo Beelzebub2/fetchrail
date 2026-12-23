@@ -15,9 +15,10 @@ use crate::native_host::{
 // These files travel inside fetchrail.exe, so the companion does not depend on a checkout.
 macro_rules! extension_files {
     ($($file:literal),+ $(,)?) => {
-        const CHROMIUM_FILES: &[(&str, &[u8])] = &[$(
-            ($file, include_bytes!(concat!("../../browser-extension/dist/chromium/", $file)).as_slice()),
-        )+];
+        const CHROMIUM_FILES: &[(&str, &[u8])] = &[
+            $(($file, include_bytes!(concat!("../../browser-extension/dist/chromium/", $file)).as_slice()),)+
+            ("blob-click.js", include_bytes!("../../browser-extension/dist/chromium/blob-click.js").as_slice()),
+        ];
         const FIREFOX_FILES: &[(&str, &[u8])] = &[
             $(($file, include_bytes!(concat!("../../browser-extension/dist/firefox/", $file)).as_slice()),)+
             ("firefox-attachments.js", include_bytes!("../../browser-extension/dist/firefox/firefox-attachments.js").as_slice()),
@@ -367,6 +368,7 @@ pub fn open_folder(app: &AppHandle, browser: Browser) -> Result<(), String> {
     let folder = crate::platform::app_data_dir()?
         .join("browser-extension")
         .join(browser.folder());
+    let folder = crate::platform::normalize_shell_path(&folder);
     tauri_plugin_opener::open_path(folder, None::<&str>)
         .map_err(|error| format!("Could not open the extension folder: {error}"))
 }

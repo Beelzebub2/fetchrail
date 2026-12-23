@@ -1,17 +1,15 @@
 use std::{
     collections::{BTreeMap, VecDeque},
+    io::Write as _,
     path::{Component, Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 
 use base64::Engine as _;
 use chrono::Utc;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
-use tokio::{
-    fs,
-    io::{AsyncReadExt, AsyncWriteExt},
-};
+use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
@@ -26,6 +24,9 @@ use super::{
 };
 
 const MAX_DISMISSED_DELIVERIES: usize = 512;
+const STREAM_WRITER_CAPACITY: usize = 512 * 1024;
+
+type StreamWriter = Arc<Mutex<std::io::BufWriter<std::fs::File>>>;
 
 struct RunningGuard(Arc<DownloadTask>);
 
@@ -264,41 +265,50 @@ pub(crate) async fn adopt_browser_file(
         return Ok((target, size));
     }
 
-    // Cross-volume or locked rename fallback: copy to sibling temp file, fsync, rename, then remove source.
+    // Cross-volume or locked rename fallback: blocking 4 MiB sequential copy, sync, rename, then remove source.
     let temp = dest_dir.join(format!(".fetchrail-adopt-{}.part", Uuid::new_v4()));
     let copy_result = async {
-        let mut src = fs::File::open(source)
-            .await
-            .map_err(|error| format!("Could not open browser file: {error}"))?;
-        let mut dst = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .await
-            .map_err(|error| format!("Could not create destination file: {error}"))?;
-        let mut buffer = vec![0u8; 256 * 1024];
-        let mut copied = 0u64;
-        loop {
-            let read = src
-                .read(&mut buffer)
-                .await
-                .map_err(|error| format!("Could not read browser file: {error}"))?;
-            if read == 0 {
-                break;
+        let source_copy = source.to_owned();
+        let temp_copy = temp.clone();
+        let copied = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+            use std::io::{Read, Write};
+            let mut open_src = std::fs::OpenOptions::new();
+            open_src.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                open_src
+                    .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN.0);
             }
-            dst.write_all(&buffer[..read])
-                .await
-                .map_err(|error| format!("Could not write destination file: {error}"))?;
-            copied += read as u64;
-        }
-        dst.flush()
-            .await
-            .map_err(|error| format!("Could not flush destination file: {error}"))?;
-        dst.sync_all()
-            .await
-            .map_err(|error| format!("Could not sync destination file: {error}"))?;
-        drop(dst);
-        drop(src);
+            let mut src = open_src
+                .open(&source_copy)
+                .map_err(|error| format!("Could not open browser file: {error}"))?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_copy)
+                .map_err(|error| format!("Could not create destination file: {error}"))?;
+            let mut buffer = vec![0u8; 4 * 1024 * 1024];
+            let mut copied = 0u64;
+            loop {
+                let read = match src.read(&mut buffer) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(n) => n,
+                    Err(error) => return Err(format!("Could not read browser file: {error}")),
+                };
+                if read == 0 {
+                    break;
+                }
+                dst.write_all(&buffer[..read])
+                    .map_err(|error| format!("Could not write destination file: {error}"))?;
+                copied += read as u64;
+            }
+            dst.sync_all()
+                .map_err(|error| format!("Could not sync destination file: {error}"))?;
+            Ok(copied)
+        })
+        .await
+        .map_err(|error| format!("Could not finish copying browser file: {error}"))??;
         if copied != size {
             return Err("Copied browser file size did not match source file.".into());
         }
@@ -383,6 +393,15 @@ fn is_dismissed_delivery(
 }
 
 impl DownloadManager {
+    pub(crate) fn close_browser_stream(&self, key: &str) {
+        let writer = self
+            .browser_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        drop(writer);
+    }
+
     pub(crate) async fn finalize_browser_delivery(
         self: &Arc<Self>,
         id: Uuid,
@@ -667,26 +686,41 @@ impl DownloadManager {
                     return Ok(delivery_status_payload(&record));
                 }
                 let staging_path = browser_stream_staging_path(&key).await?;
-                if let Some(parent) = staging_path.parent() {
-                    fs::create_dir_all(parent).await.map_err(|error| {
-                        format!("Could not prepare browser stream folder: {error}")
-                    })?;
-                }
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&staging_path)
-                    .await
-                    .map_err(|error| {
-                        format!("Could not initialize browser stream file: {error}")
-                    })?;
+                let writer = tokio::task::spawn_blocking({
+                    let staging_path = staging_path.clone();
+                    move || -> Result<StreamWriter, String> {
+                        if let Some(parent) = staging_path.parent() {
+                            std::fs::create_dir_all(parent).map_err(|error| {
+                                format!("Could not prepare browser stream folder: {error}")
+                            })?;
+                        }
+                        let file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&staging_path)
+                            .map_err(|error| {
+                                format!("Could not initialize browser stream file: {error}")
+                            })?;
+                        Ok(Arc::new(Mutex::new(std::io::BufWriter::with_capacity(
+                            STREAM_WRITER_CAPACITY,
+                            file,
+                        ))))
+                    }
+                })
+                .await
+                .map_err(|error| format!("Could not initialize browser stream file: {error}"))??;
+                self.browser_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), writer);
                 let (record, _) = match self
                     .create_browser_delivery_task(app, &key, &params, true)
                     .await
                 {
                     Ok(created) => created,
                     Err(error) => {
+                        self.close_browser_stream(&key);
                         let _ = fs::remove_file(&staging_path).await;
                         return Err(error);
                     }
@@ -737,19 +771,50 @@ impl DownloadManager {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
                     .map_err(|_| "Invalid base64 browser stream chunk.".to_string())?;
-                let staging_path = browser_stream_staging_path(&key).await?;
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .append(true)
-                    .open(&staging_path)
-                    .await
-                    .map_err(|error| format!("Could not append browser stream chunk: {error}"))?;
-                file.write_all(&bytes)
-                    .await
-                    .map_err(|error| format!("Could not write browser stream chunk: {error}"))?;
-                file.flush()
-                    .await
-                    .map_err(|error| format!("Could not flush browser stream chunk: {error}"))?;
+                let byte_len = bytes.len() as u64;
+                let cached = self
+                    .browser_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned();
+                let writer = if let Some(writer) = cached {
+                    writer
+                } else {
+                    let staging_path = browser_stream_staging_path(&key).await?;
+                    let opened =
+                        tokio::task::spawn_blocking(move || -> Result<StreamWriter, String> {
+                            let file = std::fs::OpenOptions::new()
+                                .write(true)
+                                .append(true)
+                                .open(&staging_path)
+                                .map_err(|error| {
+                                    format!("Could not append browser stream chunk: {error}")
+                                })?;
+                            Ok(Arc::new(Mutex::new(std::io::BufWriter::with_capacity(
+                                STREAM_WRITER_CAPACITY,
+                                file,
+                            ))))
+                        })
+                        .await
+                        .map_err(|error| {
+                            format!("Could not append browser stream chunk: {error}")
+                        })??;
+                    self.browser_streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(key.clone())
+                        .or_insert_with(|| opened.clone())
+                        .clone()
+                };
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .write_all(&bytes)
+                        .map_err(|error| format!("Could not write browser stream chunk: {error}"))
+                })
+                .await
+                .map_err(|error| format!("Could not write browser stream chunk: {error}"))??;
                 let task = self.task(record.id).await?;
                 let snapshot = {
                     let mut saved = task.record.write().await;
@@ -759,8 +824,7 @@ impl DownloadManager {
                     ) {
                         return Ok(delivery_status_payload(&saved));
                     }
-                    saved.downloaded_bytes =
-                        saved.downloaded_bytes.saturating_add(bytes.len() as u64);
+                    saved.downloaded_bytes = saved.downloaded_bytes.saturating_add(byte_len);
                     if let Some(total) = params.total_bytes.filter(|&n| n > 0) {
                         saved.total_bytes = Some(total);
                     }
@@ -777,11 +841,12 @@ impl DownloadManager {
                     );
                     saved.clone()
                 };
-                self.emit_record(&snapshot);
+                self.emit_progress(&snapshot);
                 Ok(delivery_status_payload(&snapshot))
             }
             BrowserDeliveryPhase::StreamFinish => {
                 let Some(record) = existing else {
+                    self.close_browser_stream(&key);
                     cleanup_browser_stream_file(&key).await;
                     return Ok(json!({
                         "status": "cancelled",
@@ -791,11 +856,31 @@ impl DownloadManager {
                     }));
                 };
                 if record.status == DownloadStatus::Cancelled {
+                    self.close_browser_stream(&key);
                     cleanup_browser_stream_file(&key).await;
                     return Ok(delivery_status_payload(&record));
                 }
                 if record.status == DownloadStatus::Completed {
+                    self.close_browser_stream(&key);
                     return Ok(delivery_status_payload(&record));
+                }
+                let writer = self
+                    .browser_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                if let Some(writer) = writer {
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .flush()
+                            .and_then(|()| guard.get_ref().sync_all())
+                            .map_err(|error| {
+                                format!("Could not flush browser stream file: {error}")
+                            })
+                    })
+                    .await
+                    .map_err(|error| format!("Could not flush browser stream file: {error}"))??;
                 }
                 let staging_path = browser_stream_staging_path(&key).await?;
                 let size = validate_browser_source_path(&staging_path).await?;
@@ -835,6 +920,7 @@ impl DownloadManager {
                 }
             }
             BrowserDeliveryPhase::StreamAbort => {
+                self.close_browser_stream(&key);
                 cleanup_browser_stream_file(&key).await;
                 let Some(record) = existing else {
                     return Ok(json!({
@@ -1298,6 +1384,45 @@ mod tests {
         assert_eq!(fs::read(&final_path).await.unwrap(), b"streamed-sw-bytes");
         assert!(!staged.exists(), "staged .part file removed after adoption");
         cleanup_browser_stream_file(&id).await;
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn buffered_stream_writer_flushes_syncs_and_releases_handle() {
+        let root = std::env::temp_dir().join(format!("fetchrail-bd-buf-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).await.unwrap();
+        let staged = root.join("stream.part");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&staged)
+            .unwrap();
+        let writer: StreamWriter = Arc::new(Mutex::new(std::io::BufWriter::with_capacity(
+            STREAM_WRITER_CAPACITY,
+            file,
+        )));
+        let mut expected = Vec::new();
+        for seq in 0u8..6 {
+            let chunk = vec![seq.wrapping_add(1); 100_000];
+            expected.extend_from_slice(&chunk);
+            let w = writer.clone();
+            tokio::task::spawn_blocking(move || {
+                w.lock().unwrap().write_all(&chunk).unwrap();
+            })
+            .await
+            .unwrap();
+        }
+        let w = writer;
+        tokio::task::spawn_blocking(move || {
+            let mut guard = w.lock().unwrap();
+            guard.flush().unwrap();
+            guard.get_ref().sync_all().unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&staged).await.unwrap(), expected);
+        fs::remove_file(&staged).await.unwrap();
         let _ = fs::remove_dir_all(&root).await;
     }
 }
