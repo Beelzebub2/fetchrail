@@ -4,7 +4,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::native_protocol::{
@@ -60,8 +60,13 @@ pub fn run() {
     }
 }
 
+// The server closes its idle connection after 15 seconds. Leave a margin
+// so a paused browser does not try a mutation on a knowingly expired socket.
+const REUSE_IDLE_LIMIT: Duration = Duration::from_secs(10);
+
 struct BridgeConnection {
     config: BrowserBridgeConfig,
+    last_reply: Instant,
     writer: TcpStream,
     reader: BufReader<TcpStream>,
 }
@@ -83,6 +88,7 @@ impl BridgeConnection {
         })?);
         Ok(Self {
             config: config.clone(),
+            last_reply: Instant::now(),
             writer: stream,
             reader,
         })
@@ -125,6 +131,29 @@ fn forward_request_pooled(
     request: NativeRequest,
     conn: &mut Option<BridgeConnection>,
 ) -> Result<NativeResponse, String> {
+    forward_request_pooled_with(request, conn, read_bridge_config, launch_fetchrail, || {
+        crate::platform::app_data_dir()
+            .is_ok_and(|dir| crate::engine::closed_app_has_prompt_room(&dir))
+    })
+}
+
+fn forward_request_pooled_with(
+    request: NativeRequest,
+    conn: &mut Option<BridgeConnection>,
+    mut read_config: impl FnMut() -> Result<BrowserBridgeConfig, String>,
+    launch: impl FnMut() -> Result<(), String>,
+    prompt_room: impl FnOnce() -> bool,
+) -> Result<NativeResponse, String> {
+    // A native host can outlive the desktop process. Revalidate the published
+    // generation before sending any browser payload on a pooled connection.
+    if conn.as_ref().is_some_and(|active| {
+        active.last_reply.elapsed() >= REUSE_IDLE_LIMIT
+            || !read_config().is_ok_and(|current| {
+                current.port == active.config.port && current.token == active.config.token
+            })
+    }) {
+        *conn = None;
+    }
     let read_only = is_read_only_request(&request);
     if let Some(active) = conn.as_mut() {
         match send_on_connection(active, &request) {
@@ -142,10 +171,7 @@ fn forward_request_pooled(
         }
     }
     let (response, new_conn) =
-        forward_request_connecting_with(request, read_bridge_config, launch_fetchrail, || {
-            crate::platform::app_data_dir()
-                .is_ok_and(|dir| crate::engine::closed_app_has_prompt_room(&dir))
-        })?;
+        forward_request_connecting_with(request, read_config, launch, prompt_room)?;
     *conn = new_conn;
     Ok(response)
 }
@@ -282,21 +308,7 @@ fn send_on_connection(
         ))
     })?;
     bytes.push(b'\n');
-    if let Err(error) = conn.writer.write_all(&bytes) {
-        return Err(
-            if matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::NotConnected
-            ) {
-                BridgeError::Unreachable
-            } else {
-                BridgeError::Failed(format!("Could not send request to Fetchrail: {error}"))
-            },
-        );
-    }
+    write_request(&mut conn.writer, &bytes)?;
 
     let mut response = Vec::new();
     let mut bounded = (&mut conn.reader).take((MAX_NATIVE_RESPONSE_BYTES + 1) as u64);
@@ -334,7 +346,45 @@ fn send_on_connection(
             "Browser bridge authentication failed.".into(),
         ));
     }
+    conn.last_reply = Instant::now();
     Ok(parsed)
+}
+
+// A write_all error can follow a partial successful write. Only a disconnect
+// before any bytes of this frame were accepted is safe to retry as unreachable.
+fn write_request(writer: &mut impl Write, mut bytes: &[u8]) -> Result<(), BridgeError> {
+    let mut sent = false;
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => {
+                return Err(BridgeError::Failed(
+                    "Could not send request to Fetchrail: incomplete write.".into(),
+                ))
+            }
+            Ok(count) => {
+                sent = true;
+                bytes = &bytes[count..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                if !sent
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::NotConnected
+                    )
+                {
+                    return Err(BridgeError::Unreachable);
+                }
+                return Err(BridgeError::Failed(format!(
+                    "Could not send request to Fetchrail: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_bridge_config() -> Result<BrowserBridgeConfig, String> {
@@ -387,6 +437,9 @@ fn write_native_message(writer: &mut impl Write, response: &NativeResponse) -> R
         .and_then(|_| writer.flush())
         .map_err(|error| format!("Could not write native response: {error}"))
 }
+
+#[cfg(test)]
+mod pool_tests;
 
 #[cfg(test)]
 mod tests {
@@ -542,13 +595,14 @@ mod tests {
         let mut conn = None;
         for json in reqs {
             let req: NativeRequest = serde_json::from_value(json).unwrap();
-            let result = if let Some(active) = conn.as_mut() {
-                send_on_connection(active, &req).unwrap()
-            } else {
-                let (response, opened) = send_verified(&config, &req).unwrap();
-                conn = Some(opened);
-                response
-            };
+            let result = forward_request_pooled_with(
+                req,
+                &mut conn,
+                || Ok(config.clone()),
+                || panic!("Existing listener must be reused"),
+                || true,
+            )
+            .unwrap();
             assert!(result.ok);
         }
         drop(conn);

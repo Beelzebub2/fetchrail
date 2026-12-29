@@ -11,18 +11,21 @@ import { chromium } from "playwright";
 import { createFixture } from "./test-runtime.mjs";
 import { localTorrentConfig } from "./torrent-fixture.mjs";
 import { parseStateSnapshot } from "./state-snapshot.mjs";
+import { verifyChildWaves } from "./fixtures/tail-waves.mjs";
 
 // Full application with the production range plan and tail trigger thresholds.
-// Four requested connections give four 48 MiB canonical ranges at this size.
-// Three responses take about 3 s; the remaining original is 128 KiB/s. Completed
-// healthy peers therefore establish a reference before the two 5 s tail windows.
+// Three requested connections give three 72 MiB canonical ranges at this size
+// (production queue threshold: 64 MiB). The slow original still has over 64 MiB
+// left after the bounded 45 s handoff wait, so completion must span two waves.
+// Two healthy responses take about 4.5 s, establishing a sustained reference.
 assert.equal(process.platform, "win32", "This full application fixture requires Windows");
 assert(process.argv[2], "Pass the exact optimized test-tools application executable");
 const exe = resolve(process.argv[2]);
 await access(exe);
-const MiB = 1024 ** 2, total = 192 * MiB, connections = 4;
+const MiB = 1024 ** 2, total = 216 * MiB, connections = 3;
 const rangeBytes = total / connections, lastStart = total - rangeBytes;
-const waveLimit = 32 * MiB, blockBytes = 64 * 1024;
+// Keep the expected public contract independent of the engine-reported limit.
+const waveLimit = 64 * MiB, blockBytes = 64 * 1024;
 const fastBps = 16 * MiB, slowBps = 128 * 1024, heldBytes = 512 * 1024;
 const etag = '"tail-sharing-fixture-v1"';
 const template = Buffer.from(Array.from({ length: blockBytes }, (_, i) => (i * 17 + (i >>> 7) * 13) & 255));
@@ -113,7 +116,9 @@ const server = createServer((request, response) => {
   if (child) {
     state.activeChildren++;
     state.peakChildren = Math.max(state.peakChildren, state.activeChildren);
-    if (state.holdChild && !state.held) { visit.held = true; state.held = visit; }
+    // Only the leading child starts inside the first 16 MiB of this 72 MiB
+    // parent. Hold it irrespective of the order the concurrent requests arrive.
+    if (state.holdChild && start < lastStart + 16 * MiB) { visit.held = true; state.held = visit; }
   }
   let timer;
   const hardDeadline = setTimeout(() => response.destroy(), 90000);
@@ -264,8 +269,11 @@ try {
       const beforeCheckpointBytes = await readFile(checkpointPath);
       const beforeCheckpoint = JSON.parse(beforeCheckpointBytes);
       assert(beforeCheckpoint.bytes > 0 && beforeCheckpoint.bytes < rangeBytes - 16 * MiB);
-      const firstChildStart = Math.min(...state.requests.filter(request => request.kind === "child").map(request => request.start));
+      const children = state.requests.filter(request => request.kind === "child");
+      const firstChildStart = Math.min(...children.map(request => request.start));
+      assert.equal(state.held.start, firstChildStart, "Hold the leading interval, not just the first arrival");
       assert.equal(firstChildStart, lastStart + beforeCheckpoint.bytes);
+      assert.equal(verifyChildWaves(children, total - 1, waveLimit, false), 1);
       assert.equal(await digest(join(parts, "0.part"), lastStart, firstChildStart - 1), beforeCheckpoint.sha256);
       const cancelAt = performance.now();
       await invoke("cancel_download", { id: job.id });
@@ -355,10 +363,13 @@ try {
       assert(ordered.every(request => request.finishedAt !== null && request.sent === request.end - request.start + 1));
       assert.equal(finished.health.tail.promotedBytes, total - ordered[0].start);
       assert.equal(finished.health.tail.discardedBytes, 0);
-      assert(finished.health.tail.waves >= 2);
+      const observedWaves = verifyChildWaves(ordered, total - 1, waveLimit, true);
+      assert(observedWaves >= 2, "Fixture must cross the actual 64 MiB wave boundary");
+      assert.equal(finished.health.tail.waves, observedWaves);
     } else {
       assert.equal(state.requests.filter(request => request.kind === "resume").length, 1);
       assert.equal(finished.health.tail.promotedBytes, 0);
+      assert.equal(finished.health.tail.waves, 1, "Cancellation must not launch another child wave");
     }
     for (const name of ["downloads.json", "downloads.json.backup"]) {
       const catalog = parseStateSnapshot(await readFile(join(fixture.stateDir, name)));
