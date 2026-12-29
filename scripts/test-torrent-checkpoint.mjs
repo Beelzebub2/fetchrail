@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createFixture } from "./test-runtime.mjs";
-import { localTorrentConfig } from "./torrent-fixture.mjs";
+import { awaitCheckpointRetry, localTorrentConfig } from "./torrent-fixture.mjs";
 
 // Exact full application built with tauri/custom-protocol,test-tools. The only
 // fault is one rejected periodic checkpoint submission. Production 30 s timing,
@@ -152,12 +152,9 @@ try {
     return false;
   }, "one-shot periodic submission rejection");
   const observedRejectionAt = performance.now();
-  const retried = await until(async () => {
-    const report = await health(), native = report.torrentHealth;
-    if (await absent(resume) || !native || native.checkpointPending || native.checkpointSubmissionErrors !== 1) return false;
-    assert.ok(Number.isSafeInteger(native.checkpointAgeMs) && native.checkpointAgeMs < 5000);
-    return { report, observedAt: performance.now() };
-  }, "automatic checkpoint retry after submission rejection", 5000);
+  const retried = await awaitCheckpointRetry({
+    health, resumeExists: async () => !(await absent(resume)), lastMarkerPresentAt,
+  });
   // Timing begins at the last observation of the unconsumed marker, giving an
   // upper bound rather than hiding the filesystem polling interval in the result.
   const retryUpperBoundMs = retried.observedAt - lastMarkerPresentAt;

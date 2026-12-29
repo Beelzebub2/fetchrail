@@ -9,6 +9,28 @@ export async function until(check, label, timeout = 30000, cadence = 100) {
   while (Date.now() < end) { const result = await check(); if (result) return result; await delay(cadence); }
   throw Error(`Timed out: ${label}`);
 }
+// Native resume publication and the manager's cached health snapshot are separate
+// observations. A visible file can briefly coexist with the preceding checkpoint's
+// health. Require BOTH fresh health and durable file within the original retry bound.
+export async function awaitCheckpointRetry({ health, resumeExists, lastMarkerPresentAt,
+  now = () => performance.now(), sleep = delay }) {
+  const deadline = lastMarkerPresentAt + 5000;
+  let last = {};
+  while (now() < deadline) {
+    const report = await health(), native = report?.torrentHealth;
+    const resumePresent = await resumeExists();
+    const observedAt = now();
+    const age = native?.checkpointAgeMs;
+    const fresh = Number.isSafeInteger(age) && age >= 0 && age < 5000;
+    last = { resumePresent, pending: native?.checkpointPending,
+      submissionErrors: native?.checkpointSubmissionErrors, age, elapsedMs: observedAt - lastMarkerPresentAt };
+    if (observedAt < deadline && resumePresent && native?.checkpointPending === false
+      && native.checkpointSubmissionErrors === 1 && fresh) return { report, observedAt };
+    if (observedAt >= deadline) break;
+    await sleep(Math.min(50, deadline - observedAt));
+  }
+  throw Error("Timed out: automatic checkpoint retry after submission rejection: " + JSON.stringify(last));
+}
 export function openTorrentHarness(executable, root, name) {
   const child = spawn(executable, [join(root, name)], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   const waiting = [];
